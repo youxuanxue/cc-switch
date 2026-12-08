@@ -14,7 +14,6 @@ import { AppGlyph } from "@/components/shell/AppGlyph";
 import { cn } from "@/lib/utils";
 import type { SessionMeta } from "@/types";
 import {
-  canDeleteSession,
   formatRelativeTime,
   formatSessionTitle,
   formatShortDateTime,
@@ -25,6 +24,10 @@ import {
   isSessionAppId,
   resolveWtsProjectIdentity,
 } from "./utils";
+import {
+  isSessionDeletable,
+  nativeSessionDeleteHint,
+} from "./sessionCapabilities";
 
 const rowIconButton =
   "inline-flex h-7 w-7 items-center justify-center rounded-control text-fg-2 transition-colors hover:bg-selected hover:text-fg-1";
@@ -83,7 +86,7 @@ export function SessionItem({
   const untitled = !session.title && !session.projectDir;
   const lastText = getSessionLastText(session);
   const archived = isArchivedSession(session);
-  const deletable = canDeleteSession(session);
+  const deletable = isSessionDeletable(session);
   const blocked = selectionMode && !deletable;
   const hasCommand = Boolean(session.resumeCommand);
   const lastActive = session.lastActiveAt ?? session.createdAt;
@@ -93,7 +96,10 @@ export function SessionItem({
   const dirName = session.projectDir
     ? getBaseName(session.projectDir)
     : t("sessionManager.unknownDirectory", { defaultValue: "未知目录" });
-  const hasMeta = showDir || Boolean(lastText) || archived || blocked;
+  const deleteHint = nativeSessionDeleteHint(session.providerId);
+  const deleteReason = deleteHint ? t(deleteHint) : null;
+  const hasMeta =
+    showDir || Boolean(lastText) || archived || (blocked && deleteReason);
   const appId = isSessionAppId(session.providerId) ? session.providerId : null;
 
   const tip = [
@@ -107,19 +113,6 @@ export function SessionItem({
   ]
     .filter(Boolean)
     .join("\n");
-
-  const deleteReason = !deletable
-    ? t(
-        session.providerId === "dsh"
-          ? "dsh.deleteSessionHint"
-          : session.providerId === "agy"
-            ? "sessionManager.agyDeleteHint"
-            : "sessionManager.mcodeDeleteHint",
-        {
-          defaultValue: "请在 MiniMax Code 中删除",
-        },
-      )
-    : null;
 
   return (
     <div
@@ -148,7 +141,7 @@ export function SessionItem({
               title,
             })}
             aria-disabled={deletable ? undefined : true}
-            aria-describedby={deletable ? undefined : whyId}
+            aria-describedby={blocked && deleteReason ? whyId : undefined}
             onCheckedChange={(checked) => {
               if (deletable) onToggleChecked(checked);
             }}
@@ -235,7 +228,7 @@ export function SessionItem({
                 {t("sessionManager.archived", { defaultValue: "已归档" })}
               </span>
             )}
-            {blocked && (
+            {blocked && deleteReason && (
               <span id={whyId} className="ms-auto shrink-0">
                 {deleteReason}
               </span>

@@ -99,14 +99,28 @@ test(
   async ({ page }) => {
     await installTauriIpcHarness(page, {
       lastApp: "codex",
-      sessions: cleanupSessions,
+      sessions: [
+        ...cleanupSessions,
+        {
+          providerId: "agy",
+          sessionId: "native-only",
+          title: "Antigravity transcript",
+          projectDir: "/work/acme/app",
+          sourcePath: "/tmp/native-only/transcript_full.jsonl",
+        },
+      ],
       liveSessionIds: ["Live"],
       expandedProjects: ["/work/acme/app"],
     });
     await page.goto("/");
+    await page.getByRole("button", { name: /^应用：/ }).click();
+    await page.getByRole("menuitemradio", { name: /^全部应用/ }).click();
     await page.getByRole("button", { name: "清理会话", exact: true }).click();
     const cleanup = page.getByRole("dialog", { name: "清理会话" });
     await cleanup.getByRole("tab", { name: "全部未活跃" }).click();
+    await expect(cleanup).toContainText(
+      "将删除 1 个未活跃会话，跳过 1 个不可删，1 个仍活跃。",
+    );
     await cleanup.getByRole("button", { name: "继续删除" }).click();
     const confirmation = page.getByRole("alertdialog");
     await expect(confirmation).toContainText("Idle");
