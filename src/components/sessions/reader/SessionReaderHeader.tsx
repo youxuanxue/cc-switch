@@ -44,10 +44,13 @@ import {
   getResolvedLang,
   parseFiniteNumber,
 } from "@/components/usage/format";
+import {
+  isSessionDeletable,
+  nativeSessionDeleteHint,
+} from "../sessionCapabilities";
 import { sessionMenuItemClass } from "../SessionItem";
 import {
   buildCdResumeCommand,
-  canDeleteSession,
   formatClock,
   formatShortDateTime,
   isSessionAppId,
@@ -122,7 +125,8 @@ export const SessionReaderHeader = memo(function SessionReaderHeader({
   const appId = isSessionAppId(session.providerId) ? session.providerId : null;
   const isCodex = session.providerId === "codex";
   const command = resumeCommandOverride ?? session.resumeCommand;
-  const deletable = allowDelete ?? canDeleteSession(session);
+  const deleteHint = nativeSessionDeleteHint(session.providerId);
+  const deletable = allowDelete !== false && isSessionDeletable(session);
 
   const launchLabel = launchTerminal
     ? t("sessionManager.resumeIn", {
@@ -442,16 +446,9 @@ export const SessionReaderHeader = memo(function SessionReaderHeader({
         >
           {t("sessionManager.deleteEllipsis", { defaultValue: "删除…" })}
         </DropdownMenuItem>
-        {!deletable && ["mcode", "dsh"].includes(session.providerId) && (
+        {deleteHint && (
           <p className="px-2.5 pb-1.5 text-caption text-fg-2">
-            {t(
-              session.providerId === "dsh"
-                ? "dsh.deleteSessionHint"
-                : "sessionManager.mcodeDeleteHint",
-              {
-                defaultValue: "请在 MiniMax Code 中删除",
-              },
-            )}
+            {t(deleteHint)}
           </p>
         )}
       </DropdownMenuContent>

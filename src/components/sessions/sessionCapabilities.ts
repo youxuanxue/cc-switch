@@ -26,8 +26,20 @@ export function sessionMessageSourcePath(
   return session.sourcePath;
 }
 
+/** These providers must delete sessions together with their native runtime state. */
+export function nativeSessionDeleteHint(providerId: string) {
+  switch (providerId) {
+    case "agy":
+      return "sessionManager.agyDeleteHint";
+    case "mcode":
+      return "sessionManager.mcodeDeleteHint";
+    case "dsh":
+      return "dsh.deleteSessionHint";
+  }
+}
+
 export function isSessionDeletable(session: SessionMeta): boolean {
-  if (!session.sourcePath) {
+  if (!session.sourcePath || nativeSessionDeleteHint(session.providerId)) {
     return false;
   }
   if (session.providerId === "cursor") {

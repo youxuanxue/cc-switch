@@ -136,6 +136,29 @@ describe("stale session cleanup", () => {
   });
 });
 
+describe("native-only session deletion", () => {
+  it.each(["inactive", "stale"] as const)(
+    "skips native-only sessions in %s cleanup",
+    (mode) => {
+      const metadata = {
+        sessionId: "exported",
+        sourcePath: "/tmp/transcript.jsonl",
+        lastActiveAt: NOW - 31 * MS_PER_DAY,
+      };
+      const deletable = session(metadata);
+      const nativeOnly = ["agy", "mcode", "dsh"].map((providerId) =>
+        session({ ...metadata, providerId }),
+      );
+      expect(
+        summarizeCleanupCandidates([deletable, ...nativeOnly], mode, 30, NOW),
+      ).toEqual({
+        candidates: [deletable],
+        skippedNotDeletable: nativeOnly.length,
+      });
+    },
+  );
+});
+
 describe("inactive session cleanup", () => {
   it("selects all deletable sessions in inactive mode", () => {
     const sessions = [
