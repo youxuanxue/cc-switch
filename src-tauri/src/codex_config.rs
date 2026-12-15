@@ -1799,6 +1799,18 @@ fn codex_bundled_models_command(candidate: &Path) -> Command {
         .args(["debug", "models", "--bundled"])
         .stdin(Stdio::null());
 
+    // npm's launcher uses `#!/usr/bin/env node`. An absolute codex path alone
+    // doesn't help when the GUI's PATH omits the Homebrew/nvm bin directory.
+    // Use the launcher directory (not its symlink target) for this child only.
+    #[cfg(unix)]
+    if let Some(bin) = candidate.parent().filter(|dir| dir.is_absolute()) {
+        let inherited = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let paths = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&inherited));
+        if let Ok(path) = std::env::join_paths(paths) {
+            command.env("PATH", path);
+        }
+    }
+
     // A release build uses the Windows GUI subsystem, so a console child that
     // is created without this flag gets its own transient console window. npm
     // installs Codex as `codex.cmd`, which Windows launches through cmd.exe.
@@ -2342,6 +2354,9 @@ fn is_codex_official_mirror(entry: &Value, model: &str, official: &Value) -> boo
         None,
     );
     [
+        // Only the official mirror explicitly disables Responses Lite. A classic
+        // template clone can otherwise match an alias and pin its 128k fallback.
+        "use_responses_lite",
         "display_name",
         "input_modalities",
         "supports_parallel_tool_calls",
@@ -5598,6 +5613,29 @@ wire_api = "responses"
     }
 
     #[test]
+    fn proxy_chat_fallback_does_not_pin_a_newly_recognized_alias_to_128k() {
+        let profile = CodexCatalogToolProfile::ProxyChat;
+        let alias = "gpt-6-sol-high";
+        let old = catalog_for(json!([{ "model": alias }]), "", profile);
+        assert_eq!(old[0]["context_window"], 128_000);
+
+        // Prefix aliases keep the slug as display name even after discovery.
+        // Match the old template's other visible capabilities too.
+        let mut official = official_gpt_row("gpt-6-sol", "new prompt");
+        for key in ["input_modalities", "supports_parallel_tool_calls"] {
+            official[key] = old[0][key].clone();
+        }
+        with_official_models(vec![official], || {
+            let text = json!({ "models": old }).to_string();
+            let simplified = build_simplified_catalog_from_texts("", &text).unwrap();
+            let updated = catalog_for(simplified["models"].clone(), "", profile);
+            assert_eq!(updated[0]["context_window"], 272_000);
+            assert_eq!(updated[0]["max_context_window"], 872_000);
+            assert_eq!(updated[0]["effective_context_window_percent"], 95);
+        });
+    }
+
+    #[test]
     fn old_proxy_chat_clones_keep_their_user_values_on_round_trip() {
         // 旧版 ProxyChat 克隆 gpt-5.5 模板（带 model_messages），再叠用户填的值。
         let rows = official_gpt_rows();
@@ -6119,6 +6157,32 @@ wire_api = "responses"
                 Some(json!([{ "slug": "x" }]))
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_models_resolve_sibling_interpreter_outside_gui_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // npm's codex launcher uses /usr/bin/env node. Use a unique interpreter
+        // name so a developer's installed Node cannot mask a missing PATH entry.
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("codex");
+        let interpreter = dir.path().join("ccs-test-node");
+        fs::write(&cli, "#!/usr/bin/env ccs-test-node\n").unwrap();
+        fs::write(
+            &interpreter,
+            "#!/bin/sh\nprintf '%s' '{\"models\":[{\"slug\":\"gpt-test\",\"context_window\":272000,\"max_context_window\":872000}]}'\n",
+        )
+        .unwrap();
+        for path in [&cli, &interpreter] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let model = first_bundled_catalog(vec![cli], |catalog| catalog["models"].get(0).cloned())
+            .expect("read the npm-installed CLI's bundled catalog");
+        assert_eq!(model["context_window"], 272_000);
+        assert_eq!(model["max_context_window"], 872_000);
     }
 
     #[test]
