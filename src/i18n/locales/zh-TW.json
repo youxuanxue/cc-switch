@@ -4472,6 +4472,8 @@
     "nonStreaming": "非串流逾時"
   },
   "universalProvider": {
+    "workbuddyReplace": "啟用或切換統一供應商會取代目前版本的全部自訂模型。內建模型仍可選，重新啟動 WorkBuddy 後生效。",
+    "workbuddyUrl": "請使用 HTTPS 或本機回環位址。",
     "duplicate": "複製",
     "duplicatedAndSynced": "通用供應商已複製並同步",
     "duplicateError": "複製通用供應商失敗",

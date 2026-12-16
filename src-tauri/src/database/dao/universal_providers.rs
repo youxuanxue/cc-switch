@@ -4,13 +4,55 @@
 
 use crate::database::{lock_conn, to_json_string, Database};
 use crate::error::AppError;
-use crate::provider::UniversalProvider;
+use crate::provider::{Provider, UniversalProvider};
 use std::collections::HashMap;
 
 /// 统一供应商的 Settings Key
 const UNIVERSAL_PROVIDERS_KEY: &str = "universal_providers";
 
 impl Database {
+    /// The source and its WorkBuddy card must become visible together.
+    pub(crate) fn save_workbuddy_source(
+        &self,
+        id: &str,
+        source: Option<&UniversalProvider>,
+        child: Option<&Provider>,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let raw: String = tx.query_row(
+            "SELECT COALESCE((SELECT value FROM settings WHERE key = ?1), '{}')",
+            [UNIVERSAL_PROVIDERS_KEY],
+            |row| row.get(0),
+        )?;
+        let mut all: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw)
+            .map_err(|_| AppError::Database("Invalid universal providers".into()))?;
+        if let Some(provider) = source {
+            all.insert(
+                id.to_owned(),
+                serde_json::to_value(provider)
+                    .map_err(|source| AppError::JsonSerialize { source })?,
+            );
+        } else {
+            all.remove(id);
+        }
+        let app = crate::app_config::AppType::WorkBuddy;
+        if let Some(provider) = child {
+            Self::save_provider_in(&tx, &app, provider)?;
+        } else {
+            tx.execute(
+                "DELETE FROM providers WHERE app_type = ?1 AND id = ?2",
+                rusqlite::params![app, format!("universal-workbuddy-{id}")],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key,value) VALUES (?1,?2)",
+            [UNIVERSAL_PROVIDERS_KEY, &to_json_string(&all)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 获取所有统一供应商
     pub fn get_all_universal_providers(
         &self,

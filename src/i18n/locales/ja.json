@@ -4472,6 +4472,8 @@
     "nonStreaming": "非ストリーミングタイムアウト"
   },
   "universalProvider": {
+    "workbuddyReplace": "共通プロバイダーを有効にすると、この版のカスタムモデルがすべて置き換わります。内蔵モデルは引き続き選択できます。WorkBuddy を再起動してください。",
+    "workbuddyUrl": "HTTPS またはループバックアドレスを使用してください。",
     "duplicate": "複製",
     "duplicatedAndSynced": "統合プロバイダーを複製して同期しました",
     "duplicateError": "統合プロバイダーの複製に失敗しました",

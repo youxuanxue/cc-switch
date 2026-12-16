@@ -4385,6 +4385,8 @@
     "nonStreaming": "Yayın Dışı Zaman Aşımı"
   },
   "universalProvider": {
+    "workbuddyReplace": "Ortak sağlayıcıyı etkinleştirmek bu sürümdeki tüm özel modelleri değiştirir. Yerleşik modeller kullanılabilir kalır. WorkBuddy’yi yeniden başlatın.",
+    "workbuddyUrl": "HTTPS veya geri döngü adresi kullanın.",
     "duplicate": "Çoğalt",
     "duplicatedAndSynced": "Evrensel sağlayıcı kopyalandı ve eşitle edildi",
     "duplicateError": "Evrensel sağlayıcı kopyalanamadı",
