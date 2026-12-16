@@ -4467,6 +4467,8 @@
     "nonStreaming": "非流式超时"
   },
   "universalProvider": {
+    "workbuddyReplace": "启用或切换统一供应商会替换当前版本的全部自定义模型。内置模型仍可选，重启 WorkBuddy 后生效。",
+    "workbuddyUrl": "请使用 HTTPS 地址或本机回环地址。",
     "duplicate": "复制",
     "duplicatedAndSynced": "统一供应商已复制并同步",
     "duplicateError": "复制统一供应商失败",

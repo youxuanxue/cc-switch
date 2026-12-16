@@ -21,6 +21,12 @@ import {
   type UniversalProviderPreset,
 } from "@/config/universalProviderPresets";
 import { deepClone } from "@/utils/deepClone";
+import { WorkBuddyModels, validWorkBuddyUrl } from "./WorkBuddyModels";
+import {
+  createClaudeStackModelRow,
+  normalizeClaudeStackModels,
+  type ClaudeStackModelRow,
+} from "@/components/providers/forms/ClaudeStackModelsField";
 
 interface UniversalProviderFormModalProps {
   isOpen: boolean;
@@ -58,6 +64,8 @@ export function UniversalProviderFormModal({
   const [codexEnabled, setCodexEnabled] = useState(true);
   const [geminiEnabled, setGeminiEnabled] = useState(true);
   const [piEnabled, setPiEnabled] = useState(true);
+  const [workbuddy, setWorkbuddy] = useState(false);
+  const [rows, setRows] = useState<ClaudeStackModelRow[]>([]);
 
   // 模型配置
   const [models, setModels] = useState<UniversalProviderModels>({});
@@ -100,6 +108,12 @@ export function UniversalProviderFormModal({
       setCodexEnabled(editingProvider.apps.codex);
       setGeminiEnabled(editingProvider.apps.gemini);
       setPiEnabled(editingProvider.apps.pi ?? false);
+      setWorkbuddy(editingProvider.apps.workbuddy ?? false);
+      setRows(
+        (editingProvider.meta?.stackModels ?? []).map(
+          createClaudeStackModelRow,
+        ),
+      );
       setModels(editingProvider.models || {});
       setBaseUrls(editingProvider.baseUrls || {});
 
@@ -121,6 +135,8 @@ export function UniversalProviderFormModal({
       setCodexEnabled(defaultPreset.defaultApps.codex);
       setGeminiEnabled(defaultPreset.defaultApps.gemini);
       setPiEnabled(defaultPreset.defaultApps.pi);
+      setWorkbuddy(false);
+      setRows([]);
       setModels(deepClone(defaultPreset.defaultModels));
       setBaseUrls({});
     }
@@ -226,72 +242,6 @@ requires_openai_auth = true`;
     };
   }, [geminiEnabled, baseUrl, apiKey, models.gemini]);
 
-  // 提交表单
-  const handleSubmit = useCallback(() => {
-    if (!name.trim() || !baseUrl.trim() || !apiKey.trim()) {
-      return;
-    }
-
-    const overrides = trimmedBaseUrls();
-    const provider: UniversalProvider = editingProvider
-      ? {
-          ...editingProvider,
-          name: name.trim(),
-          baseUrl: baseUrl.trim(),
-          apiKey: apiKey.trim(),
-          websiteUrl: websiteUrl.trim() || undefined,
-          notes: notes.trim() || undefined,
-          apps: {
-            claude: claudeEnabled,
-            codex: codexEnabled,
-            gemini: geminiEnabled,
-            pi: piEnabled,
-          },
-          models,
-          baseUrls: overrides,
-        }
-      : createUniversalProviderFromPreset(
-          selectedPreset || universalProviderPresets[0],
-          crypto.randomUUID(),
-          baseUrl.trim(),
-          apiKey.trim(),
-          name.trim(),
-        );
-
-    // 如果是新建，更新应用启用状态和模型
-    if (!editingProvider) {
-      provider.apps = {
-        claude: claudeEnabled,
-        codex: codexEnabled,
-        gemini: geminiEnabled,
-        pi: piEnabled,
-      };
-      provider.models = models;
-      provider.baseUrls = overrides;
-      provider.websiteUrl = websiteUrl.trim() || undefined;
-      provider.notes = notes.trim() || undefined;
-    }
-
-    onSave(provider);
-    onClose();
-  }, [
-    editingProvider,
-    name,
-    baseUrl,
-    apiKey,
-    websiteUrl,
-    notes,
-    claudeEnabled,
-    codexEnabled,
-    geminiEnabled,
-    piEnabled,
-    models,
-    trimmedBaseUrls,
-    selectedPreset,
-    onSave,
-    onClose,
-  ]);
-
   // 构建 provider 对象的辅助函数
   const buildProvider = useCallback((): UniversalProvider | null => {
     if (!name.trim() || !baseUrl.trim() || !apiKey.trim()) {
@@ -338,6 +288,13 @@ requires_openai_auth = true`;
       provider.notes = notes.trim() || undefined;
     }
 
+    provider.apps.workbuddy = workbuddy;
+    if (workbuddy) {
+      provider.meta = {
+        ...provider.meta,
+        stackModels: normalizeClaudeStackModels(rows),
+      };
+    }
     return provider;
   }, [
     editingProvider,
@@ -350,10 +307,25 @@ requires_openai_auth = true`;
     codexEnabled,
     geminiEnabled,
     piEnabled,
+    workbuddy,
+    rows,
     models,
     trimmedBaseUrls,
     selectedPreset,
   ]);
+
+  const handleSubmit = () => {
+    const provider = buildProvider();
+    if (!provider) return;
+    onSave(provider);
+    onClose();
+  };
+  const invalid =
+    !name.trim() ||
+    !baseUrl.trim() ||
+    !apiKey.trim() ||
+    (workbuddy &&
+      (!validWorkBuddyUrl(baseUrl) || !rows.some((row) => row.model.trim())));
 
   // 打开保存并同步确认弹窗
   const handleSaveAndSyncClick = useCallback(() => {
@@ -379,19 +351,20 @@ requires_openai_auth = true`;
       <Button variant="outline" onClick={onClose}>
         {t("common.cancel", { defaultValue: "取消" })}
       </Button>
+      {isEditMode &&
+        (workbuddy || editingProvider?.apps.workbuddy) &&
+        onSaveAndSync && (
+          <Button variant="outline" onClick={handleSubmit} disabled={invalid}>
+            {t("common.save")}
+          </Button>
+        )}
       {isEditMode && onSaveAndSync ? (
-        <Button
-          onClick={handleSaveAndSyncClick}
-          disabled={!name.trim() || !baseUrl.trim() || !apiKey.trim()}
-        >
+        <Button onClick={handleSaveAndSyncClick} disabled={invalid}>
           <RefreshCw className="mr-1.5 h-4 w-4" />
           {t("universalProvider.saveAndSync", { defaultValue: "保存并同步" })}
         </Button>
       ) : (
-        <Button
-          onClick={handleSubmit}
-          disabled={!name.trim() || !baseUrl.trim() || !apiKey.trim()}
-        >
+        <Button onClick={handleSubmit} disabled={invalid}>
           {t("common.add", { defaultValue: "添加" })}
         </Button>
       )}
@@ -641,10 +614,29 @@ requires_openai_auth = true`;
               </div>
               <Switch checked={piEnabled} onCheckedChange={setPiEnabled} />
             </div>
+            <div className="flex items-center justify-between rounded-lg border p-3">
+              <div className="flex items-center gap-2">
+                <ProviderIcon icon="workbuddy" name="WorkBuddy" size={20} />
+                <span className="font-medium">WorkBuddy</span>
+              </div>
+              <Switch
+                aria-label="WorkBuddy"
+                checked={workbuddy}
+                onCheckedChange={setWorkbuddy}
+              />
+            </div>
           </div>
         </div>
 
         {/* 模型配置 */}
+        {workbuddy && (
+          <WorkBuddyModels
+            baseUrl={baseUrl}
+            apiKey={apiKey}
+            rows={rows}
+            onRowsChange={setRows}
+          />
+        )}
         <div className="space-y-4">
           <Label>
             {t("universalProvider.modelConfig", { defaultValue: "模型配置" })}

@@ -949,6 +949,7 @@ export type McpServersMap = Record<string, McpServer>;
 
 // 统一供应商的应用启用状态
 export interface UniversalProviderApps {
+  workbuddy?: boolean;
   claude: boolean;
   codex: boolean;
   gemini: boolean;

@@ -1419,6 +1419,8 @@ export function buildAdditiveSections(input: AdditiveInput): ProviderSection[] {
       : undefined;
 
     if (!input.isInConfig(p)) {
+      const switchCatalog =
+        app === "workbuddy" && p.id.startsWith("universal-workbuddy-");
       available.push({
         provider: p,
         presentation: {
@@ -1429,10 +1431,16 @@ export function buildAdditiveSections(input: AdditiveInput): ProviderSection[] {
           buttons: [
             {
               // Pi 系叫「启用」，图标跟着 key 走，和 OMO 的「启用」一样用 Power
-              key: appHas(app, "piFamily") ? "enable" : "add",
-              label: appHas(app, "piFamily")
-                ? t("providerCard.action.enable")
-                : t("providerCard.action.add"),
+              key: switchCatalog
+                ? "switch"
+                : appHas(app, "piFamily")
+                  ? "enable"
+                  : "add",
+              label: switchCatalog
+                ? t("providerCard.action.switch")
+                : appHas(app, "piFamily")
+                  ? t("providerCard.action.enable")
+                  : t("providerCard.action.add"),
               onClick: () => actions.add(p),
               disabledReason: piBlocked,
             },

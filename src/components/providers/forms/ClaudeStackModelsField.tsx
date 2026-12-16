@@ -100,6 +100,7 @@ interface ClaudeStackModelsFieldProps {
   isFetchingModels: boolean;
   /** 供应商地址：选择弹窗按它查各模型的窗口等参数。 */
   baseUrl?: string;
+  workbuddy?: boolean;
 }
 
 /**
@@ -113,6 +114,7 @@ export function ClaudeStackModelsField({
   onFetchModels,
   isFetchingModels,
   baseUrl = "",
+  workbuddy = false,
 }: ClaudeStackModelsFieldProps) {
   const { t } = useTranslation();
 
@@ -140,19 +142,29 @@ export function ClaudeStackModelsField({
       <div className="space-y-1">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-0.5">
-            <FormLabel>
-              {t("providerForm.stackModelsLabel", { defaultValue: "模型列表" })}
-            </FormLabel>
-            <HelpTip
-              title={t("providerForm.stackModelsLabel", {
-                defaultValue: "模型列表",
-              })}
-            >
-              {t("providerForm.stackModelDefaultHelp", {
-                defaultValue:
-                  "这些模型会出现在 Claude Code 的 /model 里，选中后请求直达这家。第一行是默认模型，也会写成这张卡的 ANTHROPIC_MODEL。",
-              })}
-            </HelpTip>
+            {workbuddy ? (
+              <span className="text-sm font-medium">
+                WorkBuddy · {t("providerForm.stackModelsLabel")}
+              </span>
+            ) : (
+              <>
+                <FormLabel>
+                  {t("providerForm.stackModelsLabel", {
+                    defaultValue: "模型列表",
+                  })}
+                </FormLabel>
+                <HelpTip
+                  title={t("providerForm.stackModelsLabel", {
+                    defaultValue: "模型列表",
+                  })}
+                >
+                  {t("providerForm.stackModelDefaultHelp", {
+                    defaultValue:
+                      "这些模型会出现在 Claude Code 的 /model 里，选中后请求直达这家。第一行是默认模型，也会写成这张卡的 ANTHROPIC_MODEL。",
+                  })}
+                </HelpTip>
+              </>
+            )}
           </div>
           <div className="flex gap-2">
             <FetchedModelPicker
@@ -183,14 +195,20 @@ export function ClaudeStackModelsField({
 
       {rows.length === 0 ? (
         <p className="text-xs leading-relaxed text-fg-2">
-          {t("providerForm.stackModelsEmpty", {
-            defaultValue:
-              "未配置模型：把这家加入聚合后，模型选择器里不会多出它的模型",
-          })}
+          {workbuddy
+            ? t("providerForm.stackModelsEmpty", {
+                defaultValue: "Add at least one model",
+              })
+            : t("providerForm.stackModelsEmpty", {
+                defaultValue:
+                  "未配置模型：把这家加入聚合后，模型选择器里不会多出它的模型",
+              })}
         </p>
       ) : (
         <div className="space-y-2">
-          <div className="hidden grid-cols-[1fr_minmax(0,1fr)_64px_36px] gap-2 px-1 text-xs font-medium text-fg-2 md:grid">
+          <div
+            className={`hidden ${workbuddy ? "grid-cols-[1fr_minmax(0,1fr)_36px]" : "grid-cols-[1fr_minmax(0,1fr)_64px_36px]"} gap-2 px-1 text-xs font-medium text-fg-2 md:grid`}
+          >
             <span>
               {t("providerForm.modelDisplayNameLabel", {
                 defaultValue: "显示名称",
@@ -201,9 +219,11 @@ export function ClaudeStackModelsField({
                 defaultValue: "实际请求模型",
               })}
             </span>
-            <span>
-              {t("providerForm.modelOneMLabel", { defaultValue: "1M" })}
-            </span>
+            {!workbuddy && (
+              <span>
+                {t("providerForm.modelOneMLabel", { defaultValue: "1M" })}
+              </span>
+            )}
             <span />
           </div>
           {rows.map((row) => {
@@ -211,7 +231,7 @@ export function ClaudeStackModelsField({
             return (
               <div
                 key={row.rowId}
-                className="grid grid-cols-1 gap-2 md:grid-cols-[1fr_minmax(0,1fr)_64px_36px]"
+                className={`grid grid-cols-1 gap-2 ${workbuddy ? "md:grid-cols-[1fr_minmax(0,1fr)_36px]" : "md:grid-cols-[1fr_minmax(0,1fr)_64px_36px]"}`}
               >
                 <ImeSafeInput
                   value={row.displayName ?? ""}
@@ -251,20 +271,22 @@ export function ClaudeStackModelsField({
                     />
                   )}
                 </div>
-                <label className="flex h-9 items-center gap-2 text-sm text-fg-2">
-                  <Checkbox
-                    checked={
-                      row.oneM === true || hasClaudeOneMMarker(row.model)
-                    }
-                    onCheckedChange={(checked) =>
-                      updateRow(row.rowId, {
-                        model: stripClaudeOneMMarker(row.model),
-                        oneM: checked === true,
-                      })
-                    }
-                  />
-                  {t("providerForm.modelOneMLabel", { defaultValue: "1M" })}
-                </label>
+                {!workbuddy && (
+                  <label className="flex h-9 items-center gap-2 text-sm text-fg-2">
+                    <Checkbox
+                      checked={
+                        row.oneM === true || hasClaudeOneMMarker(row.model)
+                      }
+                      onCheckedChange={(checked) =>
+                        updateRow(row.rowId, {
+                          model: stripClaudeOneMMarker(row.model),
+                          oneM: checked === true,
+                        })
+                      }
+                    />
+                    {t("providerForm.modelOneMLabel", { defaultValue: "1M" })}
+                  </label>
+                )}
                 <HoverTip content={t("common.delete")}>
                   <Button
                     type="button"

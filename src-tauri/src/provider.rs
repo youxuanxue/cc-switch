@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+use crate::error::AppError;
 use crate::provider_kind::ProviderKind;
 
 pub(crate) fn parse_billing_multiplier(raw: &str) -> Result<rust_decimal::Decimal, String> {
@@ -837,6 +838,8 @@ impl ProviderManager {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UniversalProviderApps {
     #[serde(default)]
+    pub workbuddy: bool,
+    #[serde(default)]
     pub claude: bool,
     #[serde(default)]
     pub codex: bool,
@@ -1223,6 +1226,58 @@ requires_openai_auth = true"#
             icon_color: self.icon_color.clone(),
             in_failover_queue: false,
         })
+    }
+
+    pub(crate) fn to_workbuddy_provider(&self) -> Result<Provider, AppError> {
+        let base = Self::openai_style_base_url(self.base_url.trim());
+        crate::workbuddy_config::validate_gateway(&base)?;
+        if self.api_key.trim().is_empty() {
+            return Err(AppError::InvalidInput(
+                "WorkBuddy requires an API key".into(),
+            ));
+        }
+        let catalog = self
+            .meta
+            .as_ref()
+            .and_then(|m| m.stack_models.as_deref())
+            .unwrap_or_default();
+        let models: Vec<_> = catalog
+            .iter()
+            .map(|entry| {
+                let id = entry.model.trim();
+                let label = entry
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id);
+                let mut row = serde_json::json!({
+                    "id": id, "name": format!("{} · {label}", self.name), "supportsToolCall": true
+                });
+                if id.starts_with("gpt-") || id.starts_with("codex-") {
+                    row["url"] = format!("{base}/responses").into();
+                    row["api"] = "openai-responses".into();
+                }
+                row
+            })
+            .collect();
+        let settings = serde_json::json!({
+            "vendor": self.name, "url": format!("{base}/chat/completions"),
+            "apiKey": self.api_key.trim(), "models": models
+        });
+        crate::workbuddy_config::validate_provider(&settings)?;
+        let mut child = Provider::with_id(
+            format!("universal-workbuddy-{}", self.id),
+            self.name.clone(),
+            settings,
+            self.website_url.clone(),
+        );
+        child.category = Some("aggregator".into());
+        child.icon = self.icon.clone();
+        child.icon_color = self.icon_color.clone();
+        child.created_at = self.created_at;
+        child.notes = self.notes.clone();
+        Ok(child)
     }
 
     fn default_pi_api(base_url: &str) -> &'static str {

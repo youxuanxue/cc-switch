@@ -208,6 +208,29 @@ pub fn edition_for(settings: &crate::settings::AppSettings) -> WorkBuddyEdition 
 
 /// 条目归属标记：值是 CC Switch 的供应商 id。WorkBuddy 不校验未知字段，会原样保留。
 pub(crate) const OWNER_FIELD: &str = "ccSwitchProviderId";
+pub(crate) const UNIVERSAL_PREFIX: &str = "universal-workbuddy-";
+
+pub(crate) fn validate_gateway(base: &str) -> Result<(), AppError> {
+    if url::Url::parse(base).is_ok_and(|url| {
+        let local = match url.host() {
+            Some(url::Host::Domain("localhost")) => true,
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+        (url.scheme() == "https" || (local && url.scheme() == "http"))
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    }) {
+        return Ok(());
+    }
+    Err(AppError::InvalidInput(
+        "WorkBuddy requires HTTPS or a loopback gateway".into(),
+    ))
+}
 
 /// 供应商层面的字段，写入时复制到每个模型条目（条目自己的同名字段优先）。
 const SHARED_FIELDS: [&str; 4] = ["vendor", "url", "apiKey", "api"];
@@ -1031,6 +1054,86 @@ fn model_owners_at(path: &Path) -> Result<Vec<WorkBuddyModelOwner>, AppError> {
 pub(crate) fn set_provider(id: &str, config: &Value) -> Result<(), AppError> {
     validate_provider(config)?;
     update(&config_path(), id, Some(config))
+}
+
+/// Universal cards share one custom catalog per edition. Native account cards
+/// and ordinary additive writes continue to use their own paths.
+pub(crate) fn apply_universal<T>(
+    id: &str,
+    config: Option<&Value>,
+    activate: bool,
+    commit: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let current = config_path();
+    let mut changes = Vec::new();
+    for edition in WorkBuddyEdition::ALL {
+        let path = config_path_for(edition);
+        if changes.iter().any(|(p, _, _)| p == &path) {
+            continue;
+        }
+        let before = crate::live::engine::read_current(&path)?;
+        let mut document = read(&path)?;
+        let models = models_of(&document)?;
+        let owned = models.iter().any(|m| owner_of(m) == Some(id));
+        let selected = models
+            .iter()
+            .any(|m| owner_of(m).is_some_and(|owner| owner.starts_with(UNIVERSAL_PREFIX)));
+        if !owned && !(path == current && config.is_some() && (activate || !selected)) {
+            continue;
+        }
+        if let Some(config) = config {
+            validate_provider(config)?;
+            let entries = expand_entries(id, config);
+            for model in &entries {
+                validate_gateway(model["url"].as_str().unwrap_or_default())?;
+            }
+            document.insert("models".into(), Value::Array(entries));
+            document.remove("availableModels");
+        } else {
+            let kept = models
+                .iter()
+                .filter(|m| owner_of(m) != Some(id))
+                .cloned()
+                .collect();
+            document.insert("models".into(), Value::Array(kept));
+        }
+        let after = serde_json::to_vec_pretty(&document)
+            .map_err(|source| AppError::JsonSerialize { source })?;
+        if before.as_deref() != Some(&after) {
+            changes.push((path, before, after));
+        }
+    }
+    let mut published = 0;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for (path, before, after) in &changes {
+            if &crate::live::engine::read_current(path)? != before {
+                return Err(AppError::Conflict(
+                    "WorkBuddy models changed during save".into(),
+                ));
+            }
+            atomic_write_private(path, after)?;
+            published += 1;
+        }
+        commit()
+    }));
+    let rollback = || {
+        for (path, before, after) in changes[..published].iter().rev() {
+            if crate::live::engine::read_current(path)?.as_ref() != Some(after) {
+                return Err(AppError::Conflict(
+                    "WorkBuddy models changed during rollback".into(),
+                ));
+            }
+            match before {
+                Some(bytes) => atomic_write_private(path, bytes)?,
+                None => fs::remove_file(path).map_err(|e| AppError::io(path, e))?,
+            }
+        }
+        Ok(())
+    };
+    crate::sync_utils::resume_after_rollback(outcome, rollback).or_else(|error| {
+        rollback()?;
+        Err(error)
+    })
 }
 
 pub(crate) fn remove_provider(id: &str) -> Result<(), AppError> {

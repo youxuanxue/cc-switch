@@ -4467,6 +4467,8 @@
     "nonStreaming": "Non-Streaming Timeout"
   },
   "universalProvider": {
+    "workbuddyReplace": "Activating a shared provider replaces all custom models in this edition. Built-in models stay available. Restart WorkBuddy to apply.",
+    "workbuddyUrl": "Use HTTPS or a loopback address.",
     "duplicate": "Duplicate",
     "duplicatedAndSynced": "Universal provider duplicated and synced",
     "duplicateError": "Failed to duplicate universal provider",

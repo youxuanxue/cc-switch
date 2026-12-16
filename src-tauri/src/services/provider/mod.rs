@@ -5305,6 +5305,111 @@ wire_api = "responses"
 
     #[test]
     #[serial]
+    fn workbuddy_save_and_switch() {
+        with_test_home(|state, home| {
+            let path = crate::workbuddy_config::config_path();
+            assert!(path.starts_with(home));
+            let read = || crate::config::read_json_file::<Value>(&path).unwrap();
+            let save = |source: &Value| {
+                ProviderService::upsert_universal(
+                    state,
+                    serde_json::from_value(source.clone()).unwrap(),
+                )
+            };
+            let mut source = json!({
+                "id":"a","name":"A","apps":{"workbuddy":true},"providerType":"custom",
+                "baseUrl":"https://a.example","apiKey":"test-a",
+                "meta":{"stackModels":[{"model":"gpt-example"},{"model":"shared"}]}
+            });
+            crate::config::write_json_file(
+                &path,
+                &json!({"models":[{"id":"old"}],"availableModels":["old"],"extra":42}),
+            )
+            .unwrap();
+            save(&source).unwrap();
+            assert_eq!(read()["models"][0]["url"], "https://a.example/v1/responses");
+            assert_eq!(read()["extra"], 42);
+            assert!(read().get("availableModels").is_none());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            source["meta"]["stackModels"] = json!([{"model":"shared"}]);
+            source["apiKey"] = json!("rotated");
+            save(&source).unwrap();
+            assert_eq!(read()["models"].as_array().unwrap().len(), 1);
+            assert_eq!(read()["models"][0]["apiKey"], "rotated");
+            source["id"] = json!("b");
+            source["baseUrl"] = json!("https://b.example/v1");
+            save(&source).unwrap();
+            assert_eq!(
+                read()["models"][0]["url"],
+                "https://a.example/v1/chat/completions"
+            );
+            ProviderService::switch(state, AppType::WorkBuddy, "universal-workbuddy-b").unwrap();
+            assert_eq!(
+                read()["models"][0]["url"],
+                "https://b.example/v1/chat/completions"
+            );
+            let before = read();
+            for models in [
+                json!([]),
+                json!([{"model":" " }]),
+                json!([{"model":"x"},{"model":"x"}]),
+            ] {
+                let mut bad = source.clone();
+                bad["meta"]["stackModels"] = models;
+                assert!(save(&bad).is_err());
+            }
+            let mut bad = source.clone();
+            bad["baseUrl"] = json!("http://remote.example");
+            assert!(save(&bad).is_err());
+            assert_eq!(read(), before);
+            state.db.conn.lock().unwrap().execute_batch(
+                "CREATE TRIGGER reject_source BEFORE INSERT ON settings WHEN NEW.key='universal_providers'
+                 BEGIN SELECT RAISE(ABORT, 'forced parent failure'); END;"
+            ).unwrap();
+            source["apps"]["workbuddy"] = json!(false);
+            assert!(save(&source).is_err());
+            assert!(ProviderService::delete_universal(state, "b").is_err());
+            assert_eq!(read(), before);
+            assert!(
+                state
+                    .db
+                    .get_universal_provider("b")
+                    .unwrap()
+                    .unwrap()
+                    .apps
+                    .workbuddy
+            );
+            assert!(state
+                .db
+                .provider_exists("universal-workbuddy-b", &AppType::WorkBuddy)
+                .unwrap());
+            state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER reject_source")
+                .unwrap();
+            save(&source).unwrap();
+            assert_eq!(read()["models"], json!([]));
+            ProviderService::sync_universal_to_apps(state, "a").unwrap();
+            assert_eq!(read()["models"][0]["apiKey"], "rotated");
+            fs::write(&path, b"{").unwrap();
+            assert!(ProviderService::delete_universal(state, "a").is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"{");
+            assert!(state.db.get_universal_provider("a").unwrap().is_some());
+        });
+    }
+
+    #[test]
+    #[serial]
     fn universal_provider_icon_is_validated_on_save_and_sync() {
         with_test_home(|state, _home| {
             let mut universal = UniversalProvider::new(
@@ -8348,6 +8453,21 @@ impl ProviderService {
             .get(id)?
             .ok_or_else(|| AppError::Message(format!("供应商 {id} 不存在")))?;
         let providers = &rows.readable;
+        if app_type == AppType::WorkBuddy
+            && id.starts_with(crate::workbuddy_config::UNIVERSAL_PREFIX)
+        {
+            let mut child = _provider.clone();
+            Self::set_provider_live_config_managed(&mut child, true);
+            return crate::workbuddy_config::apply_universal(
+                id,
+                Some(&child.settings_config),
+                true,
+                || {
+                    state.db.save_provider(&app_type, &child)?;
+                    Ok(SwitchResult::default())
+                },
+            );
+        }
         // WorkBuddy 官方登录卡不写 models.json，卡片的「添加」走账号切换（还原绑定账号的登录文件）
         if app_type == AppType::WorkBuddy
             && crate::workbuddy_config::is_official_provider(_provider)
@@ -9794,14 +9914,47 @@ impl ProviderService {
         state.db.get_all_universal_providers()
     }
 
-    /// 添加或更新统一供应商（不自动同步，需手动调用 sync_universal_to_apps）
+    fn persist_workbuddy_source(
+        state: &AppState,
+        id: &str,
+        source: Option<&UniversalProvider>,
+        activate: bool,
+    ) -> Result<(), AppError> {
+        let app = AppType::WorkBuddy;
+        let child_id = format!("{}{id}", crate::workbuddy_config::UNIVERSAL_PREFIX);
+        let previous = state.db.get_provider_by_id(&child_id, &app)?;
+        let mut child = source
+            .filter(|s| s.apps.workbuddy)
+            .map(UniversalProvider::to_workbuddy_provider)
+            .transpose()?;
+        if let Some(card) = child.as_mut() {
+            if let Some(old) = &previous {
+                card.sort_index = old.sort_index;
+                card.meta = old.meta.clone();
+            }
+            Self::set_provider_live_config_managed(card, true);
+        } else if previous.is_none() {
+            return match source {
+                Some(provider) => state.db.save_universal_provider(provider),
+                None => state.db.delete_universal_provider(id).map(|_| ()),
+            };
+        }
+        crate::workbuddy_config::apply_universal(
+            &child_id,
+            child.as_ref().map(|p| &p.settings_config),
+            activate,
+            || state.db.save_workbuddy_source(id, source, child.as_ref()),
+        )
+    }
+
+    /// Ordinary saves refresh an active WorkBuddy catalog without switching other apps.
     pub fn upsert_universal(
         state: &AppState,
         provider: UniversalProvider,
     ) -> Result<bool, AppError> {
         icon::validate_icon(provider.icon.as_deref())?;
-        // 保存统一供应商
-        state.db.save_universal_provider(&provider)?;
+        let _guard = lock_native_provider_operations(state, &AppType::WorkBuddy);
+        Self::persist_workbuddy_source(state, &provider.id, Some(&provider), false)?;
 
         Ok(true)
     }
@@ -9811,8 +9964,10 @@ impl ProviderService {
         // 获取统一供应商（用于删除生成的子供应商）
         let provider = state.db.get_universal_provider(id)?;
 
-        // 删除统一供应商
-        state.db.delete_universal_provider(id)?;
+        {
+            let _guard = lock_native_provider_operations(state, &AppType::WorkBuddy);
+            Self::persist_workbuddy_source(state, id, None, false)?;
+        }
 
         // A child can outlive its app flag if the parent was edited without syncing.
         if provider.is_some() {
@@ -9844,6 +9999,13 @@ impl ProviderService {
         // updated, but it must still be reported instead of returning success.
         let mut live_failures = Vec::new();
 
+        if provider.apps.workbuddy {
+            let _guard = lock_native_provider_operations(state, &AppType::WorkBuddy);
+            if let Err(error) = Self::persist_workbuddy_source(state, id, Some(&provider), true) {
+                log::warn!("WorkBuddy sync failed: {error}");
+                live_failures.push("WorkBuddy".to_string());
+            }
+        }
         // 同步到 Claude
         if let Some(mut claude_provider) = provider.to_claude_provider() {
             // 合并已有配置

@@ -4467,6 +4467,8 @@
     "nonStreaming": "Timeout (ohne Streaming)"
   },
   "universalProvider": {
+    "workbuddyReplace": "Beim Aktivieren eines gemeinsamen Anbieters werden alle eigenen Modelle dieser Edition ersetzt. Integrierte Modelle bleiben verfügbar. WorkBuddy neu starten.",
+    "workbuddyUrl": "HTTPS oder eine Loopback-Adresse verwenden.",
     "duplicate": "Duplizieren",
     "duplicatedAndSynced": "Universalanbieter dupliziert und synchronisiert",
     "duplicateError": "Universalanbieter konnte nicht dupliziert werden",
