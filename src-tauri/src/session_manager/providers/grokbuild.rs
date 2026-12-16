@@ -170,7 +170,7 @@ pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool
     Ok(true)
 }
 
-/// Remove Grok Build cwd partitions that no longer contain session directories.
+/// Only remove empty directories under Grok Build session roots.
 pub fn prune_empty_partitions() -> Result<u32, String> {
     let mut removed = 0;
     for root in session_roots() {

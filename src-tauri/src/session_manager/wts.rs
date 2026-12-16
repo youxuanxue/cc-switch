@@ -232,13 +232,8 @@ pub struct WtsRegisteredWorktreeAssessment {
     pub head: String,
     pub path: String,
     pub repo_path: String,
-    pub slug: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    pub session_count: u32,
-    pub merged: bool,
-    pub clean: bool,
-    pub removable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<String>,
 }
@@ -307,7 +302,7 @@ pub fn classify_stale_registered_wts_worktrees_with_sidebar(
             else {
                 continue;
             };
-            if assessment.removable {
+            if assessment.skip_reason.is_none() {
                 result.removable.push(assessment);
             } else {
                 result.skipped.push(assessment);
@@ -505,6 +500,22 @@ mod tests {
             &["worktree", "add", "--detach", sub.to_str().unwrap()],
         );
         let plan = super::classify_stale_registered_wts_worktrees_in(root.path(), &[]).unwrap();
+        let module_head = super::run_git(&sub, &["rev-parse", "HEAD"]).unwrap().stdout;
+        let modules = [(
+            repo.join("dev-rules"),
+            sub.clone(),
+            String::from_utf8_lossy(&module_head).trim().to_owned(),
+        )];
+        let rollback = super::cleanup::with_detached_modules(&path, &modules, || {
+            assert!(!sub.join(".git").exists());
+            Err("checkout changed".into())
+        });
+        assert_eq!(rollback.unwrap_err(), "checkout changed");
+        assert_eq!(fs::read_to_string(sub.join("README.md")).unwrap(), "seed");
+        assert_eq!(
+            super::run_git(&sub, &["rev-parse", "HEAD"]).unwrap().stdout,
+            module_head
+        );
         let item = &plan.removable[0];
         let target = super::CleanupTarget {
             path: item.path.clone(),
@@ -536,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_stale_registered_wts_worktrees_marks_no_session_worktrees_removable() {
+    fn ignored_file_created_after_preview_blocks_removal() {
         if !git_available() {
             return;
         }
@@ -562,8 +573,10 @@ mod tests {
         let result =
             super::classify_stale_registered_wts_worktrees_in(root.path(), &[]).expect("classify");
         assert_eq!(result.removable.len(), 1);
-        assert_eq!(result.removable[0].slug, "stale");
-        assert_eq!(result.removable[0].session_count, 0);
+        assert_eq!(
+            Path::new(&result.removable[0].path),
+            stale.canonicalize().unwrap()
+        );
         let item = &result.removable[0];
         fs::write(repo.join(".git/info/exclude"), ".env\n").unwrap();
         fs::write(stale.join(".env"), "keep").unwrap();
@@ -739,11 +752,20 @@ mod tests {
         .expect("classify with sidebar");
 
         assert_eq!(result.removable.len(), 1);
-        assert_eq!(result.removable[0].slug, "closed1");
+        assert_eq!(
+            Path::new(&result.removable[0].path),
+            closed_at_base_wt.canonicalize().unwrap()
+        );
         assert_eq!(result.skipped.len(), 2);
-        assert_eq!(result.skipped[0].slug, "open1");
+        assert_eq!(
+            Path::new(&result.skipped[0].path),
+            open_wt.canonicalize().unwrap()
+        );
         assert_eq!(result.skipped[0].skip_reason.as_deref(), Some("in_sidebar"));
-        assert_eq!(result.skipped[1].slug, "unmerged1");
+        assert_eq!(
+            Path::new(&result.skipped[1].path),
+            closed_unmerged_wt.canonicalize().unwrap()
+        );
         assert_eq!(result.skipped[1].skip_reason.as_deref(), Some("unmerged"));
     }
 

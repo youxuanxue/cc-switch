@@ -73,23 +73,6 @@ fn squash_requires_exact_final_head_and_merged_base() {
     assert_eq!(merged_pr(&pr, "abc", "other"), None);
 }
 
-#[test]
-#[ignore = "read-only local acceptance against ~/Codes"]
-fn preview_local_worktrees() {
-    let result =
-        classify_stale_registered_wts_worktrees(&session_manager::scan_sessions()).unwrap();
-    println!("PREVIEW {}", serde_json::to_string(&result).unwrap());
-}
-
-#[test]
-#[ignore = "read-only GitHub acceptance for sub2api PR 3452"]
-fn verify_local_squash() {
-    let repo = default_codes_dir().join("sub2api");
-    let head = output(&repo, &["rev-parse", "--verify", "a8f5f7c3d^{commit}"]).unwrap();
-    assert!(!ancestor(&repo, &head, "origin/main"));
-    assert!(merged(&repo, &head));
-}
-
 fn merged(repo: &Path, head: &str) -> bool {
     let origin = output(repo, &["remote", "get-url", "origin"]);
     let base = ["main", "master"].into_iter().find_map(|name| {
@@ -181,35 +164,29 @@ pub(super) fn assess_registered_wts_worktree(
     sidebar: &CodegSidebarSnapshot,
     active: &ActivePaths,
 ) -> Result<Option<WtsRegisteredWorktreeAssessment>, String> {
-    let Some(slug) = sibling_wts_slug(repo, path) else {
+    if sibling_wts_slug(repo, path).is_none() {
         return Ok(None);
-    };
+    }
     let branch = git_current_branch(path);
     let head = output(path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
-    let clean = git_working_tree_clean(path)?;
-    let related: Vec<_> = sessions
-        .iter()
-        .filter(|s| {
+    let live = || {
+        sessions.iter().any(|s| {
             s.project_dir
                 .as_deref()
                 .is_some_and(|dir| Path::new(dir).starts_with(path))
-        })
-        .collect();
-    let live = || {
-        related.iter().any(|s| {
-            session_manager::session_is_protected(
-                &s.provider_id,
-                &s.session_id,
-                s.source_path.as_deref(),
-                &LiveProcessView,
-                sidebar,
-            )
-            .unwrap_or(true)
+                && session_manager::session_is_protected(
+                    &s.provider_id,
+                    &s.session_id,
+                    s.source_path.as_deref(),
+                    &LiveProcessView,
+                    sidebar,
+                )
+                .unwrap_or(true)
         })
     };
     let reason = if sidebar_contains(sidebar, path) {
         Some("in_sidebar")
-    } else if !clean {
+    } else if !git_working_tree_clean(path)? {
         Some("dirty")
     } else if head.is_empty()
         || matches!(branch.as_deref(), None | Some("main" | "master"))
@@ -228,13 +205,8 @@ pub(super) fn assess_registered_wts_worktree(
     Ok(Some(WtsRegisteredWorktreeAssessment {
         path: path.to_string_lossy().replace('\\', "/"),
         repo_path: repo.to_string_lossy().replace('\\', "/"),
-        slug,
         head,
         branch,
-        session_count: related.len() as u32,
-        clean,
-        merged: reason.is_none(),
-        removable: reason.is_none(),
         skip_reason: reason.map(str::to_owned),
     }))
 }
@@ -263,18 +235,22 @@ fn remove_one(
     if let Some(reason) = current.skip_reason {
         return Err(reason);
     }
-    if current.branch.as_deref() != Some(&target.branch)
-        || current.head != target.head
-        || git_current_branch(path).as_ref() != Some(&target.branch)
-        || output(path, &["rev-parse", "HEAD"]).as_ref() != Some(&target.head)
-        || busy_git(path, &repo)
-        || ActivePaths::scan().reason(path).is_some()
-        || sidebar_contains(&codeg::load_default_codeg_sidebar_snapshot()?, path)
-        || !git_working_tree_clean(path)?
-    {
+    if current.branch.as_ref() != Some(&target.branch) || current.head != target.head {
         return Err("Checkout changed since preview".into());
     }
-    // A populated shared submodule must be detached from its own registry first.
+    let verify = || {
+        if git_current_branch(path).as_ref() != Some(&target.branch)
+            || output(path, &["rev-parse", "HEAD"]).as_ref() != Some(&target.head)
+            || busy_git(path, &repo)
+            || ActivePaths::scan().reason(path).is_some()
+            || sidebar_contains(&codeg::load_default_codeg_sidebar_snapshot()?, path)
+            || !git_working_tree_clean(path)?
+        {
+            return Err("Checkout changed during cleanup".to_string());
+        }
+        Ok(())
+    };
+    let mut modules_to_remove = Vec::new();
     if path.join(".gitmodules").exists() {
         let modules = output(
             path,
@@ -306,40 +282,80 @@ fn remove_one(
                     &["rev-parse", "--path-format=absolute", "--git-common-dir"],
                 )
             };
+            let common_dir = common(&sub).ok_or("Cannot resolve submodule repository")?;
+            let head =
+                output(&sub, &["rev-parse", "HEAD"]).ok_or("Cannot resolve submodule HEAD")?;
             if !canonical_path(&sub).starts_with(path)
                 || !sub.join(".git").is_file()
                 || !canonical.join(".git").exists()
-                || common(&sub).is_none()
-                || common(&sub) != common(&canonical)
+                || common(&canonical).as_ref() != Some(&common_dir)
+                || output(path, &["rev-parse", &format!("HEAD:{rel}")]).as_ref() != Some(&head)
                 || git_current_branch(&sub).is_some()
                 || !git_working_tree_clean(&sub)?
                 || !git_worktree_paths(&canonical)?.contains(&sub)
             {
                 return Err("Submodule requires manual review".into());
             }
-            let removal = run_git(
-                &canonical,
-                &[
-                    "worktree",
-                    "remove",
-                    "--",
-                    sub.to_str().ok_or("Invalid path")?,
-                ],
-            )?;
-            if !removal.status.success() {
-                return Err(String::from_utf8_lossy(&removal.stderr).into_owned());
-            }
-            fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+            modules_to_remove.push((canonical, sub, head));
         }
     }
-    if git_current_branch(path).as_ref() != Some(&target.branch)
-        || output(path, &["rev-parse", "HEAD"]).as_ref() != Some(&target.head)
-        || busy_git(path, &repo)
-        || !git_working_tree_clean(path)?
-    {
-        return Err("Checkout changed during cleanup".into());
+    verify()?;
+    with_detached_modules(path, &modules_to_remove, || {
+        if !modules_to_remove.is_empty() {
+            verify()?;
+        }
+        remove_checkout(&repo, path)
+    })
+}
+
+pub(super) fn with_detached_modules(
+    path: &Path,
+    modules_to_remove: &[(PathBuf, PathBuf, String)],
+    remove_parent: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut detached = 0;
+    let removal = (|| {
+        for (canonical, sub, _) in modules_to_remove {
+            remove_checkout(canonical, sub)?;
+            detached += 1;
+            fs::create_dir_all(sub).map_err(|e| e.to_string())?;
+        }
+        remove_parent()
+    })();
+    if let Err(mut error) = removal {
+        for (canonical, sub, head) in modules_to_remove[..detached].iter().rev() {
+            if !path.is_dir()
+                || output(
+                    canonical,
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        "--",
+                        sub.to_str().ok_or("Invalid path")?,
+                        head,
+                    ],
+                )
+                .is_none()
+            {
+                error.push_str(&format!("; could not restore {} at {head}", sub.display()));
+            }
+        }
+        return Err(error);
     }
-    let result = run_git(&repo, &["worktree", "remove", "--", &target.path])?;
+    Ok(())
+}
+
+fn remove_checkout(repo: &Path, path: &Path) -> Result<(), String> {
+    let result = run_git(
+        repo,
+        &[
+            "worktree",
+            "remove",
+            "--",
+            path.to_str().ok_or("Invalid path")?,
+        ],
+    )?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).into_owned());
     }

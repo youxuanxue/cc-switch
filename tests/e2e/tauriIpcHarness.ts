@@ -333,6 +333,8 @@ export async function installTauriIpcHarness(
           return { action: "launched" };
         case "spawn_session_pty":
           return { action: "launched", ptyId: "e2e-session-pty" };
+        case "prune_session_storage":
+          return 0;
         case "classify_stale_registered_wts_worktrees":
           return fixture.worktrees;
         case "remove_stale_registered_wts_worktrees": {

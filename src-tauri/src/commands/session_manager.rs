@@ -389,8 +389,7 @@ pub async fn session_pty_kill(ptyId: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn prune_session_storage(
-) -> Result<session_manager::prune::SessionStoragePruneResult, String> {
+pub async fn prune_session_storage() -> Result<u32, String> {
     tauri::async_runtime::spawn_blocking(session_manager::prune::prune_session_storage)
         .await
         .map_err(|e| format!("Failed to prune session storage: {e}"))?

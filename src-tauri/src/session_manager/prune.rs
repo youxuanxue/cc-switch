@@ -1,38 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-
 use crate::config::get_home_dir;
 
-use super::codeg::{self, CodegPruneResult};
+use super::codeg;
 use super::providers::utils::remove_empty_dir;
 use super::providers::{claude, codex, cursor, gemini, grokbuild};
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionStoragePruneResult {
-    pub cursor: cursor::CursorPruneResult,
-    pub claude_partitions_removed: u32,
-    pub codex_empty_dirs_removed: u32,
-    pub gemini_partitions_removed: u32,
-    pub grok_partitions_removed: u32,
-    pub cursor_desktop_workspaces_removed: u32,
-    pub cursor_desktop_workspaces_retained: u32,
-    pub codeg: CodegPruneResult,
-}
-
-impl SessionStoragePruneResult {
-    pub fn total_removed(&self) -> u32 {
-        self.cursor.total_removed()
-            + self.claude_partitions_removed
-            + self.codex_empty_dirs_removed
-            + self.gemini_partitions_removed
-            + self.grok_partitions_removed
-            + self.cursor_desktop_workspaces_removed
-            + self.codeg.total_removed()
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorDesktopWorkspacePruneResult {
@@ -40,19 +13,15 @@ pub struct CursorDesktopWorkspacePruneResult {
     pub retained: u32,
 }
 
-pub fn prune_session_storage() -> Result<SessionStoragePruneResult, String> {
-    let desktop = prune_orphan_cursor_desktop_workspaces()?;
-    let codeg = codeg::prune_non_sidebar_codeg_state()?;
-    Ok(SessionStoragePruneResult {
-        cursor: cursor::prune_empty_agent_cli_buckets()?,
-        claude_partitions_removed: claude::prune_empty_partitions()?,
-        codex_empty_dirs_removed: codex::prune_empty_date_dirs()?,
-        gemini_partitions_removed: gemini::prune_empty_partitions()?,
-        grok_partitions_removed: grokbuild::prune_empty_partitions()?,
-        cursor_desktop_workspaces_removed: desktop.removed,
-        cursor_desktop_workspaces_retained: desktop.retained,
-        codeg,
-    })
+pub fn prune_session_storage() -> Result<u32, String> {
+    let mut removed = codeg::prune_non_sidebar_codeg_state()?;
+    removed += prune_orphan_cursor_desktop_workspaces()?.removed;
+    removed += cursor::prune_empty_agent_cli_buckets()?.total_removed();
+    removed += claude::prune_empty_partitions()?;
+    removed += codex::prune_empty_date_dirs()?;
+    removed += gemini::prune_empty_partitions()?;
+    removed += grokbuild::prune_empty_partitions()?;
+    Ok(removed)
 }
 
 /// Remove Cursor Desktop workspace metadata under `~/.cursor/projects/` when the

@@ -25,10 +25,6 @@ const readStaleCleanupDays = (): number => {
   }
 };
 
-/**
- * Stale-session / WTS / empty-bucket prune dialogs and prune API.
- * Kept out of SessionManagerPage so upstream reader-shell edits collide less.
- */
 export function useSessionPrune() {
   const queryClient = useQueryClient();
   const [staleCleanupOpen, setStaleCleanupOpen] = useState(false);
@@ -100,18 +96,7 @@ export function useSessionPrune() {
         );
       }
       if (storage) {
-        const r = await sessionsApi.pruneSessionStorage();
-        result.storage =
-          r.cursor.bucketsRemoved +
-          r.cursor.staleChatsRemoved +
-          r.cursor.orphanDirsRemoved +
-          r.claudePartitionsRemoved +
-          r.codexEmptyDirsRemoved +
-          r.geminiPartitionsRemoved +
-          r.grokPartitionsRemoved +
-          r.cursorDesktopWorkspacesRemoved +
-          (r.codeg?.conversationsRemoved ?? 0) +
-          (r.codeg?.foldersRemoved ?? 0);
+        result.storage = await sessionsApi.pruneSessionStorage();
       }
     } catch (error) {
       result.errors.push(extractErrorMessage(error) || String(error));

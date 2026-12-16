@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::get_home_dir;
@@ -36,24 +35,6 @@ impl CodegSidebarSnapshot {
             return self.protected_session_ids.contains(stripped);
         }
         false
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CodegPruneResult {
-    pub conversations_removed: u32,
-    pub folders_removed: u32,
-}
-
-impl CodegPruneResult {
-    pub fn total_removed(&self) -> u32 {
-        self.conversations_removed + self.folders_removed
-    }
-
-    pub fn merge(&mut self, other: Self) {
-        self.conversations_removed += other.conversations_removed;
-        self.folders_removed += other.folders_removed;
     }
 }
 
@@ -255,27 +236,27 @@ pub fn load_codeg_sidebar_snapshot_from_db(db_path: &Path) -> Result<CodegSideba
     Ok(snapshot)
 }
 
-pub fn prune_non_sidebar_codeg_state() -> Result<CodegPruneResult, String> {
-    let mut total = CodegPruneResult::default();
+pub fn prune_non_sidebar_codeg_state() -> Result<u32, String> {
+    let mut total = 0;
     for db_path in candidate_codeg_db_paths(&get_home_dir())? {
-        total.merge(prune_non_sidebar_codeg_state_in(&db_path)?);
+        total += prune_non_sidebar_codeg_state_in(&db_path)?;
     }
     Ok(total)
 }
 
-fn prune_non_sidebar_codeg_state_in(db_path: &Path) -> Result<CodegPruneResult, String> {
-    let mut total = CodegPruneResult::default();
+fn prune_non_sidebar_codeg_state_in(db_path: &Path) -> Result<u32, String> {
     let conn = open_readwrite(db_path)?;
     read_opened_conversation_ids(&conn)?;
-    if table_exists(&conn, "conversation")? && table_exists(&conn, "folder")? {
-        total.folders_removed+=conn.execute(
+    if !table_exists(&conn, "conversation")? || !table_exists(&conn, "folder")? {
+        return Ok(0);
+    }
+    let removed = conn.execute(
                 "UPDATE folder SET deleted_at=?1
                  WHERE deleted_at IS NULL AND is_open=0 AND COALESCE(kind,'regular') != 'chat'
                  AND NOT EXISTS (SELECT 1 FROM conversation WHERE folder_id=folder.id AND deleted_at IS NULL)",
                 [chrono::Utc::now().to_rfc3339()]
-            ).map_err(|err|err.to_string())? as u32;
-    }
-    Ok(total)
+            ).map_err(|err|err.to_string())?;
+    Ok(removed as u32)
 }
 
 fn normalize_path_key(path: &Path) -> PathBuf {
@@ -395,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_protects_open_sidebar_conversations_and_tracks_closed_folders() {
+    fn snapshot_protects_open_sidebar_conversations_and_pinned_sessions() {
         let root = tempdir().expect("tempdir");
         let open_dir = root.path().join("sub2api-main-open");
         let closed_dir = root.path().join("sub2api-main-closed");
@@ -478,8 +459,16 @@ mod tests {
         .expect("insert conversations");
 
         let result = prune_non_sidebar_codeg_state_in(&db_path).expect("prune");
-        assert_eq!(result.conversations_removed, 0);
-        assert_eq!(result.folders_removed, 1);
+        assert_eq!(result, 1);
+        assert_eq!(
+            conn.query_row(
+                "SELECT id FROM folder WHERE deleted_at IS NOT NULL",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
 
         let open_deleted: Option<String> = conn
             .query_row(

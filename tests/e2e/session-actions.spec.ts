@@ -1,6 +1,4 @@
 import { expect, test } from "@playwright/test";
-import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
 import { getRecordedInvokes, installTauriIpcHarness } from "./tauriIpcHarness";
 
 const cleanupSessions = ["Idle", "Live"].map((title) => ({
@@ -90,62 +88,28 @@ test("cleanup requires an explicit scope when multiple repositories are visible"
   ]);
 });
 
-test("local sub2api cleanup preview matches Finder", async ({ page }) => {
-  test.skip(
-    !process.env.CC_SWITCH_SUB2API_PREVIEW,
-    "Requires local sub2api worktrees",
-  );
-  test.setTimeout(180000);
-  const stdout = execFileSync(
-    "cargo",
-    [
-      "test",
-      "--manifest-path",
-      "src-tauri/Cargo.toml",
-      "--lib",
-      "preview_local_worktrees",
-      "--",
-      "--ignored",
-      "--nocapture",
-    ],
-    { encoding: "utf8" },
-  );
-  const worktrees = JSON.parse(stdout.split("PREVIEW ")[1].split("\n")[0]);
-  const repoPath = `${process.env.HOME}/Codes/sub2api`;
-  const finder = readdirSync(`${process.env.HOME}/Codes`, {
-    withFileTypes: true,
-  })
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith("sub2api-"))
-    .map((entry) => `${process.env.HOME}/Codes/${entry.name}`)
-    .sort();
-  const listed = [...worktrees.skipped, ...worktrees.removable].filter(
-    (i) => i.repoPath === repoPath,
-  );
-  expect(listed.map((i) => i.path).sort()).toEqual(finder);
-  const rows = worktrees.skipped.filter(
-    (i: { repoPath: string }) => i.repoPath === repoPath,
-  );
-  const count = (reason: string) =>
-    rows.filter((i: { skipReason: string }) => i.skipReason === reason).length;
-  await installTauriIpcHarness(page, { sessions: [], worktrees });
+test("cleanup explains all retained worktrees when none can be removed", async ({
+  page,
+}) => {
+  const repoPath = "/work/sub2api";
+  const skipped = ["dirty", "dirty", "in_sidebar"].map((skipReason, index) => ({
+    repoPath,
+    path: repoPath + "-wt-" + index,
+    skipReason,
+  }));
+  await installTauriIpcHarness(page, {
+    sessions: [],
+    worktrees: { removable: [], skipped },
+  });
   await page.goto("/");
   await page.getByRole("button", { name: "清理", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("combobox").selectOption(repoPath);
-  await expect(dialog).toContainText(`保留 ${rows.length} 个工作目录`);
-  await expect(dialog).toContainText(`有本地改动 · ${count("dirty")}`);
-  await expect(dialog).toContainText(
-    `在 Codeg 侧栏打开 · ${count("in_sidebar")}`,
-  );
-  await dialog.getByText(/有本地改动/).click();
-  const firstDirty = rows.find(
-    (item: { skipReason: string }) => item.skipReason === "dirty",
-  );
-  await expect(
-    dialog
-      .getByText(firstDirty.path.split("/").pop(), { exact: false })
-      .first(),
-  ).toBeVisible();
+  await expect(dialog).toContainText("保留 3 个工作目录");
+  await expect(dialog).toContainText("在 Codeg 侧栏打开 · 1");
+  await dialog.getByText("有本地改动 · 2").click();
+  await expect(dialog.getByText(skipped[0].path)).toBeVisible();
+  await expect(dialog.getByText(skipped[1].path)).toBeVisible();
   await expect(dialog.getByRole("button", { name: "确认清理" })).toBeDisabled();
 });
 

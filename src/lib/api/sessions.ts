@@ -59,40 +59,11 @@ export interface SessionLiveProbe {
   sourcePath?: string | null;
 }
 
-export interface CursorPruneResult {
-  bucketsRemoved: number;
-  staleChatsRemoved: number;
-  orphanDirsRemoved: number;
-  bucketsRetained: number;
-  scannableChatsRetained: number;
-}
-
-export interface CodegPruneResult {
-  conversationsRemoved: number;
-  foldersRemoved: number;
-}
-
-export interface SessionStoragePruneResult {
-  cursor: CursorPruneResult;
-  claudePartitionsRemoved: number;
-  codexEmptyDirsRemoved: number;
-  geminiPartitionsRemoved: number;
-  grokPartitionsRemoved: number;
-  cursorDesktopWorkspacesRemoved: number;
-  cursorDesktopWorkspacesRetained: number;
-  codeg?: CodegPruneResult;
-}
-
 export interface WtsRegisteredWorktreeAssessment {
   head: string;
   path: string;
   repoPath: string;
-  slug: string;
   branch?: string | null;
-  sessionCount: number;
-  merged: boolean;
-  clean: boolean;
-  removable: boolean;
   skipReason?: string | null;
 }
 
@@ -195,7 +166,7 @@ export const sessionsApi = {
     return await invoke("classify_session_live_states", { items });
   },
 
-  async pruneSessionStorage(): Promise<SessionStoragePruneResult> {
+  async pruneSessionStorage(): Promise<number> {
     return await invoke("prune_session_storage");
   },
 

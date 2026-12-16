@@ -507,7 +507,7 @@ pub fn delete_session(_root: &Path, path: &Path, session_id: &str) -> Result<boo
     Ok(true)
 }
 
-/// Remove Gemini tmp project directories whose `chats/` folder has no session JSON files.
+/// Only remove empty directories in Gemini's temporary workspace.
 pub fn prune_empty_partitions() -> Result<u32, String> {
     super::utils::remove_empty_dirs_under(
         &crate::gemini_config::get_gemini_dir().join("tmp"),
