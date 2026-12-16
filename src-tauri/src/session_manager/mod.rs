@@ -418,14 +418,8 @@ fn delete_session_source(
     }
 
     let roots = provider_roots(provider_id)?;
-    let deleted =
-        delete_session_with_roots(provider_id, session_id, Path::new(source_path), &roots)?;
-    if provider_id == "cursor" && deleted {
-        // Only tidy Cursor Agent CLI empty buckets after a chat delete.
-        // Cross-tool / Desktop / WTS prune stays behind the explicit cleanup action.
-        let _ = cursor::prune_empty_agent_cli_buckets();
-    }
-    Ok(deleted)
+    // The provider owns local sidecar cleanup. Global pruning requires all-project scope.
+    delete_session_with_roots(provider_id, session_id, Path::new(source_path), &roots)
 }
 
 pub fn delete_sessions(requests: &[DeleteSessionRequest]) -> Vec<DeleteSessionOutcome> {

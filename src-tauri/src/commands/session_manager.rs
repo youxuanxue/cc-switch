@@ -389,8 +389,7 @@ pub async fn session_pty_kill(ptyId: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn prune_session_storage(
-) -> Result<session_manager::prune::SessionStoragePruneResult, String> {
+pub async fn prune_session_storage() -> Result<u32, String> {
     tauri::async_runtime::spawn_blocking(session_manager::prune::prune_session_storage)
         .await
         .map_err(|e| format!("Failed to prune session storage: {e}"))?
@@ -409,10 +408,20 @@ pub async fn classify_stale_registered_wts_worktrees(
 
 #[tauri::command]
 pub async fn remove_stale_registered_wts_worktrees(
-    paths: Vec<String>,
+    targets: Vec<session_manager::wts::CleanupTarget>,
+    delete_branches: bool,
+    progress: tauri::ipc::Channel<usize>,
 ) -> Result<session_manager::wts::RemoveStaleRegisteredWtsResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        session_manager::wts::remove_stale_registered_wts_worktrees(&paths)
+        Ok(session_manager::wts::remove_stale_registered_wts_worktrees(
+            &session_manager::wts::default_codes_dir(),
+            &targets,
+            &session_manager::scan_sessions(),
+            delete_branches,
+            |done| {
+                let _ = progress.send(done);
+            },
+        ))
     })
     .await
     .map_err(|e| format!("Failed to remove stale registered WTS worktrees: {e}"))?

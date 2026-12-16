@@ -1388,9 +1388,7 @@ export function SessionManagerPage({
                   className="h-4 w-4 text-fg-2"
                   strokeWidth={1.75}
                 />
-                {t("sessionManager.staleCleanupTooltip", {
-                  defaultValue: "清理会话",
-                })}
+                {t("sessionManager.cleanup.action", "清理")}
               </Button>
               <Button
                 variant="solid"
@@ -2035,27 +2033,23 @@ export function SessionManagerPage({
           })();
         }}
       />
-      <SessionManagerPruneDialogs
-        sessions={matches}
-        staleCleanupOpen={prune.staleCleanupOpen}
-        onStaleCleanupOpenChange={prune.setStaleCleanupOpen}
-        wtsCleanupOpen={prune.wtsCleanupOpen}
-        onWtsCleanupOpenChange={prune.setWtsCleanupOpen}
-        staleCleanupDays={prune.staleCleanupDays}
-        onConfirmDelete={(targets, mode, days) => {
-          if (mode === "stale") {
-            prune.setStaleCleanupDays(days);
+      {prune.staleCleanupOpen && (
+        <SessionManagerPruneDialogs
+          sessions={matches}
+          currentDir={
+            selectedSessions[0]?.projectDir ??
+            projectGroups.find((group) => expanded.has(group.key))?.sessions[0]
+              ?.projectDir
           }
-          prune.setStaleCleanupOpen(false);
-          openDelete(targets, "bar");
-        }}
-        onPruneEmptyCursorBuckets={prune.pruneEmptyCursorBuckets}
-        onOpenWtsCleanup={() => {
-          prune.setStaleCleanupOpen(false);
-          prune.setWtsCleanupOpen(true);
-        }}
-        onWtsCleanupCompleted={prune.onWtsCleanupCompleted}
-      />
+          prune={prune}
+          onDeleted={(keys) =>
+            setSelectedKeys(
+              (current) =>
+                new Set([...current].filter((key) => !keys.has(key))),
+            )
+          }
+        />
+      )}
     </div>
   );
 }

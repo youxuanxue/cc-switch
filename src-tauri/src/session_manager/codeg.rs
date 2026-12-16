@@ -1,11 +1,8 @@
 use std::collections::HashSet;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::get_home_dir;
@@ -14,8 +11,6 @@ use crate::config::get_home_dir;
 pub struct CodegSidebarSnapshot {
     pub open_folder_paths: HashSet<PathBuf>,
     open_folder_keys_lower: HashSet<String>,
-    pub closed_folder_paths: HashSet<PathBuf>,
-    closed_folder_keys_lower: HashSet<String>,
     pub protected_session_ids: HashSet<String>,
 }
 
@@ -25,17 +20,6 @@ impl CodegSidebarSnapshot {
         self.open_folder_paths.contains(&normalized)
             || self
                 .open_folder_keys_lower
-                .contains(&normalized.to_string_lossy().to_ascii_lowercase())
-    }
-
-    pub fn is_closed_folder(&self, path: &Path) -> bool {
-        if self.is_open_folder(path) {
-            return false;
-        }
-        let normalized = normalize_path_key(path);
-        self.closed_folder_paths.contains(&normalized)
-            || self
-                .closed_folder_keys_lower
                 .contains(&normalized.to_string_lossy().to_ascii_lowercase())
     }
 
@@ -51,24 +35,6 @@ impl CodegSidebarSnapshot {
             return self.protected_session_ids.contains(stripped);
         }
         false
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CodegPruneResult {
-    pub conversations_removed: u32,
-    pub folders_removed: u32,
-}
-
-impl CodegPruneResult {
-    pub fn total_removed(&self) -> u32 {
-        self.conversations_removed + self.folders_removed
-    }
-
-    pub fn merge(&mut self, other: Self) {
-        self.conversations_removed += other.conversations_removed;
-        self.folders_removed += other.folders_removed;
     }
 }
 
@@ -134,26 +100,10 @@ pub fn load_codeg_sidebar_snapshot_for_home(home: &Path) -> Result<CodegSidebarS
                 .insert(path.to_string_lossy().to_ascii_lowercase());
             combined.open_folder_paths.insert(path);
         }
-        for path in snapshot.closed_folder_paths {
-            let lower = path.to_string_lossy().to_ascii_lowercase();
-            if !combined.open_folder_keys_lower.contains(&lower) {
-                combined.closed_folder_keys_lower.insert(lower);
-                combined.closed_folder_paths.insert(path);
-            }
-        }
         combined
             .protected_session_ids
             .extend(snapshot.protected_session_ids);
     }
-    let open_paths = combined.open_folder_paths.clone();
-    let open_lower = combined.open_folder_keys_lower.clone();
-    combined.closed_folder_paths.retain(|path| {
-        !open_paths.contains(path)
-            && !open_lower.contains(&path.to_string_lossy().to_ascii_lowercase())
-    });
-    combined
-        .closed_folder_keys_lower
-        .retain(|key| !combined.open_folder_keys_lower.contains(key));
     Ok(combined)
 }
 
@@ -195,20 +145,8 @@ pub fn load_codeg_sidebar_snapshot_from_db(db_path: &Path) -> Result<CodegSideba
             if is_open && !is_deleted {
                 snapshot.open_folder_keys_lower.insert(lower);
                 snapshot.open_folder_paths.insert(normalized);
-            } else {
-                snapshot.closed_folder_keys_lower.insert(lower);
-                snapshot.closed_folder_paths.insert(normalized);
             }
         }
-        let open_paths = snapshot.open_folder_paths.clone();
-        let open_lower = snapshot.open_folder_keys_lower.clone();
-        snapshot.closed_folder_paths.retain(|path| {
-            !open_paths.contains(path)
-                && !open_lower.contains(&path.to_string_lossy().to_ascii_lowercase())
-        });
-        snapshot
-            .closed_folder_keys_lower
-            .retain(|key| !snapshot.open_folder_keys_lower.contains(key));
     }
 
     let opened_tab_ids = read_opened_conversation_ids(&conn)?;
@@ -298,162 +236,27 @@ pub fn load_codeg_sidebar_snapshot_from_db(db_path: &Path) -> Result<CodegSideba
     Ok(snapshot)
 }
 
-pub fn prune_non_sidebar_codeg_state() -> Result<CodegPruneResult, String> {
-    prune_non_sidebar_codeg_state_for_home(&get_home_dir())
-}
-
-pub fn prune_non_sidebar_codeg_state_for_home(home: &Path) -> Result<CodegPruneResult, String> {
-    let mut total = CodegPruneResult::default();
-    for db_path in candidate_codeg_db_paths(home)? {
-        total.merge(prune_non_sidebar_codeg_state_in(&db_path)?);
+pub fn prune_non_sidebar_codeg_state() -> Result<u32, String> {
+    let mut total = 0;
+    for db_path in candidate_codeg_db_paths(&get_home_dir())? {
+        total += prune_non_sidebar_codeg_state_in(&db_path)?;
     }
     Ok(total)
 }
 
-pub fn prune_non_sidebar_codeg_state_in(db_path: &Path) -> Result<CodegPruneResult, String> {
-    if !db_path
-        .try_exists()
-        .map_err(|e| format!("Cannot check Codeg database: {e}"))?
-    {
-        return Ok(CodegPruneResult::default());
-    }
+fn prune_non_sidebar_codeg_state_in(db_path: &Path) -> Result<u32, String> {
     let conn = open_readwrite(db_path)?;
-    if !table_exists(&conn, "folder")? {
-        return Ok(CodegPruneResult::default());
+    read_opened_conversation_ids(&conn)?;
+    if !table_exists(&conn, "conversation")? || !table_exists(&conn, "folder")? {
+        return Ok(0);
     }
-
-    let opened_tab_ids = read_opened_conversation_ids(&conn)?;
-    let credentials = read_codeg_web_credentials(&conn);
-
-    let mut candidate_conversations: Vec<i64> = Vec::new();
-    if table_exists(&conn, "conversation")? {
-        let mut stmt = conn
-            .prepare(
-                "SELECT c.id, c.status, c.pinned_at,
-                        f.id, COALESCE(f.is_open, 0), f.deleted_at, COALESCE(f.kind, 'regular')
-                 FROM conversation c
-                 LEFT JOIN folder f ON c.folder_id = f.id
-                 WHERE c.deleted_at IS NULL",
-            )
-            .map_err(|err| format!("Failed to query Codeg conversations for prune: {err}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let id: i64 = row.get(0)?;
-                let status: Option<String> = row.get(1)?;
-                let pinned_at: Option<String> = row.get(2)?;
-                let folder_id: Option<i64> = row.get(3)?;
-                let folder_open: bool = row.get::<_, i64>(4)? != 0;
-                let folder_deleted_at: Option<String> = row.get(5)?;
-                let folder_kind: String = row.get(6)?;
-                Ok((
-                    id,
-                    status,
-                    pinned_at,
-                    folder_id,
-                    folder_open,
-                    folder_deleted_at,
-                    folder_kind,
-                ))
-            })
-            .map_err(|err| format!("Failed to read Codeg conversations for prune: {err}"))?;
-
-        for row in rows {
-            let row = row.map_err(|e| format!("Cannot read Codeg row: {e}"))?;
-            let (id, status, pinned_at, folder_id, folder_open, folder_deleted_at, folder_kind) =
-                row;
-            let status_norm = status.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-            let is_pinned = pinned_at
-                .as_deref()
-                .is_some_and(|val| !val.trim().is_empty());
-            if status_norm == "in_progress"
-                || is_pinned
-                || folder_kind == "chat"
-                || opened_tab_ids.contains(&id)
-            {
-                continue;
-            }
-            let folder_closed_or_missing = folder_id.is_none()
-                || !folder_open
-                || folder_deleted_at
-                    .as_deref()
-                    .is_some_and(|val| !val.trim().is_empty());
-            if folder_closed_or_missing {
-                candidate_conversations.push(id);
-            }
-        }
-    }
-
-    let mut candidate_folders: Vec<(i64, String)> = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, path FROM folder
-                 WHERE is_open = 0 AND deleted_at IS NULL AND COALESCE(kind, 'regular') != 'chat'",
-            )
-            .map_err(|err| format!("Failed to query closed Codeg folders: {err}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|err| format!("Failed to read closed Codeg folders: {err}"))?;
-        for row in rows {
-            let row = row.map_err(|e| format!("Cannot read Codeg row: {e}"))?;
-            candidate_folders.push(row);
-        }
-    }
-
-    let mut result = CodegPruneResult::default();
-    let now_rfc3339 = chrono::Utc::now().to_rfc3339();
-
-    for conv_id in candidate_conversations {
-        let deleted_via_api = credentials.as_ref().is_some_and(|(port, token)| {
-            post_codeg_loopback_json(
-                *port,
-                token,
-                "/api/delete_conversation",
-                &serde_json::json!({ "conversationId": conv_id }),
-            )
-        });
-        if deleted_via_api {
-            result.conversations_removed += 1;
-            continue;
-        }
-        let changed = conn
-            .execute(
-                "UPDATE conversation SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
-                rusqlite::params![&now_rfc3339, conv_id],
-            )
-            .unwrap_or(0);
-        if changed > 0 {
-            result.conversations_removed += 1;
-        }
-    }
-
-    for (folder_id, path) in candidate_folders {
-        let removed_via_api = credentials.as_ref().is_some_and(|(port, token)| {
-            post_codeg_loopback_json(
-                *port,
-                token,
-                "/api/remove_folder_from_history",
-                &serde_json::json!({ "path": path }),
-            )
-        });
-        if removed_via_api {
-            result.folders_removed += 1;
-            continue;
-        }
-        let changed = conn
-            .execute(
-                "UPDATE folder SET deleted_at = ?1 WHERE id = ?2 AND is_open = 0 AND deleted_at IS NULL",
-                rusqlite::params![&now_rfc3339, folder_id],
-            )
-            .unwrap_or(0);
-        if changed > 0 {
-            result.folders_removed += 1;
-        }
-    }
-
-    Ok(result)
+    let removed = conn.execute(
+                "UPDATE folder SET deleted_at=?1
+                 WHERE deleted_at IS NULL AND is_open=0 AND COALESCE(kind,'regular') != 'chat'
+                 AND NOT EXISTS (SELECT 1 FROM conversation WHERE folder_id=folder.id AND deleted_at IS NULL)",
+                [chrono::Utc::now().to_rfc3339()]
+            ).map_err(|err|err.to_string())?;
+    Ok(removed as u32)
 }
 
 fn normalize_path_key(path: &Path) -> PathBuf {
@@ -536,78 +339,6 @@ fn read_opened_conversation_ids(conn: &Connection) -> Result<HashSet<i64>, Strin
     Ok(ids)
 }
 
-fn read_codeg_web_credentials(conn: &Connection) -> Option<(u16, String)> {
-    let env_port = std::env::var("CODEG_PORT")
-        .ok()
-        .and_then(|val| val.trim().parse::<u16>().ok());
-    let env_token = std::env::var("CODEG_TOKEN")
-        .ok()
-        .map(|val| val.trim().to_string())
-        .filter(|val| !val.is_empty());
-
-    let mut db_port: Option<u16> = None;
-    let mut db_token: Option<String> = None;
-    if table_exists(conn, "app_metadata").unwrap_or(false) {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT key, value FROM app_metadata
-             WHERE deleted_at IS NULL AND key IN ('web_service_port', 'web_service_token')",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            }) {
-                for (key, value) in rows.flatten() {
-                    match key.as_str() {
-                        "web_service_port" => {
-                            db_port = value.trim().parse::<u16>().ok();
-                        }
-                        "web_service_token" => {
-                            let trimmed = value.trim().to_string();
-                            if !trimmed.is_empty() {
-                                db_token = Some(trimmed);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-
-    let token = env_token.or(db_token)?;
-    let port = env_port.or(db_port).unwrap_or(3080);
-    Some((port, token))
-}
-
-fn post_codeg_loopback_json(port: u16, token: &str, path: &str, payload: &Value) -> bool {
-    let body = match serde_json::to_vec(payload) {
-        Ok(bytes) => bytes,
-        Err(_) => return false,
-    };
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = Duration::from_millis(800);
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    if stream.write_all(request.as_bytes()).is_err() || stream.write_all(&body).is_err() {
-        return false;
-    }
-    let mut response = String::new();
-    if stream.read_to_string(&mut response).is_err() {
-        return false;
-    }
-    response
-        .lines()
-        .next()
-        .is_some_and(|status_line| status_line.contains(" 200 "))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_protects_open_sidebar_conversations_and_tracks_closed_folders() {
+    fn snapshot_protects_open_sidebar_conversations_and_pinned_sessions() {
         let root = tempdir().expect("tempdir");
         let open_dir = root.path().join("sub2api-main-open");
         let closed_dir = root.path().join("sub2api-main-closed");
@@ -676,8 +407,6 @@ mod tests {
 
         let snapshot = load_codeg_sidebar_snapshot_from_db(&db_path).expect("load snapshot");
         assert!(snapshot.is_open_folder(&open_dir));
-        assert!(!snapshot.is_closed_folder(&open_dir));
-        assert!(snapshot.is_closed_folder(&closed_dir));
         assert!(!snapshot.is_open_folder(&closed_dir));
 
         assert!(snapshot.is_session_protected("uuid-open-1"));
@@ -708,14 +437,15 @@ mod tests {
     }
 
     #[test]
-    fn prune_non_sidebar_codeg_state_soft_deletes_closed_folder_items_only() {
+    fn storage_cleanup_only_removes_empty_closed_folders() {
         let root = tempdir().expect("tempdir");
         let db_path = root.path().join("codeg.db");
         let conn = seed_codeg_db(&db_path);
         conn.execute(
             "INSERT INTO folder (id, name, path, is_open, deleted_at, kind) VALUES
              (1, 'open-wt', '/tmp/open-wt', 1, NULL, 'regular'),
-             (2, 'closed-wt', '/tmp/closed-wt', 0, NULL, 'regular')",
+             (2, 'closed-wt', '/tmp/closed-wt', 0, NULL, 'regular'),
+             (3, 'empty-wt', '/tmp/empty-wt', 0, NULL, 'regular')",
             [],
         )
         .expect("insert folders");
@@ -729,8 +459,16 @@ mod tests {
         .expect("insert conversations");
 
         let result = prune_non_sidebar_codeg_state_in(&db_path).expect("prune");
-        assert_eq!(result.conversations_removed, 1);
-        assert_eq!(result.folders_removed, 1);
+        assert_eq!(result, 1);
+        assert_eq!(
+            conn.query_row(
+                "SELECT id FROM folder WHERE deleted_at IS NOT NULL",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
+        );
 
         let open_deleted: Option<String> = conn
             .query_row(
@@ -754,7 +492,7 @@ mod tests {
             )
             .expect("query running conv");
         assert!(open_deleted.is_none());
-        assert!(closed_deleted.is_some());
+        assert!(closed_deleted.is_none());
         assert!(running_deleted.is_none());
     }
 }

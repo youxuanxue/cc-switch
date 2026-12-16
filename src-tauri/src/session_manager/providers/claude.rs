@@ -54,7 +54,7 @@ pub(crate) fn scan_sessions_in_root(root: &Path, status: &mut ScanStatus) -> Vec
     PARSE_CACHE.scan_with_status(files, scan_session_file, status)
 }
 
-pub fn delete_session(_root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
+pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
     let meta = parse_session(path).ok_or_else(|| {
         format!(
             "Failed to parse Claude session metadata: {}",
@@ -86,35 +86,18 @@ pub fn delete_session(_root: &Path, path: &Path, session_id: &str) -> Result<boo
         )
     })?;
 
+    if let Some(parent) = path.parent().filter(|dir| dir.parent() == Some(root)) {
+        let _ = fs::remove_dir(parent);
+    }
     Ok(true)
 }
 
-/// Remove Claude project partitions that no longer contain any `.jsonl` session files.
+/// Only remove empty directories under the Claude projects root.
 pub fn prune_empty_partitions() -> Result<u32, String> {
-    use super::utils::{dir_has_files_with_extension, remove_dir_if_present};
-
-    let root = get_claude_config_dir().join("projects");
-    if !root.is_dir() {
-        return Ok(0);
-    }
-
-    let mut removed = 0u32;
-    for entry in fs::read_dir(&root)
-        .map_err(|error| format!("Failed to read Claude projects root: {error}"))?
-        .flatten()
-    {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let partition = entry.path();
-        if dir_has_files_with_extension(&partition, "jsonl")? {
-            continue;
-        }
-        if remove_dir_if_present(&partition, "Claude project partition")? {
-            removed += 1;
-        }
-    }
-    Ok(removed)
+    super::utils::remove_empty_dirs_under(
+        &get_claude_config_dir().join("projects"),
+        "Claude project",
+    )
 }
 
 fn parse_session(path: &Path) -> Option<SessionMeta> {
