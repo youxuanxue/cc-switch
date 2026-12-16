@@ -7,6 +7,7 @@ mod catalog;
 mod cli;
 mod git_source;
 mod ops;
+mod platform_doctor;
 mod state;
 
 pub(crate) use agent::parse_agents;

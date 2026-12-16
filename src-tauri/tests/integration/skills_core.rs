@@ -782,6 +782,361 @@ fn doctor_json_fields_are_stable() {
     assert_eq!(v["projections"][0]["agent"], "codex");
 }
 
+// Exercise the real pre-DB dispatch without setup(), which creates a DB itself.
+fn platform_check(root: &Path, flags: &[&str], code: i32) -> serde_json::Value {
+    let mut args = vec!["doctor", "--platform", "--json"];
+    args.extend_from_slice(flags);
+    platform_invocation(root, &args, code)
+}
+
+fn platform_invocation(root: &Path, flags: &[&str], code: i32) -> serde_json::Value {
+    let home = root.join("empty-home");
+    fs::create_dir_all(&home).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cc-switch"))
+        .current_dir(root)
+        .env("HOME", &home)
+        .env("CC_SWITCH_TEST_HOME", &home)
+        .env("CC_SWITCH_CATALOG", root.join("wrong-catalog.yaml"))
+        .env("PATH", &home) // no Git or external programs
+        .arg("skills")
+        .args(flags)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        fs::read_dir(home).unwrap().count(),
+        0,
+        "unexpected home write"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["schema"], 1);
+    assert_eq!(json["scope"], "platform_catalog");
+    assert_eq!(json["execution_enabled"], false);
+    assert!(!json.to_string().contains("private-sentinel"));
+    json
+}
+
+#[test]
+fn platform_doctor_offline_previews_only_declared_operations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let file = root.join("skills.yaml");
+    let args = ["--catalog", "skills.yaml"];
+    write_skill(&root.join("demo"), "demo", "private-sentinel");
+    let skills = "skills:\n  - name: demo\n    recommended: true\n    source: {kind: self, path: demo}\n  - name: host-clean\n    recommended: false\n    source: {kind: git, repo: https://github.com/test/skills.git, revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, path: host-clean}\n";
+    for (schema, prefix) in [
+        (0, "repo: private-sentinel\nrevision: old\n"),
+        (1, "schema: 1\n"),
+        (2, "schema: 2\n"),
+    ] {
+        fs::write(&file, format!("{prefix}{skills}")).unwrap();
+        let report = platform_check(root, &args, 0);
+        assert_eq!(report["catalog_schema"], schema);
+        assert_eq!(report["capabilities"], serde_json::json!([]));
+    }
+    let yaml = format!("schema: 2\n{skills}    capabilities:\n      - {{capability_id: host-clean.doctor, minimum_risk: R0, approval: none}}\n      - {{capability_id: host-clean.apply, minimum_risk: R3, approval: manual_plan}}\n");
+    fs::write(&file, &yaml).unwrap();
+    let report = platform_check(root, &args, 0);
+    assert_eq!(report["status"], "ok");
+    assert_eq!(report["skills"], 2);
+    assert_eq!(report["recommended"], 1);
+    assert_eq!(report["git_pins"], 1);
+    assert_eq!(report["git_packages_verified"], false);
+    let ops = &report["capabilities"];
+    assert_eq!(ops[0]["sample"]["source"], "fixture");
+    assert_eq!(ops[0]["executable"], false);
+    assert_eq!(ops[1]["capability_id"], "host-clean.apply");
+    assert_eq!(ops[1]["executable"], false);
+    assert!(ops[1].get("sample").is_none());
+    assert_eq!(platform_check(root, &args, 0), report);
+    assert_eq!(fs::read_to_string(&file).unwrap(), yaml);
+    for (from, to, code, reason) in [
+        ("R3", "R2", 1, "policy_downgrade"),
+        ("manual_plan", "confirm_once", 1, "policy_downgrade"),
+        (
+            "host-clean.apply",
+            "private-sentinel",
+            1,
+            "unknown_capability",
+        ),
+        (
+            "host-clean.apply",
+            "host-clean.doctor",
+            1,
+            "duplicate_capability",
+        ),
+        (
+            "approval: none",
+            "command: private-sentinel, approval: none",
+            2,
+            "invalid_capabilities",
+        ),
+        ("schema: 2", "schema: 1", 2, "unknown_field"),
+        ("test/skills.git", "test/./skills.git", 1, "invalid_git_pin"),
+        ("path: host-clean", "path: other", 1, "invalid_identity"),
+        (
+            "path: host-clean",
+            "path: x y/host-clean",
+            1,
+            "invalid_identity",
+        ),
+        (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "0000000000000000000000000000000000000000",
+            1,
+            "invalid_git_pin",
+        ),
+        (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "main",
+            1,
+            "invalid_git_pin",
+        ),
+    ] {
+        fs::write(&file, yaml.replace(from, to)).unwrap();
+        let result = platform_check(root, &args, code);
+        assert_eq!(result["reason"], reason);
+        assert!(result.get("capabilities").is_none());
+    }
+}
+
+#[test]
+fn platform_doctor_enforces_r1_and_r2_approval_floors() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let file = root.join("skills.yaml");
+    let args = ["--catalog", "skills.yaml"];
+    for (risk, approval, code) in [
+        ("R1", "none", 1),
+        ("R2", "explicit_scope", 1),
+        ("R1", "explicit_scope", 0),
+        ("R2", "confirm_once", 0),
+    ] {
+        fs::write(
+            &file,
+            format!(
+                "schema: 2\nskills:\n  - name: host-clean\n    recommended: false\n    source: {{kind: git, repo: https://github.com/test/skills.git, revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, path: host-clean}}\n    capabilities:\n      - {{capability_id: host-clean.doctor, minimum_risk: {risk}, approval: {approval}}}\n"
+            ),
+        )
+        .unwrap();
+        let report = platform_check(root, &args, code);
+        if code == 0 {
+            assert_eq!(report["capabilities"][0]["minimum_risk"], risk);
+            assert_eq!(report["capabilities"][0]["approval"], approval);
+            assert_eq!(report["capabilities"][0]["executable"], false);
+        } else {
+            assert_eq!(report["reason"], "policy_downgrade");
+            assert!(report.get("capabilities").is_none());
+        }
+        assert_eq!(report["execution_enabled"], false);
+    }
+}
+
+#[test]
+fn platform_doctor_rejects_misordered_flags_without_initializing_home() {
+    let temp = tempfile::tempdir().unwrap();
+    for flags in [
+        &["--platform", "doctor", "--json", "--catalog", "missing"][..],
+        &["sync", "--platform"],
+        &["--catalog=wrong", "doctor"],
+    ] {
+        let report = platform_invocation(temp.path(), flags, 2);
+        assert_eq!(report["reason"], "expected_platform_json_catalog");
+    }
+}
+
+#[test]
+fn platform_doctor_rejects_unsorted_v1_and_legacy_top_level_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let file = root.join("skills.yaml");
+    let args = ["--catalog", "skills.yaml"];
+    write_skill(&root.join("alpha"), "alpha", "alpha");
+    write_skill(&root.join("zeta"), "zeta", "zeta");
+    fs::write(
+        &file,
+        "schema: 1\nskills:\n  - name: zeta\n    recommended: false\n    source: {kind: self, path: zeta}\n  - name: alpha\n    recommended: false\n    source: {kind: self, path: alpha}\n",
+    )
+    .unwrap();
+    let report = platform_check(root, &args, 1);
+    assert_eq!(report["status"], "blocked");
+    assert_eq!(report["reason"], "unsorted_skills");
+
+    for legacy_field in [
+        "repo: https://github.com/test/skills.git",
+        "revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        fs::write(
+            &file,
+            format!(
+                "schema: 1\n{legacy_field}\nskills:\n  - name: alpha\n    recommended: false\n    source: {{kind: self, path: alpha}}\n"
+            ),
+        )
+        .unwrap();
+        let report = platform_check(root, &args, 2);
+        assert_eq!(report["status"], "blocked");
+        assert_eq!(report["reason"], "unknown_field");
+    }
+}
+
+#[test]
+fn platform_doctor_classifies_package_format_identity_and_availability() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let args = ["--catalog", "skills.yaml"];
+    fs::create_dir(root.join("demo")).unwrap();
+    fs::write(root.join("skills.yaml"), "schema: 1\nskills:\n  - name: demo\n    recommended: false\n    source: {kind: self, path: demo}\n").unwrap();
+    for (delimiter, code) in [
+        ("---oops\n", 2),
+        ("----\n", 2),
+        ("---", 0),
+        ("---\nbody", 0),
+    ] {
+        fs::write(
+            root.join("demo/SKILL.md"),
+            format!("---\nname: demo\ndescription: hello\n{delimiter}"),
+        )
+        .unwrap();
+        let report = platform_check(root, &args, code);
+        if code != 0 {
+            assert_eq!(report["status"], "blocked");
+            assert_eq!(report["reason"], "invalid_package");
+        }
+    }
+    for (body, code, status, reason) in [
+        (
+            "---\nname: demo\ndescription: [\n---\n",
+            2,
+            "blocked",
+            "invalid_package",
+        ),
+        ("---\nname: demo\n---\n", 2, "blocked", "invalid_package"),
+        (
+            "---\nname: other\ndescription: private-sentinel\n---\n",
+            1,
+            "blocked",
+            "invalid_identity",
+        ),
+    ] {
+        fs::write(root.join("demo/SKILL.md"), body).unwrap();
+        let report = platform_check(root, &args, code);
+        assert_eq!(report["status"], status);
+        assert_eq!(report["reason"], reason);
+    }
+
+    fs::remove_file(root.join("demo/SKILL.md")).unwrap();
+    let report = platform_check(root, &args, 2);
+    assert_eq!(report["status"], "unverified");
+    assert_eq!(report["reason"], "package_unavailable");
+    fs::remove_dir(root.join("demo")).unwrap();
+    let report = platform_check(root, &args, 2);
+    assert_eq!(report["status"], "unverified");
+    assert_eq!(report["reason"], "package_unavailable");
+}
+
+#[test]
+fn platform_doctor_fails_closed_before_db_and_redacts_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let args = ["--catalog", "skills.yaml"];
+    assert_eq!(platform_check(root, &[], 2)["status"], "blocked");
+    assert_eq!(platform_check(root, &args, 2)["status"], "unverified");
+    write_skill(&root.join("demo"), "demo", "private-sentinel");
+    let skill = "  - name: demo\n    recommended: false\n    source: {kind: self, path: demo}\n";
+    for (input, code, reason) in [
+        ("schema: 1\nskills: []".into(), 2, "empty_catalog"),
+        (
+            format!(
+                "schema: 1\nskills:\n{}",
+                skill.replace("    recommended: false\n", "")
+            ),
+            2,
+            "missing_or_invalid_field",
+        ),
+        (
+            format!("schema: 1\nskills:\n{}", skill.replace(", path: demo", "")),
+            2,
+            "missing_or_invalid_field",
+        ),
+        (
+            format!("schema: 1\nskills:\n{}", skill.replace("demo", "Demo")),
+            1,
+            "invalid_identity",
+        ),
+        (
+            "schema: 2\nskills: [private-sentinel".into(),
+            2,
+            "invalid_yaml",
+        ),
+        (
+            format!("schema: null\nskills:\n{skill}"),
+            2,
+            "unsupported_schema",
+        ),
+        (
+            format!("schema: 1\nskills:\n{skill}{skill}"),
+            1,
+            "invalid_or_duplicate_name",
+        ),
+        (
+            format!(
+                "schema: 1\nskills:\n{}",
+                skill.replace("name: demo", "name: other")
+            ),
+            1,
+            "invalid_identity",
+        ),
+        (
+            format!(
+                "schema: 1\nskills:\n{}",
+                skill.replace("path: demo", "path: ../demo")
+            ),
+            1,
+            "unsafe_path",
+        ),
+        (
+            format!(
+                "schema: 1\nskills:\n{}",
+                skill.replace("path: demo", "path: /private-sentinel")
+            ),
+            1,
+            "invalid_identity",
+        ),
+        (
+            format!(
+                "schema: 1\nskills:\n{}",
+                skill.replace("kind: self", "kind: shell")
+            ),
+            1,
+            "unknown_source",
+        ),
+        (
+            format!(
+                "schema: 1\nskills:\n{}",
+                skill.replace("kind: self", "kind: self, extra: private-sentinel")
+            ),
+            2,
+            "unknown_field",
+        ),
+    ] {
+        fs::write(root.join("skills.yaml"), input).unwrap();
+        let report = platform_check(root, &args, code);
+        assert_eq!(report["status"], "blocked");
+        assert_eq!(report["reason"], reason);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root, root.join("demo/link")).unwrap();
+        fs::write(
+            root.join("skills.yaml"),
+            format!("schema: 1\nskills:\n{skill}"),
+        )
+        .unwrap();
+        assert_eq!(platform_check(root, &args, 1)["reason"], "unsafe_package");
+    }
+}
+
 #[test]
 fn cli_doctor_and_closed_install_exit_codes() {
     let (_guard, home, state) = setup();
@@ -827,6 +1182,83 @@ fn cli_doctor_and_closed_install_exit_codes() {
             .unwrap()
             .open
     );
+}
+
+#[test]
+fn cli_legacy_platform_tokens_remain_positional_arguments() {
+    let (_guard, home, state) = setup();
+    write_catalog(
+        &home,
+        &"a".repeat(40),
+        &[
+            ("--catalog", true, "catalog-v1"),
+            ("--platform", false, "platform-v1"),
+        ],
+    );
+    let invoke = |args: &[&str]| {
+        let args = args
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect::<Vec<_>>();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = skills_core::run_cli(&args, &mut stdout, &mut stderr);
+        (code, stdout, stderr)
+    };
+
+    let (code, stdout, stderr) =
+        invoke(&["skills", "open", "--agent", "codex", "--skill", "--catalog"]);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty());
+    assert!(skills_core::doctor(&state.db)
+        .unwrap()
+        .library
+        .iter()
+        .any(|skill| skill.name == "--catalog"));
+
+    let (code, stdout, stderr) = invoke(&["skills", "install", "--platform"]);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty());
+    assert!(skills_core::doctor(&state.db)
+        .unwrap()
+        .library
+        .iter()
+        .any(|skill| skill.name == "--platform"));
+
+    write_catalog(
+        &home,
+        &"b".repeat(40),
+        &[
+            ("--catalog", true, "catalog-v2"),
+            ("--platform", false, "platform-v2"),
+        ],
+    );
+    let (code, stdout, stderr) = invoke(&["skills", "upgrade", "--platform"]);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty());
+    let upgraded = fs::read_to_string(library_dir().join("--platform/SKILL.md")).unwrap();
+    assert!(upgraded.contains("platform-v2"));
+
+    let (code, stdout, stderr) = invoke(&["skills", "uninstall", "--catalog"]);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty());
+    assert!(!skills_core::doctor(&state.db)
+        .unwrap()
+        .library
+        .iter()
+        .any(|skill| skill.name == "--catalog"));
+
+    let (code, stdout, stderr) = invoke(&["skills", "import", "--platform"]);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    let stderr = String::from_utf8(stderr).unwrap();
+    assert!(stderr.contains("SKILL.md"), "{stderr}");
+    assert!(stderr.contains("--platform"), "{stderr}");
+    assert!(!stderr.contains("expected_platform_json_catalog"));
 }
 
 #[test]

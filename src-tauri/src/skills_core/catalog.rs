@@ -18,6 +18,12 @@ pub struct CatalogFile {
     pub skills: Vec<CatalogSkill>,
 }
 
+impl CatalogFile {
+    pub fn parse(raw: &str) -> Result<Self, serde_yaml::Error> {
+        serde_yaml::from_str(raw)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CatalogSkill {
     pub name: String,
@@ -108,7 +114,7 @@ pub fn load_catalog() -> Result<LoadedCatalog, AppError> {
     }
     let path = fs::canonicalize(&path).map_err(|e| AppError::io(&path, e))?;
     let raw = fs::read_to_string(&path).map_err(|e| AppError::io(&path, e))?;
-    let parsed: CatalogFile = serde_yaml::from_str(&raw)
+    let parsed = CatalogFile::parse(&raw)
         .map_err(|e| AppError::Config(format!("catalog YAML 无效: {e}")))?;
     Ok(LoadedCatalog {
         repo: parsed
