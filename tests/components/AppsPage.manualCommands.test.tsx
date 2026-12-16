@@ -237,6 +237,7 @@ describe("AppsPage install commands", () => {
       await user.click(
         screen.getByRole("button", { name: "appsPage.checkUpdates" }),
       );
+      await waitForOverlayTransition();
       await openInstallCommands(user);
       const reopened = within(screen.getByRole("dialog"));
       await user.click(reopened.getByRole("button", { name: "OpenCode" }));
