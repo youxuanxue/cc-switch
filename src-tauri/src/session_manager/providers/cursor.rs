@@ -10,9 +10,7 @@ use uuid::Uuid;
 use crate::session_manager::codeg::{self, CodegSidebarSnapshot};
 use crate::session_manager::{SessionMessage, SessionMeta};
 
-use super::utils::{
-    extract_text, remove_dir_if_present, truncate_summary, ScanStatus, TITLE_MAX_CHARS,
-};
+use super::utils::{extract_text, remove_empty_dir, truncate_summary, ScanStatus, TITLE_MAX_CHARS};
 use crate::session_manager::resume::{is_session_live, LiveProcessView, ProcessView};
 
 const PROVIDER_ID: &str = "cursor";
@@ -439,7 +437,15 @@ fn remove_chat_dir_if_not_live(
     if chat_dir_is_live(session_id, chat_dir, view)? {
         return Ok(false);
     }
-    let removed = remove_dir_if_present(chat_dir, "Cursor Agent CLI chat")?;
+    // Missing metadata is not evidence that a transcript or store is disposable.
+    if read_chat_has_conversation(chat_dir)? == Some(false) {
+        let mut entries = fs::read_dir(chat_dir).map_err(|e| e.to_string())?;
+        if entries.any(|entry| !entry.is_ok_and(|e| e.file_name() == "meta.json")) {
+            return Ok(false);
+        }
+        fs::remove_file(chat_dir.join("meta.json")).map_err(|e| e.to_string())?;
+    }
+    let removed = remove_empty_dir(chat_dir, "Cursor Agent CLI chat")?;
     if removed {
         let store = chat_dir
             .join("store.db")
@@ -1286,6 +1292,19 @@ mod tests {
         assert_eq!(result.buckets_removed, 0);
         assert_eq!(result.buckets_retained, 1);
         assert!(unknown.is_file());
+    }
+
+    #[test]
+    fn retain_orphaned_store_without_metadata() {
+        let root = tempdir().unwrap();
+        let chat = root.path().join("project").join(CHAT_ID);
+        fs::create_dir_all(&chat).unwrap();
+        fs::write(chat.join("store.db"), b"keep").unwrap();
+        let result =
+            prune_empty_agent_cli_buckets_in_with_view(root.path(), &TestProcessView::default())
+                .unwrap();
+        assert_eq!(result.orphan_dirs_removed, 0);
+        assert_eq!(fs::read(chat.join("store.db")).unwrap(), b"keep");
     }
 
     #[test]
