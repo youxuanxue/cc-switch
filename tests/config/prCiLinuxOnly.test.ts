@@ -2,7 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-const WORKFLOWS_DIR = path.resolve(__dirname, "..", "..", ".github", "workflows");
+const WORKFLOWS_DIR = path.resolve(
+  __dirname,
+  "..",
+  "..",
+  ".github",
+  "workflows",
+);
 
 const PR_RUNNER_BLOCKLIST =
   /\b(windows-latest|windows-2022|windows-2025|macos-latest|macos-14|macos-13)\b/;

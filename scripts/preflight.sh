@@ -24,6 +24,7 @@ check whitespace git diff --check
 if [[ "$area" == all || "$area" == frontend ]]; then
   check typecheck pnpm typecheck
   check formatting pnpm format:check
+  check unused-code pnpm knip
   check renderer-build pnpm build:renderer
   check unit-tests pnpm test:unit
   check cursor-session-ssot node scripts/check-cursor-session-ssot.mjs
@@ -35,7 +36,7 @@ if [[ "$area" == all || "$area" == frontend ]]; then
 fi
 if [[ "$area" == all || "$area" == backend ]]; then
   check rust-format cargo fmt --check --manifest-path src-tauri/Cargo.toml
-  check clippy cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+  check clippy cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
   check rust-tests cargo test --manifest-path src-tauri/Cargo.toml
 fi
 exit "$failed"

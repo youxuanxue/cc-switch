@@ -26,6 +26,8 @@ describe("navigation universal global page", () => {
       "auth",
       "mcp",
       "skills",
+      "skillsDiscovery",
+      "plugins",
       "prompts",
       "sessions",
       "apps",

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::session_manager::providers::cursor::{self, CursorSessionRecord};
 use crate::session_manager::resume::{
-    apply_decision, resume_decision_for_session, LiveProcessView, ResumeDecision,
+    apply_decision, resume_decision_for_session, LiveProcessView, ProcessView, ResumeDecision,
     ResumeLaunchResult,
 };
 use crate::settings::{CursorOfficialAuthMode, CursorOfficialSettings};
@@ -77,10 +77,11 @@ pub fn cursor_launch_result_from_resume(result: ResumeLaunchResult) -> CursorLau
 }
 
 fn reuse_live_session(
+    view: &dyn ProcessView,
     session_id: &str,
     source_path: Option<&Path>,
 ) -> Result<Option<CursorLaunchResult>, String> {
-    let decision = resume_decision_for_session(session_id, source_path, None, &LiveProcessView);
+    let decision = resume_decision_for_session(session_id, source_path, None, view);
     if matches!(decision, ResumeDecision::LaunchNew) {
         return Ok(None);
     }
@@ -1046,6 +1047,7 @@ fn launch_prepared<T: CursorTerminalLauncher>(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_resume_with<L: CursorSessionLookup, R: CursorCommandRunner, T: CursorTerminalLauncher>(
+    view: &dyn ProcessView,
     lookup: &L,
     runner: &R,
     terminal: &T,
@@ -1058,7 +1060,7 @@ fn launch_resume_with<L: CursorSessionLookup, R: CursorCommandRunner, T: CursorT
     validate_chat_id(session_id)?;
     let record = lookup.find_session(session_id)?;
     let live_source = cursor::live_writer_source_path(&record.metadata_path);
-    if let Some(result) = reuse_live_session(session_id, Some(&live_source))? {
+    if let Some(result) = reuse_live_session(view, session_id, Some(&live_source))? {
         return Ok(result);
     }
     let Some(workspace) = resolve_workspace(
@@ -1148,6 +1150,7 @@ pub fn launch_session(
     workspace_override: Option<&str>,
 ) -> Result<CursorLaunchResult, String> {
     launch_resume_with(
+        &LiveProcessView,
         &SystemCursorSessionLookup,
         &SystemCursorCommandRunner,
         &SystemCursorTerminalLauncher,
@@ -1198,6 +1201,7 @@ pub fn launch_session_pty(
         pty_id: std::sync::Mutex::new(None),
     };
     let result = launch_resume_with(
+        &LiveProcessView,
         &SystemCursorSessionLookup,
         &SystemCursorCommandRunner,
         &launcher,
@@ -1237,6 +1241,7 @@ pub fn launch_login_and_session(
     workspace_override: Option<&str>,
 ) -> Result<CursorLaunchResult, String> {
     launch_resume_with(
+        &LiveProcessView,
         &SystemCursorSessionLookup,
         &SystemCursorCommandRunner,
         &SystemCursorTerminalLauncher,
@@ -1912,6 +1917,23 @@ if [ "$1" = "login" ]; then exit "${CURSOR_TEST_LOGIN_EXIT:-0}"; fi
         assert!(spoofed_launcher.exists());
     }
 
+    // A fixture session ID can also appear in a host process' arguments. A
+    // workspace/launcher test must never inspect or focus real host sessions.
+    #[cfg(unix)]
+    struct NoLiveWriters;
+    #[cfg(unix)]
+    impl ProcessView for NoLiveWriters {
+        fn processes(&self) -> Result<Vec<crate::session_manager::resume::ProcessInfo>, String> {
+            Ok(Vec::new())
+        }
+        fn lock_holder_pids(&self, _: &Path) -> Result<Vec<u32>, String> {
+            Ok(Vec::new())
+        }
+        fn process_info(&self, _: u32) -> Option<crate::session_manager::resume::ProcessInfo> {
+            None
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn us002_revalidates_workspace_and_cleans_failed_launch() {
@@ -1937,6 +1959,7 @@ if [ "$1" = "login" ]; then exit "${CURSOR_TEST_LOGIN_EXIT:-0}"; fi
             calls: RefCell::new(Vec::new()),
         };
         let result = launch_resume_with(
+            &NoLiveWriters,
             &lookup,
             &runner,
             &terminal,
@@ -1963,6 +1986,7 @@ if [ "$1" = "login" ]; then exit "${CURSOR_TEST_LOGIN_EXIT:-0}"; fi
             user_api_key: Some(FIXTURE_KEY.to_string()),
         };
         let error = launch_resume_with(
+            &NoLiveWriters,
             &failing_lookup,
             &runner,
             &failing_terminal,

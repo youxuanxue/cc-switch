@@ -5,7 +5,8 @@ import React, {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
+import { useSkillsResync } from "./useSkillsResync";
 import { Loader2 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -13,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Switch } from "@/components/ui/switch";
-import { settingsApi } from "@/lib/api";
+import { settingsApi, skillsApi } from "@/lib/api";
 import {
   SKILLS_CORE_AGENTS,
   skillsCoreAgentLabel,
@@ -21,6 +22,7 @@ import {
   type SkillsCoreDoctor,
   type SkillsCorePreview,
 } from "@/lib/api/skillsCore";
+import { formatSkillError } from "@/lib/errors/skillErrorParser";
 import { skillDecisionCopy } from "@/lib/skillsCoreDecision";
 
 export interface SkillsCorePanelHandle {
@@ -97,18 +99,30 @@ const SkillsCorePanel = React.forwardRef<
     void run(() => skillsCoreApi.open(selectedAgents, selectedSkills));
   }, [run, selectedAgents, selectedSkills]);
 
-  const handleImport = useCallback(async () => {
-    const filePath = await settingsApi.openFileDialog();
-    if (!filePath) return;
-    const path = filePath.endsWith("SKILL.md")
-      ? filePath.replace(/[/\\]SKILL\.md$/, "")
-      : filePath;
-    await run(() => skillsCoreApi.importPaths([path]));
-  }, [run]);
+  const handleImport = useCallback(
+    (archive = false) => {
+      if (busy) return;
+      void run(async () => {
+        const path = archive
+          ? await skillsApi.openZipFileDialog()
+          : await settingsApi.selectConfigDirectory();
+        if (!path) return;
+        try {
+          return await skillsCoreApi.importPaths([path]);
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          throw formatSkillError(message, t, "skills.import").description;
+        }
+      });
+    },
+    [busy, run, t],
+  );
 
+  const resync = useSkillsResync();
   const handleSync = useCallback(() => {
-    void run(() => skillsCoreApi.sync(false));
-  }, [run]);
+    if (!busy) void run(resync);
+  }, [busy, run, resync]);
 
   useImperativeHandle(
     ref,
@@ -286,7 +300,17 @@ const SkillsCorePanel = React.forwardRef<
 
           <Card>
             <CardHeader>
-              <CardTitle>{t("skills.core.library")}</CardTitle>
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle>{t("skills.core.library")}</CardTitle>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => handleImport(true)}
+                >
+                  {t("skills.installFromZip.button")}
+                </Button>
+              </div>
             </CardHeader>
             <CardContent className="space-y-3">
               {doctor.library.length === 0 ? (
@@ -309,6 +333,18 @@ const SkillsCorePanel = React.forwardRef<
                       </div>
                     </div>
                     <div className="flex shrink-0 gap-1">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() =>
+                          void skillsApi
+                            .openSkillDir(skill.name)
+                            .catch((err) => toast.error(String(err)))
+                        }
+                      >
+                        {t("skillsPage.openDir")}
+                      </Button>
                       {skill.behind_catalog ? (
                         <Button
                           size="sm"

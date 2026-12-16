@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildCdResumeCommand,
   extractCodexPromptPreview,
@@ -16,8 +16,19 @@ import {
   shouldHideCodexMessageFromToc,
   shouldHideCursorMessageFromToc,
 } from "@/components/sessions/utils";
-import { isSessionDeletable } from "@/components/sessions/sessionCapabilities";
+import {
+  isSessionBulkDeletable,
+  isSessionDeletable,
+  nativeSessionDeleteHint,
+  summarizeCleanupCandidates,
+} from "@/components/sessions/sessionCapabilities";
 import type { SessionMeta } from "@/types";
+
+// 直接替换 @/lib/platform 的 mock 在 utils.ts 的模块图里不生效（vite-node 对
+// 该文件的导入走了带版本号的实例），改而桩掉 navigator：platform.ts 的
+// isWindows() 在调用时读取 userAgent，任何宿主机上结果都确定。
+const stubUserAgent = (userAgent: string) =>
+  vi.stubGlobal("navigator", { userAgent });
 
 describe("session utils", () => {
   it("extracts Codex VS Code prompts after the request marker", () => {
@@ -159,6 +170,113 @@ describe("session utils", () => {
     );
   });
 
+  it("lets Antigravity CLI sessions be deleted but keeps IDE, ACP, and index-only ones native", () => {
+    const agy = (sourcePath?: string): SessionMeta => ({
+      providerId: "agy",
+      sessionId: "aaa-1",
+      sourcePath,
+    });
+    const log = ".system_generated/logs/transcript_full.jsonl";
+    const cli = agy(`/home/u/.gemini/antigravity-cli/brain/aaa-1/${log}`);
+    const keyCard = agy(
+      `C:\\Users\\u\\.cc-switch\\agy\\p\\antigravity-cli\\brain\\aaa-1\\${log}`,
+    );
+    const desktop = agy(`/home/u/.gemini/antigravity/brain/aaa-1/${log}`);
+    const ide = agy(`/home/u/.gemini/antigravity-ide/brain/aaa-1/${log}`);
+    const acp = agy(`/home/u/.gemini/antigravity-acp/brain/aaa-1/${log}`);
+    const t3Acp = agy(
+      `/home/u/.t3/userdata/providers/antigravity/abc123/antigravity-acp/brain/aaa-1/${log}`,
+    );
+    const t3AcpWin = agy(
+      `C:\\Users\\u\\.t3\\userdata\\providers\\antigravity\\abc123\\antigravity-acp\\brain\\aaa-1\\${log}`,
+    );
+    const orcaWin = agy(
+      `C:\\Users\\u\\AppData\\Roaming\\orca\\agy-sessions\\0123456789abcdef0123456789abcdef\\brain\\aaa-1\\${log}`,
+    );
+    const indexOnly = agy();
+
+    expect(isSessionDeletable(cli)).toBe(true);
+    expect(isSessionDeletable(keyCard)).toBe(true);
+    expect(nativeSessionDeleteHint(cli)).toBeUndefined();
+    expect(isSessionBulkDeletable(cli)).toBe(false);
+    for (const session of [
+      { ...cli, sessionId: "different-conversation" },
+      agy("/tmp/antigravity-cli/brain/aaa-1/not-a-transcript"),
+      desktop,
+      ide,
+      acp,
+      t3Acp,
+      t3AcpWin,
+      orcaWin,
+      indexOnly,
+    ]) {
+      expect(isSessionDeletable(session)).toBe(false);
+      expect(nativeSessionDeleteHint(session)).toBe(
+        "sessionManager.agyDeleteHint",
+      );
+    }
+    expect(
+      isSessionDeletable({
+        providerId: "copilot",
+        sessionId: "s",
+        sourcePath: "/x",
+      }),
+    ).toBe(false);
+    // 后端拒绝删除 ZCode 会话（历史和用量记录在它自己的 db.sqlite 里）
+    const zcode = {
+      providerId: "zcode",
+      sessionId: "s",
+      sourcePath: "zcode:s",
+    };
+    expect(isSessionDeletable(zcode)).toBe(false);
+    expect(nativeSessionDeleteHint(zcode)).toBe(
+      "sessionManager.zcodeDeleteHint",
+    );
+  });
+
+  it.each(["stale", "inactive"] as const)(
+    "excludes individual-only and native-only sessions from %s cleanup",
+    (mode) => {
+      const native = [
+        "copilot",
+        "workbuddy",
+        "codebuddy",
+        "zcode",
+        "qoder",
+        "mcode",
+        "dsh",
+      ].map((providerId) => ({
+        providerId,
+        sessionId: "s",
+        sourcePath: "/tmp/session",
+        lastActiveAt: 1,
+      }));
+      for (const session of native) {
+        expect(isSessionDeletable(session)).toBe(false);
+        expect(nativeSessionDeleteHint(session)).toMatch(/delete/i);
+      }
+      const cli = {
+        providerId: "agy",
+        sessionId: "s",
+        sourcePath:
+          "/tmp/antigravity-cli/brain/s/.system_generated/logs/transcript_full.jsonl",
+        lastActiveAt: 1,
+      };
+      const codex = {
+        providerId: "codex",
+        sessionId: "available",
+        sourcePath: "/tmp/available.jsonl",
+        lastActiveAt: 1,
+      };
+      expect(
+        summarizeCleanupCandidates([...native, cli, codex], mode, 1),
+      ).toEqual({
+        candidates: [codex],
+        skippedNotDeletable: native.length + 1,
+      });
+    },
+  );
+
   it("groups sessions by project directory, newest group first and unknown last", () => {
     const sessions: SessionMeta[] = [
       {
@@ -187,7 +305,9 @@ describe("session utils", () => {
       },
     ];
 
-    const groups = groupSessionsByProject(sessions, "未知目录");
+    const groups = groupSessionsByProject(sessions, "未知目录", {
+      codexChatsLabel: "Codex 聊天",
+    });
 
     expect(groups.map((group) => group.label)).toEqual([
       "未知目录",
@@ -242,7 +362,9 @@ describe("session utils", () => {
       },
     ];
 
-    const groups = groupSessionsByProject(sessions, "未知目录");
+    const groups = groupSessionsByProject(sessions, "未知目录", {
+      codexChatsLabel: "Codex 聊天",
+    });
 
     expect(
       groups.map((group) => [
@@ -253,6 +375,58 @@ describe("session utils", () => {
       ["D:\\projects\\demo", ["upper", "lower", "slash"]],
       ["/work/App", ["posix-a"]],
       ["/work/app", ["posix-b", "posix-c"]],
+    ]);
+  });
+
+  it("folds Codex desktop project-less chats into one group", () => {
+    const sessions: SessionMeta[] = [
+      {
+        providerId: "codex",
+        sessionId: "win-a",
+        projectDir: "C:\\Users\\me\\Documents\\Codex\\2026-11-10\\x20",
+        lastActiveAt: 40,
+      },
+      {
+        providerId: "codex",
+        sessionId: "project",
+        projectDir: "C:\\work\\app",
+        lastActiveAt: 30,
+      },
+      {
+        providerId: "codex",
+        sessionId: "win-b",
+        projectDir: "c:/users/me/documents/Codex/2026-10-30/wo-d/",
+        lastActiveAt: 20,
+      },
+      {
+        providerId: "codex",
+        sessionId: "mac",
+        projectDir: "/Users/me/Documents/Codex/2026-09-20/s",
+        lastActiveAt: 10,
+      },
+      {
+        providerId: "codex",
+        sessionId: "nested",
+        projectDir: "/Users/me/Documents/Codex/2026-09-20/s/work",
+        lastActiveAt: 5,
+      },
+    ];
+
+    const groups = groupSessionsByProject(sessions, "未知目录", {
+      codexChatsLabel: "Codex 聊天",
+    });
+
+    expect(
+      groups.map((group) => [
+        group.label,
+        group.projectDir,
+        group.sessions.map((session) => session.sessionId),
+      ]),
+    ).toEqual([
+      ["Codex 聊天", "C:\\Users\\me\\Documents\\Codex", ["win-a", "win-b"]],
+      ["app", "C:\\work\\app", ["project"]],
+      ["Codex 聊天", "/Users/me/Documents/Codex", ["mac"]],
+      ["work", "/Users/me/Documents/Codex/2026-09-20/s/work", ["nested"]],
     ]);
   });
 
@@ -308,9 +482,24 @@ describe("session utils", () => {
   });
 
   it("quotes the project directory in the cd-and-resume command", () => {
+    stubUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
     expect(buildCdResumeCommand("/tmp/it's", "claude --resume x")).toBe(
       "cd '/tmp/it'\\''s' && claude --resume x",
     );
+    vi.unstubAllGlobals();
+  });
+
+  it("wraps the resume command with Set-Location for PowerShell on Windows", () => {
+    stubUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+    expect(
+      buildCdResumeCommand(
+        "C:\\work\\it's",
+        "$env:OMP_PROFILE='default'; omp --resume 's'",
+      ),
+    ).toBe(
+      "Set-Location 'C:\\work\\it''s'; $env:OMP_PROFILE='default'; omp --resume 's'",
+    );
+    vi.unstubAllGlobals();
   });
 
   it("formats message times with the date, adding the year only for past years", () => {

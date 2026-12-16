@@ -7,14 +7,22 @@ use serde::Serialize;
 const MAX_SESSION_ID_LEN: usize = 128;
 const SESSION_RUNNERS: &[&str] = &[
     "agent",
+    "agy",
     "claude",
+    "codebuddy",
     "codex",
+    "copilot",
     "cursor-agent",
     "gemini",
     "grok",
     "hermes",
+    "kimi",
+    "mcode",
+    "omp",
     "opencode",
     "pi",
+    "qodercli",
+    "qoderclicn",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,36 +78,40 @@ pub struct SessionResumeState {
 }
 
 pub trait ProcessView {
-    fn lock_holder_pid(&self, path: &Path) -> Option<u32>;
-    fn lock_holder_pids(&self, path: &Path) -> Vec<u32> {
-        self.lock_holder_pid(path).into_iter().collect()
-    }
+    fn lock_holder_pids(&self, path: &Path) -> Result<Vec<u32>, String>;
     fn process_info(&self, pid: u32) -> Option<ProcessInfo>;
-    fn processes(&self) -> Vec<ProcessInfo>;
+    fn processes(&self) -> Result<Vec<ProcessInfo>, String>;
 }
 
 pub struct LiveProcessView;
 
 impl ProcessView for LiveProcessView {
-    fn lock_holder_pid(&self, lock_path: &Path) -> Option<u32> {
-        self.lock_holder_pids(lock_path).into_iter().next()
-    }
-
-    fn lock_holder_pids(&self, lock_path: &Path) -> Vec<u32> {
-        let Some(output) = Command::new("lsof")
+    fn lock_holder_pids(&self, lock_path: &Path) -> Result<Vec<u32>, String> {
+        if !lock_path
+            .try_exists()
+            .map_err(|e| format!("Cannot inspect session path: {e}"))?
+        {
+            return Ok(Vec::new());
+        }
+        let output = Command::new("lsof")
             .args(["-t", "--"])
             .arg(lock_path)
             .output()
-            .ok()
-        else {
-            return Vec::new();
-        };
+            .map_err(|e| format!("Cannot inspect session file holders: {e}"))?;
+        // lsof also returns 1 for a readable file without holders.
+        if output.status.code() == Some(1) && output.stderr.is_empty() && output.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
         if !output.status.success() {
-            return Vec::new();
+            return Err("Failed to inspect session file holders".into());
         }
         String::from_utf8_lossy(&output.stdout)
             .lines()
-            .filter_map(|line| line.trim().parse().ok())
+            .map(|line| {
+                line.trim()
+                    .parse()
+                    .map_err(|_| "Invalid session file holder PID".to_string())
+            })
             .collect()
     }
 
@@ -114,15 +126,16 @@ impl ProcessView for LiveProcessView {
         parse_ps_line(pid, &String::from_utf8_lossy(&output.stdout))
     }
 
-    fn processes(&self) -> Vec<ProcessInfo> {
+    fn processes(&self) -> Result<Vec<ProcessInfo>, String> {
         let output = Command::new("ps")
             .args(["-ax", "-o", "pid=,ppid=,tty=,command="])
             .output()
-            .ok();
-        let Some(output) = output.filter(|output| output.status.success()) else {
-            return Vec::new();
-        };
-        parse_ps_table(&String::from_utf8_lossy(&output.stdout))
+            .map_err(|e| format!("Cannot inspect session processes: {e}"))?;
+        let processes = parse_ps_table(&String::from_utf8_lossy(&output.stdout));
+        if !output.status.success() || processes.is_empty() {
+            return Err("Failed to inspect session processes".into());
+        }
+        Ok(processes)
     }
 }
 
@@ -399,54 +412,56 @@ pub fn inspect_pid(pid: u32, view: &dyn ProcessView) -> Option<WriterInfo> {
     })
 }
 
-fn collect_file_holder(path: &Path, view: &dyn ProcessView, pids: &mut Vec<u32>) {
-    for pid in view.lock_holder_pids(path) {
-        let Some(writer) = inspect_pid(pid, view) else {
-            continue;
-        };
-        if writer.pid == std::process::id() || is_inspector_noise(&writer.command) {
-            continue;
-        }
-        pids.push(writer.pid);
-    }
-}
-
+// Resume still uses all available evidence on hosts without ps/lsof. Cleanup must
+// distinguish a failed probe from a successful probe that found no writer.
 pub fn find_live_writer(
     session_id: &str,
     source_path: Option<&Path>,
     lock_config_dir: Option<&Path>,
     view: &dyn ProcessView,
-) -> Option<WriterInfo> {
+) -> Result<Option<WriterInfo>, String> {
     if !is_safe_session_id(session_id) {
-        return None;
+        return Err("Cannot inspect invalid session ID".into());
     }
 
     let self_pid = std::process::id();
     let mut pids = Vec::new();
-    for proc in view.processes() {
-        if proc.pid == self_pid || is_inspector_noise(&proc.command) {
-            continue;
+    let mut failure = None;
+    match view.processes() {
+        Ok(processes) => {
+            for proc in processes {
+                if proc.pid != self_pid
+                    && !is_inspector_noise(&proc.command)
+                    && is_session_runner_command(&proc.command)
+                    && command_has_session_token(&proc.command, session_id)
+                {
+                    pids.push(proc.pid);
+                }
+            }
         }
-        if is_session_runner_command(&proc.command)
-            && command_has_session_token(&proc.command, session_id)
-        {
-            pids.push(proc.pid);
+        Err(error) => failure = Some(error),
+    }
+    let lock_path = lock_config_dir.and_then(|dir| writer_lock_path(dir, session_id));
+    for path in [source_path, lock_path.as_deref()].into_iter().flatten() {
+        match view.lock_holder_pids(path) {
+            Ok(holders) => pids.extend(holders),
+            Err(error) => failure = Some(error),
         }
     }
-    if let Some(path) = source_path {
-        collect_file_holder(path, view, &mut pids);
-    }
-    if let Some(lock_path) = lock_config_dir.and_then(|dir| writer_lock_path(dir, session_id)) {
-        collect_file_holder(&lock_path, view, &mut pids);
-    }
-
     pids.sort_unstable();
     pids.dedup();
-    let writers = pids
-        .into_iter()
-        .filter_map(|pid| inspect_pid(pid, view))
-        .collect::<Vec<_>>();
-    pick_preferred_writer(writers, session_id)
+    let mut writers = Vec::new();
+    for pid in pids.into_iter().filter(|pid| *pid != self_pid) {
+        match inspect_pid(pid, view) {
+            Some(writer) if !is_inspector_noise(&writer.command) => writers.push(writer),
+            Some(_) => (),
+            None => failure = Some(format!("Cannot inspect session process {pid}")),
+        }
+    }
+    match (pick_preferred_writer(writers, session_id), failure) {
+        (None, Some(error)) => Err(error),
+        (writer, _) => Ok(writer),
+    }
 }
 
 pub fn decide_resume(writer: Option<&WriterInfo>) -> ResumeDecision {
@@ -535,7 +550,11 @@ pub fn resume_decision_for_session(
     lock_config_dir: Option<&Path>,
     view: &dyn ProcessView,
 ) -> ResumeDecision {
-    decide_resume(find_live_writer(session_id, source_path, lock_config_dir, view).as_ref())
+    decide_resume(
+        find_live_writer(session_id, source_path, lock_config_dir, view)
+            .unwrap_or_default()
+            .as_ref(),
+    )
 }
 
 /// True when a session still has a live agent / lock holder and must not be deleted.
@@ -544,11 +563,8 @@ pub fn is_session_live(
     source_path: Option<&Path>,
     lock_config_dir: Option<&Path>,
     view: &dyn ProcessView,
-) -> bool {
-    !matches!(
-        resume_decision_for_session(session_id, source_path, lock_config_dir, view),
-        ResumeDecision::LaunchNew
-    )
+) -> Result<bool, String> {
+    find_live_writer(session_id, source_path, lock_config_dir, view).map(|writer| writer.is_some())
 }
 
 pub fn appearance_from_decision(decision: &ResumeDecision) -> SessionResumeAppearance {
@@ -669,20 +685,16 @@ mod tests {
     }
 
     impl ProcessView for MapView {
-        fn lock_holder_pid(&self, path: &Path) -> Option<u32> {
-            self.lock_holder_pids(path).into_iter().next()
-        }
-
-        fn lock_holder_pids(&self, path: &Path) -> Vec<u32> {
-            self.holders.get(path).cloned().unwrap_or_default()
+        fn lock_holder_pids(&self, path: &Path) -> Result<Vec<u32>, String> {
+            Ok(self.holders.get(path).cloned().unwrap_or_default())
         }
 
         fn process_info(&self, pid: u32) -> Option<ProcessInfo> {
             self.procs.get(&pid).cloned()
         }
 
-        fn processes(&self) -> Vec<ProcessInfo> {
-            self.procs.values().cloned().collect()
+        fn processes(&self) -> Result<Vec<ProcessInfo>, String> {
+            Ok(self.procs.values().cloned().collect())
         }
     }
 
@@ -967,6 +979,14 @@ mod tests {
         // Product invariant: one session => at most one live body.
         // A live TUI whose argv mentions .../cc-switch must Focus, never LaunchNew.
         for (session_id, command) in [
+            ("agy-live-1", "agy --conversation=agy-live-1"),
+            ("copilot-live-1", "copilot --resume=copilot-live-1"),
+            ("buddy-live-1", "codebuddy --resume buddy-live-1"),
+            ("qoder-live-1", "qodercli --resume qoder-live-1"),
+            ("qoder-live-2", "qoderclicn --resume qoder-live-2"),
+            ("kimi-live-1", "kimi --session kimi-live-1"),
+            ("mcode-live-1", "mcode --session mcode-live-1"),
+            ("omp-live-1", "omp --resume omp-live-1"),
             (
                 "claude-live-1",
                 "claude --resume claude-live-1 --workspace /Users/feng/Codes/cc-switch",
@@ -1160,8 +1180,8 @@ mod tests {
             None,
             "claude --resume ses_abc123",
         )]));
-        assert!(is_session_live("ses_abc123", None, None, &view));
-        assert!(!is_session_live("other-session", None, None, &view));
+        assert!(is_session_live("ses_abc123", None, None, &view).unwrap());
+        assert!(!is_session_live("other-session", None, None, &view).unwrap());
     }
 
     #[test]
@@ -1175,7 +1195,40 @@ mod tests {
             "/Applications/iTerm.app/Contents/MacOS/iTerm2",
         )]))
         .with_holder(store.clone(), 42);
-        assert!(is_session_live(session_id, Some(&store), None, &view));
+        assert!(is_session_live(session_id, Some(&store), None, &view).unwrap());
+    }
+
+    #[test]
+    fn unresolved_file_holder_blocks_cleanup_instead_of_reporting_idle() {
+        let path = PathBuf::from("/tmp/session.jsonl");
+        let view = MapView::new(HashMap::new()).with_holder(path.clone(), 42);
+        let mut sidebar = crate::session_manager::codeg::CodegSidebarSnapshot::default();
+        let probes = [crate::session_manager::SessionLiveProbe {
+            provider_id: "claude".into(),
+            session_id: "ses_abc123".into(),
+            source_path: Some(path.to_string_lossy().into_owned()),
+        }];
+        assert!(
+            crate::session_manager::classify_session_live_states_with_codeg(
+                &probes, &view, &sidebar
+            )
+            .is_err()
+        );
+        assert!(crate::session_manager::reject_if_session_live(
+            "claude",
+            "ses_abc123",
+            "/tmp/session.jsonl",
+            &view
+        )
+        .is_err());
+        sidebar.protected_session_ids.insert("ses_abc123".into());
+        assert!(
+            crate::session_manager::classify_session_live_states_with_codeg(
+                &probes, &view, &sidebar
+            )
+            .unwrap()[0]
+                .is_live
+        );
     }
 
     #[test]

@@ -10,25 +10,24 @@ import {
 } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { ExternalLink, Download, Trash2, Loader2 } from "lucide-react";
+import { ExternalLink, Download, Loader2 } from "lucide-react";
 import { settingsApi } from "@/lib/api";
-import type { DiscoverableSkill } from "@/lib/api/skills";
+import type { DiscoverableSkill, InstalledSkill } from "@/lib/api/skills";
+import { repoWebUrl, GITHUB_HOST } from "./repoUrl";
 
-type SkillCardSkill = DiscoverableSkill & { installed: boolean };
+type SkillCardSkill = DiscoverableSkill & {
+  installed: boolean;
+  conflict?: InstalledSkill;
+  showDirectory?: boolean;
+};
 
 interface SkillCardProps {
   skill: SkillCardSkill;
   onInstall: (key: string) => Promise<void>;
-  onUninstall: (key: string) => Promise<void>;
   installs?: number;
 }
 
-export function SkillCard({
-  skill,
-  onInstall,
-  onUninstall,
-  installs,
-}: SkillCardProps) {
+export function SkillCard({ skill, onInstall, installs }: SkillCardProps) {
   const { t } = useTranslation();
   const [loading, setLoading] = useState(false);
 
@@ -41,28 +40,23 @@ export function SkillCard({
     }
   };
 
-  const handleUninstall = async () => {
-    setLoading(true);
+  const docsUrl =
+    skill.readmeUrl ||
+    (skill.repoOwner && skill.repoName
+      ? repoWebUrl({
+          host: skill.repoHost,
+          owner: skill.repoOwner,
+          name: skill.repoName,
+        })
+      : undefined);
+  const handleOpenDocs = async () => {
+    if (!docsUrl) return;
     try {
-      await onUninstall(skill.key);
-    } finally {
-      setLoading(false);
+      await settingsApi.openExternal(docsUrl);
+    } catch (error) {
+      console.error("Failed to open URL:", error);
     }
   };
-
-  const handleOpenGithub = async () => {
-    if (skill.readmeUrl) {
-      try {
-        await settingsApi.openExternal(skill.readmeUrl);
-      } catch (error) {
-        console.error("Failed to open URL:", error);
-      }
-    }
-  };
-
-  const showDirectory =
-    Boolean(skill.directory) &&
-    skill.directory.trim().toLowerCase() !== skill.name.trim().toLowerCase();
 
   return (
     <Card className="glass-card flex flex-col h-full transition-all duration-300 hover:shadow-lg group relative overflow-hidden">
@@ -74,7 +68,7 @@ export function SkillCard({
               {skill.name}
             </CardTitle>
             <div className="flex items-center gap-2 mt-1.5">
-              {showDirectory && (
+              {skill.showDirectory && (
                 <CardDescription className="text-xs truncate">
                   {skill.directory}
                 </CardDescription>
@@ -84,6 +78,9 @@ export function SkillCard({
                   variant="outline"
                   className="shrink-0 text-[10px] px-1.5 py-0 h-4 border-border-default"
                 >
+                  {skill.repoHost && skill.repoHost !== GITHUB_HOST
+                    ? `${skill.repoHost}/`
+                    : ""}
                   {skill.repoOwner}/{skill.repoName}
                 </Badge>
               )}
@@ -118,11 +115,11 @@ export function SkillCard({
         <div className="flex-1" />
       )}
       <CardFooter className="flex gap-2 pt-3 border-t border-border/50 relative z-10">
-        {skill.readmeUrl && (
+        {docsUrl && (
           <Button
             variant="ghost"
             size="sm"
-            onClick={handleOpenGithub}
+            onClick={handleOpenDocs}
             disabled={loading}
             className="flex-1"
           >
@@ -130,36 +127,33 @@ export function SkillCard({
             {t("skills.view")}
           </Button>
         )}
-        {skill.installed ? (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleUninstall}
-            disabled={loading}
-            className="flex-1 border-red-200 text-red-600 hover:bg-red-50 hover:text-red-700 dark:border-red-900/50 dark:text-red-400 dark:hover:bg-red-950/50 dark:hover:text-red-300"
-          >
-            {loading ? (
-              <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-            ) : (
-              <Trash2 className="h-3.5 w-3.5 mr-1.5" />
-            )}
-            {loading ? t("skills.uninstalling") : t("skills.uninstall")}
-          </Button>
+        {skill.conflict ? (
+          <span className="text-caption text-warning-text">
+            {t("skillsPage.discover.dirTaken", {
+              name: skill.conflict.name,
+              source:
+                skill.conflict.repoOwner && skill.conflict.repoName
+                  ? `${skill.conflict.repoHost || GITHUB_HOST}/${skill.conflict.repoOwner}/${skill.conflict.repoName}`
+                  : t("skillsPage.source.local"),
+            })}
+          </span>
         ) : (
-          <Button
-            variant="mcp"
-            size="sm"
-            onClick={handleInstall}
-            disabled={loading || !skill.repoOwner}
-            className="flex-1"
-          >
-            {loading ? (
-              <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-            ) : (
-              <Download className="h-3.5 w-3.5 mr-1.5" />
-            )}
-            {loading ? t("skills.installing") : t("skills.install")}
-          </Button>
+          !skill.installed && (
+            <Button
+              variant="mcp"
+              size="sm"
+              onClick={handleInstall}
+              disabled={loading || !skill.repoOwner}
+              className="flex-1"
+            >
+              {loading ? (
+                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5 mr-1.5" />
+              )}
+              {loading ? t("skills.installing") : t("skills.install")}
+            </Button>
+          )
         )}
       </CardFooter>
     </Card>

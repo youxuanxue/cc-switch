@@ -175,7 +175,9 @@ export async function installTauriIpcHarness(
         useAppWindowControls: false,
         enableClaudePluginIntegration: false,
         showProfileSwitcher: false,
-        firstRunNoticeConfirmed: true,
+        onboardingTourSeen: true,
+        newLayoutNoticeConfirmed: true,
+        whatsNewSeenVersion: "3.20.1",
         language: "zh",
       },
       sessions: fixture.sessions,
@@ -249,6 +251,8 @@ export async function installTauriIpcHarness(
       record(command, rawPayload);
 
       switch (command) {
+        case "copy_text_to_clipboard":
+          return navigator.clipboard.writeText(String(rawPayload.text));
         case "plugin:event|listen": {
           const eventId = nextEventId++;
           eventListeners.set(eventId, rawPayload.handler as number);

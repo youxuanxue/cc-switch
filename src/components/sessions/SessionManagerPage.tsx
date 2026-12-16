@@ -7,18 +7,29 @@ import {
   type Range,
 } from "@tanstack/react-virtual";
 import { toast } from "@/lib/toast";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   CalendarClock,
   Check,
   ChevronDown,
   History,
   LayoutGrid,
+  Loader2,
   MoreHorizontal,
   Plus,
   RefreshCw,
 } from "lucide-react";
 import { useSessionSearch } from "@/hooks/useSessionSearch";
+import {
+  getContentHitKey,
+  useSessionContentSearch,
+} from "@/hooks/useSessionContentSearch";
+import { useSettings } from "@/hooks/useSettings";
 import {
   piKeys,
   useDeleteSessionMutation,
@@ -45,14 +56,27 @@ import { HoverTip } from "@/components/ui/hover-tip";
 import { AppPageHeader } from "@/components/shell/AppPageHeader";
 import { AppGlyph, APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
 import { extractErrorMessage } from "@/utils/errorUtils";
+import { copyText as copyToClipboard } from "@/lib/clipboard";
 import { isMac } from "@/lib/platform";
 import { SearchField } from "@/components/ui/search-field";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { cn } from "@/lib/utils";
-import { SessionItem, sessionMenuItemClass } from "./SessionItem";
+import {
+  getSessionRowHeight,
+  SessionItem,
+  sessionMenuItemClass,
+} from "./SessionItem";
 import { SessionReader } from "./reader/SessionReader";
 import { sessionKeys, useSessionTranscript } from "@/lib/query/sessions";
 import { SessionDeleteDialog, SessionSourcesDialog } from "./SessionDialogs";
 import {
+  isSessionBulkDeletable,
   isSessionDeletable,
   sessionMessageSourcePath,
 } from "./sessionCapabilities";
@@ -68,6 +92,7 @@ import {
   getSessionResumeI18nKeys,
   groupSessionsByProject,
   groupSessionsByTime,
+  isArchivedSession,
   isSessionAppId,
   SESSION_APP_IDS,
   SESSION_SOURCE_PATHS,
@@ -77,14 +102,21 @@ import {
   type SessionTimeBucket,
 } from "./utils";
 
+const CONTENT_SEARCH_TOGGLE_KEY = ["sessionContentSearchToggle"] as const;
+
 const GROUP_MODE_STORAGE_KEY = "cc-switch.sessionManager.groupMode";
 // 按项目分组时默认全部收起，只记住用户手动展开过的项目。
 // 换了新键：旧的 collapsedProjects 记的是「收起了哪些」，语义相反，直接弃用。
 const EXPANDED_STORAGE_KEY = "cc-switch.sessionManager.expandedProjects";
 
 type AppFilter = SessionAppId | "all" | "cursor";
+type ArchiveFilter = "all" | "archived" | "unarchived";
 type GroupMode = "time" | "project";
 type DeleteSource = "row" | "reader" | "bar";
+
+// 没有会话的应用（或明确传 "all"）落到「全部应用」
+const toAppFilter = (appId: string): AppFilter =>
+  appId === "cursor" || isSessionAppId(appId) ? appId : "all";
 
 const readGroupMode = (): GroupMode => {
   try {
@@ -141,6 +173,7 @@ const linkButton =
   "h-[22px] rounded-[4px] px-0.5 text-caption text-fg-1 underline decoration-border-strong underline-offset-[3px] hover:decoration-fg-2";
 
 interface SessionManagerPageProps {
+  /** 初始的应用筛选：侧栏进来是 "all"，应用页 ⋯ 进来是那个应用 */
   appId: string;
   /** 侧栏上当前的应用（从 Claude Desktop 进来时要提示一句） */
   fromApp?: AppId;
@@ -155,17 +188,42 @@ export function SessionManagerPage({
 }: SessionManagerPageProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const { data, isLoading, refetch } = useSessionsQuery();
+  const { data, dataUpdatedAt, isSuccess, isLoading, refetch } =
+    useSessionsQuery();
   const sessions = useMemo(() => data ?? [], [data]);
   const { data: settings } = useSettingsQuery();
+  const { updateSettings, autoSaveSettings } = useSettings({
+    loadDirectories: false,
+    loadMetadata: false,
+  });
+  const contentSearchEnabled = settings?.sessionContentSearchEnabled ?? false;
 
-  const [appFilter, setAppFilter] = useState<AppFilter>(
-    isSessionAppId(appId) ? appId : "claude",
+  const [appFilter, setAppFilter] = useState<AppFilter>(() =>
+    toAppFilter(appId),
   );
   const [query, setQuery] = useState("");
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilter>("all");
+  const activeArchiveFilter = appFilter === "codex" ? archiveFilter : "all";
+  const archiveScopedSessions = useMemo(
+    () =>
+      activeArchiveFilter === "all"
+        ? sessions
+        : sessions.filter(
+            (session) =>
+              session.providerId === "codex" &&
+              isArchivedSession(session) ===
+                (activeArchiveFilter === "archived"),
+          ),
+    [sessions, activeArchiveFilter],
+  );
   const [groupMode, setGroupMode] = useState<GroupMode>(readGroupMode);
   const [expanded, setExpanded] = useState<Set<string>>(readExpanded);
   const [readerKey, setReaderKey] = useState<string | null>(null);
+  // 点了行下方某条摘录打开的：跳到那条消息，而不是最相关的那条
+  const [readerJump, setReaderJump] = useState<{
+    key: string;
+    messageIndex: number;
+  } | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
     () => new Set(),
@@ -191,11 +249,7 @@ export function SessionManagerPage({
   const prune = useSessionPrune();
 
   useEffect(() => {
-    if (appId === "cursor") {
-      setAppFilter("cursor");
-      return;
-    }
-    setAppFilter(isSessionAppId(appId) ? appId : "claude");
+    setAppFilter(toAppFilter(appId));
   }, [appId]);
 
   useEffect(() => {
@@ -236,15 +290,17 @@ export function SessionManagerPage({
     );
   }, [settings?.visibleApps, appFilter]);
 
+  // Cursor is a session source even when all sidebar apps are hidden.
+  const availableProviderIds = useMemo<string[]>(
+    () => [...availableApps, "cursor"],
+    [availableApps],
+  );
   const scopedSessions = useMemo(
     () =>
-      sessions.filter((session) => {
-        if (session.providerId === "cursor") {
-          return appFilter === "all" || appFilter === "cursor";
-        }
-        return (availableApps as string[]).includes(session.providerId);
-      }),
-    [sessions, availableApps, appFilter],
+      sessions.filter((session) =>
+        availableProviderIds.includes(session.providerId),
+      ),
+    [sessions, availableProviderIds],
   );
 
   const counts = useMemo(() => {
@@ -255,10 +311,7 @@ export function SessionManagerPage({
     return map;
   }, [scopedSessions]);
 
-  const cursorSessionCount = useMemo(
-    () => sessions.filter((session) => session.providerId === "cursor").length,
-    [sessions],
-  );
+  const cursorSessionCount = counts.get("cursor") ?? 0;
 
   const menuApps = useMemo(
     () =>
@@ -270,29 +323,100 @@ export function SessionManagerPage({
   );
 
   const { search: searchSessions } = useSessionSearch({
-    sessions: scopedSessions,
+    sessions: archiveScopedSessions,
     providerFilter: appFilter,
+    providerIds: availableProviderIds,
   });
+  const contentProviderIds = useMemo<string[]>(
+    () => (appFilter === "all" ? availableProviderIds : [appFilter]),
+    [appFilter, availableProviderIds],
+  );
+  const {
+    hits: contentHits,
+    status: indexStatus,
+    isSearching: isSearchingContent,
+    error: contentSearchError,
+    retry: retryContentSearch,
+  } = useSessionContentSearch({
+    query,
+    enabled: contentSearchEnabled,
+    listIsSuccess: isSuccess,
+    listUpdatedAt: dataUpdatedAt,
+    providerIds: contentProviderIds,
+  });
+  const contentHitOf = useCallback(
+    (session: SessionMeta) =>
+      contentHits.get(getContentHitKey(session.providerId, session.sourcePath)),
+    [contentHits],
+  );
   const trimmedQuery = query.trim();
   // 搜索时全部展开，否则匹配到的会话会藏在收起的项目里
   const isGroupOpen = useCallback(
     (key: string) => trimmedQuery !== "" || expanded.has(key),
     [trimmedQuery, expanded],
   );
-  const matches = useMemo(
-    () => sortSessionsByTime(searchSessions(query)),
-    [searchSessions, query],
-  );
+  // 元数据命中（前端子串扫描）+ 正文命中（后端索引），按会话去重
+  const matches = useMemo(() => {
+    const metaMatches = searchSessions(query);
+    if (contentHits.size === 0) return sortSessionsByTime(metaMatches);
+    const seen = new Set(metaMatches.map(getSessionKey));
+    const contentOnly = archiveScopedSessions.filter(
+      (session) =>
+        contentProviderIds.includes(session.providerId) &&
+        !seen.has(getSessionKey(session)) &&
+        contentHitOf(session) !== undefined,
+    );
+    return sortSessionsByTime([...metaMatches, ...contentOnly]);
+  }, [
+    searchSessions,
+    query,
+    contentHits,
+    archiveScopedSessions,
+    contentProviderIds,
+    contentHitOf,
+  ]);
+
+  // Keep persistence and index cleanup in one operation. Settings refresh before
+  // autoSaveSettings finishes (e.g. tray updates); enabling in that gap could
+  // rebuild an index which the older disable would then clear. The shared
+  // mutation key also keeps the toggle locked if this page is remounted.
+  const isTogglingContentSearch =
+    useIsMutating({ mutationKey: CONTENT_SEARCH_TOGGLE_KEY }) > 0;
+  const contentSearchToggle = useMutation({
+    mutationKey: CONTENT_SEARCH_TOGGLE_KEY,
+    mutationFn: async (enabled: boolean) => {
+      const updates = { sessionContentSearchEnabled: enabled };
+      updateSettings(updates);
+      const saved = await autoSaveSettings(updates);
+      if (saved && !enabled) await sessionsApi.clearContentIndex();
+    },
+    onError: (error) =>
+      toast.error(
+        t("sessionManager.contentSearchToggleFailed", {
+          defaultValue: "无法更改正文搜索设置：{{error}}",
+          error: extractErrorMessage(error),
+        }),
+      ),
+  });
+  const toggleContentSearch = (enabled: boolean) => {
+    // The mutation cache changes synchronously, before React disables the item.
+    if (queryClient.isMutating({ mutationKey: CONTENT_SEARCH_TOGGLE_KEY }))
+      return;
+    contentSearchToggle.mutate(enabled);
+  };
 
   const unknownLabel = t("sessionManager.unknownDirectory", {
     defaultValue: "未知目录",
   });
+  const codexChatsLabel = t("sessionManager.codexChats", {
+    defaultValue: "Codex 聊天",
+  });
   const projectGroups = useMemo(
     () =>
       groupMode === "project"
-        ? groupSessionsByProject(matches, unknownLabel)
+        ? groupSessionsByProject(matches, unknownLabel, { codexChatsLabel })
         : [],
-    [groupMode, matches, unknownLabel],
+    [groupMode, matches, unknownLabel, codexChatsLabel],
   );
   const timeGroups = useMemo(
     () => (groupMode === "time" ? groupSessionsByTime(matches) : []),
@@ -328,6 +452,17 @@ export function SessionManagerPage({
     }
   }, [readerKey, readerSession, isLoading]);
 
+  // 从正文命中打开的会话：阅读页带上查询词，并跳到摘录所在的那条消息
+  const readerHit = readerSession ? contentHitOf(readerSession) : undefined;
+  const readerInitialFind = useMemo(() => {
+    if (!trimmedQuery || !readerHit) return undefined;
+    const messageIndex =
+      readerJump && readerJump.key === readerKey
+        ? readerJump.messageIndex
+        : readerHit.snippets[0]?.messageIndex;
+    return { query: trimmedQuery, messageIndex };
+  }, [trimmedQuery, readerHit, readerJump, readerKey]);
+
   const transcript = useSessionTranscript(
     readerSession?.providerId,
     readerSession
@@ -357,14 +492,14 @@ export function SessionManagerPage({
   const deleteSessionMutation = useDeleteSessionMutation();
   const isDeleting = deleteSessionMutation.isPending || isBatchDeleting;
 
-  // 选择里去掉已经不存在的会话
+  // 清掉消失或不再符合归档条件的选择，避免批量删除包含筛选范围外的会话。
   useEffect(() => {
-    const valid = new Set(sessions.map(getSessionKey));
+    const valid = new Set(archiveScopedSessions.map(getSessionKey));
     setSelectedKeys((current) => {
       const next = new Set([...current].filter((key) => valid.has(key)));
       return next.size === current.size ? current : next;
     });
-  }, [sessions]);
+  }, [archiveScopedSessions]);
 
   const terminalName = useMemo(() => {
     if (!isMac()) return null;
@@ -377,7 +512,7 @@ export function SessionManagerPage({
   const copyText = useCallback(
     async (text: string, message: string) => {
       try {
-        await navigator.clipboard.writeText(text);
+        await copyToClipboard(text);
         toast.success(message);
       } catch (error) {
         toast.error(
@@ -419,7 +554,7 @@ export function SessionManagerPage({
       );
     } catch (error) {
       try {
-        await navigator.clipboard.writeText(command);
+        await copyToClipboard(command);
       } catch {
         // 复制失败时错误信息里照样给出原因
       }
@@ -446,8 +581,10 @@ export function SessionManagerPage({
     }
   };
 
-  const openReader = (session: SessionMeta) => {
-    setReaderKey(getSessionKey(session));
+  const openReader = (session: SessionMeta, messageIndex?: number) => {
+    const key = getSessionKey(session);
+    setReaderJump(messageIndex === undefined ? null : { key, messageIndex });
+    setReaderKey(key);
     focusSoon(["session-reader-back"]);
   };
 
@@ -469,7 +606,7 @@ export function SessionManagerPage({
   const enterSelection = (session?: SessionMeta) => {
     setSelectionMode(true);
     setSelectedKeys(
-      session && isSessionDeletable(session)
+      session && isSessionBulkDeletable(session)
         ? new Set([getSessionKey(session)])
         : new Set(),
     );
@@ -482,7 +619,7 @@ export function SessionManagerPage({
   };
 
   const toggleSelected = (session: SessionMeta, checked: boolean) => {
-    if (!isSessionDeletable(session)) return;
+    if (!isSessionBulkDeletable(session)) return;
     const key = getSessionKey(session);
     setSelectedKeys((current) => {
       const next = new Set(current);
@@ -494,12 +631,12 @@ export function SessionManagerPage({
 
   const selectedSessions = useMemo(
     () =>
-      sessions.filter(
+      archiveScopedSessions.filter(
         (session) =>
           selectedKeys.has(getSessionKey(session)) &&
-          isSessionDeletable(session),
+          isSessionBulkDeletable(session),
       ),
-    [sessions, selectedKeys],
+    [archiveScopedSessions, selectedKeys],
   );
   const matchKeys = useMemo(
     () => new Set(matches.map(getSessionKey)),
@@ -509,8 +646,13 @@ export function SessionManagerPage({
     (session) => !matchKeys.has(getSessionKey(session)),
   ).length;
 
+  const eligibleTargets = (targets: SessionMeta[], source: DeleteSource) =>
+    targets.filter(
+      source === "bar" ? isSessionBulkDeletable : isSessionDeletable,
+    );
+
   const openDelete = (targets: SessionMeta[], source: DeleteSource) => {
-    const deletable = targets.filter(isSessionDeletable);
+    const deletable = eligibleTargets(targets, source);
     if (deletable.length === 0) return;
     deleteSourceRef.current = source;
     setDeleteTargets(deletable);
@@ -523,8 +665,8 @@ export function SessionManagerPage({
 
   const handleDeleteConfirm = async () => {
     if (!deleteTargets || deleteTargets.length === 0 || isDeleting) return;
-    const targets = deleteTargets.filter(isSessionDeletable);
     const source = deleteSourceRef.current;
+    const targets = eligibleTargets(deleteTargets, source);
     setDeleteTargets(null);
     if (targets.length === 0) return;
 
@@ -732,12 +874,31 @@ export function SessionManagerPage({
         ? APP_DISPLAY_NAME[app]
         : app;
   const showAppIcon = appFilter === "all";
+  const archiveLabels = {
+    all: t("sessionManager.allArchiveStates", { defaultValue: "全部状态" }),
+    archived: t("sessionManager.archived", { defaultValue: "已归档" }),
+    unarchived: t("sessionManager.unarchived", { defaultValue: "未归档" }),
+  };
   const totalCount = scopedSessions.length;
   const currentCount =
     appFilter === "all" ? totalCount : (counts.get(appFilter) ?? 0);
   const noSessionsLabel = t("sessionManager.noSessionsCount", {
     defaultValue: "无会话",
   });
+  const loadingSessionsLabel = t("sessionManager.loadingSessions", {
+    defaultValue: "加载会话中...",
+  });
+  // 首次加载时还不知道各应用有几条会话，计数位先转圈，别显示「0 / 无会话」
+  const countSpinner = (
+    <>
+      <Loader2
+        aria-hidden="true"
+        className="h-3 w-3 animate-spin motion-reduce:animate-none"
+        strokeWidth={2}
+      />
+      <span className="sr-only">{loadingSessionsLabel}</span>
+    </>
+  );
 
   // ─── 列表行 ────────────────────────────────────────────────────────────
   const renderRow = (session: SessionMeta, bordered: boolean) => {
@@ -751,10 +912,12 @@ export function SessionManagerPage({
         selectionMode={selectionMode}
         isChecked={selectedKeys.has(key)}
         searchQuery={trimmedQuery}
+        contentHit={trimmedQuery ? contentHitOf(session) : undefined}
         launchTerminal={terminalName}
         bordered={bordered}
         openButtonId={openButtonId(key)}
         onOpen={() => openReader(session)}
+        onOpenAt={(messageIndex) => openReader(session, messageIndex)}
         onToggleChecked={(checked) => toggleSelected(session, checked)}
         onStartSelect={() => enterSelection(session)}
         onLaunch={() => void handleLaunch(session)}
@@ -867,8 +1030,13 @@ export function SessionManagerPage({
   const listVirtualizer = useVirtualizer({
     count: listRows.length,
     getScrollElement: () => listScrollRef.current,
-    estimateSize: (index) =>
-      LIST_ROW_HEIGHT[listRows[index]?.kind ?? "session"],
+    estimateSize: (index) => {
+      const row = listRows[index];
+      if (row?.kind === "session" && trimmedQuery) {
+        return getSessionRowHeight(contentHitOf(row.session), selectionMode);
+      }
+      return LIST_ROW_HEIGHT[row?.kind ?? "session"];
+    },
     getItemKey: (index) => listRows[index]?.key ?? index,
     overscan: 10,
     rangeExtractor,
@@ -880,6 +1048,10 @@ export function SessionManagerPage({
         cb(rect);
       }),
   });
+  // 正文命中改变了行高（行下方的摘录），已缓存的位置要重新算
+  useEffect(() => {
+    listVirtualizer.measure();
+  }, [listVirtualizer, contentHits, selectionMode, trimmedQuery]);
 
   const renderProjectHeader = (
     group: (typeof projectGroups)[number],
@@ -891,7 +1063,7 @@ export function SessionManagerPage({
       ? fullPath.slice(0, fullPath.length - group.label.length)
       : fullPath;
     const pathTail = fullPath.endsWith(group.label) ? group.label : "";
-    const selectable = group.sessions.filter(isSessionDeletable);
+    const selectable = group.sessions.filter(isSessionBulkDeletable);
     const selectedCount = selectable.filter((session) =>
       selectedKeys.has(getSessionKey(session)),
     ).length;
@@ -1027,12 +1199,59 @@ export function SessionManagerPage({
   // ─── 空状态 ────────────────────────────────────────────────────────────
   const renderEmpty = () => {
     if (trimmedQuery) {
+      // 正文索引查不出来时，空结果不代表「正文里没有这个词」
+      if (contentSearchEnabled && contentSearchError) {
+        return (
+          <EmptyState
+            title={t("sessionManager.contentSearchFailed", {
+              defaultValue: "正文搜索失败，暂时只能按标题、目录和首末消息查找",
+            })}
+            hint={contentSearchError}
+            primaryAction={{
+              label: t("common.retry", { defaultValue: "重试" }),
+              onClick: retryContentSearch,
+            }}
+            action={t("sessionManager.clearSearchAction", {
+              defaultValue: "清除搜索",
+            })}
+            onAction={() => {
+              setQuery("");
+              focusSoon(["session-search"]);
+            }}
+          />
+        );
+      }
       return (
         <EmptyState
-          title={t("sessionManager.emptySearch", {
-            defaultValue: "没有标题、目录或首末消息匹配“{{query}}”的会话",
-            query: trimmedQuery,
-          })}
+          title={
+            contentSearchEnabled
+              ? t("sessionManager.emptySearchContent", {
+                  defaultValue: "没有会话的标题、目录或消息正文包含“{{query}}”",
+                  query: trimmedQuery,
+                })
+              : t("sessionManager.emptySearch", {
+                  defaultValue: "没有标题、目录或首末消息匹配“{{query}}”的会话",
+                  query: trimmedQuery,
+                })
+          }
+          hint={
+            contentSearchEnabled
+              ? undefined
+              : t("sessionManager.emptySearchEnableContentHint", {
+                  defaultValue: "开启后会在本地为消息正文建立索引",
+                })
+          }
+          primaryAction={
+            contentSearchEnabled
+              ? undefined
+              : {
+                  label: t("sessionManager.emptySearchEnableContent", {
+                    defaultValue: "搜索消息正文",
+                  }),
+                  disabled: isTogglingContentSearch || !settings,
+                  onClick: () => toggleContentSearch(true),
+                }
+          }
           action={t("sessionManager.clearSearchAction", {
             defaultValue: "清除搜索",
           })}
@@ -1040,6 +1259,17 @@ export function SessionManagerPage({
             setQuery("");
             focusSoon(["session-search"]);
           }}
+        />
+      );
+    }
+    if (activeArchiveFilter !== "all") {
+      return (
+        <EmptyState
+          title={t("sessionManager.noArchiveMatches", {
+            defaultValue: "没有符合此归档状态的会话",
+          })}
+          action={archiveLabels.all}
+          onAction={() => setArchiveFilter("all")}
         />
       );
     }
@@ -1202,6 +1432,27 @@ export function SessionManagerPage({
                     </DropdownMenuItem>
                   )}
                   <DropdownMenuItem
+                    role="menuitemcheckbox"
+                    aria-checked={contentSearchEnabled}
+                    disabled={isTogglingContentSearch || !settings}
+                    className={sessionMenuItemClass}
+                    onSelect={() => toggleContentSearch(!contentSearchEnabled)}
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {t("sessionManager.contentSearchToggle", {
+                        defaultValue: "搜索消息正文",
+                      })}
+                    </span>
+                    <Check
+                      aria-hidden="true"
+                      strokeWidth={1.5}
+                      className={cn(
+                        "h-3.5 w-3.5 shrink-0",
+                        !contentSearchEnabled && "invisible",
+                      )}
+                    />
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
                     className={sessionMenuItemClass}
                     onSelect={() => setWhereOpen(true)}
                   >
@@ -1224,6 +1475,7 @@ export function SessionManagerPage({
             appName={appName(readerSession.providerId)}
             transcript={transcript}
             listQuery={trimmedQuery}
+            initialFind={readerInitialFind}
             launchTerminal={terminalName}
             hasPrev={readerIndex > 0}
             hasNext={
@@ -1272,7 +1524,7 @@ export function SessionManagerPage({
             readerSession && "hidden",
           )}
         >
-          <div className="flex shrink-0 items-center gap-2 px-6 pt-3.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 px-6 pt-3.5">
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -1311,9 +1563,11 @@ export function SessionManagerPage({
                       : appName(appFilter)}
                   </span>
                   <span className="text-caption font-normal tabular-nums text-fg-2">
-                    {currentCount || appFilter === "all"
-                      ? currentCount
-                      : noSessionsLabel}
+                    {isLoading
+                      ? countSpinner
+                      : currentCount || appFilter === "all"
+                        ? currentCount
+                        : noSessionsLabel}
                   </span>
                   <ChevronDown
                     aria-hidden="true"
@@ -1327,7 +1581,7 @@ export function SessionManagerPage({
                 aria-label={t("sessionManager.chooseApp", {
                   defaultValue: "选择应用",
                 })}
-                className="w-[240px] rounded-panel p-1 shadow-v7-md"
+                className="max-h-[var(--radix-dropdown-menu-content-available-height)] w-[240px] overflow-y-auto rounded-panel p-1 shadow-v7-md"
               >
                 <AppMenuItem
                   pressed={appFilter === "all"}
@@ -1340,40 +1594,47 @@ export function SessionManagerPage({
                   label={t("sessionManager.allApps", {
                     defaultValue: "全部应用",
                   })}
-                  count={String(totalCount)}
+                  count={isLoading ? countSpinner : String(totalCount)}
                   onSelect={() => setAppFilter("all")}
                 />
                 <DropdownMenuSeparator />
                 {menuApps.map((app) => {
                   const count = counts.get(app) ?? 0;
+                  const empty = !isLoading && count === 0;
                   return (
                     <AppMenuItem
                       key={app}
                       pressed={appFilter === app}
-                      dimmed={count === 0}
+                      dimmed={empty}
                       icon={
                         <AppGlyph
                           app={app}
                           size={16}
                           badgeClassName="bg-popover"
-                          className={count === 0 ? "opacity-60" : undefined}
+                          className={empty ? "opacity-60" : undefined}
                         />
                       }
                       label={APP_DISPLAY_NAME[app]}
-                      count={count ? String(count) : noSessionsLabel}
+                      count={
+                        isLoading
+                          ? countSpinner
+                          : count
+                            ? String(count)
+                            : noSessionsLabel
+                      }
                       onSelect={() => setAppFilter(app)}
                     />
                   );
                 })}
                 <AppMenuItem
                   pressed={appFilter === "cursor"}
-                  dimmed={cursorSessionCount === 0}
+                  dimmed={!isLoading && cursorSessionCount === 0}
                   icon={
                     <span
                       aria-hidden="true"
                       className={cn(
                         "flex h-4 w-4 items-center justify-center rounded-[4px] bg-subtle text-[9px] font-bold text-fg-2",
-                        cursorSessionCount === 0 && "opacity-60",
+                        !isLoading && cursorSessionCount === 0 && "opacity-60",
                       )}
                     >
                       Cu
@@ -1381,19 +1642,22 @@ export function SessionManagerPage({
                   }
                   label={appName("cursor")}
                   count={
-                    cursorSessionCount
-                      ? String(cursorSessionCount)
-                      : noSessionsLabel
+                    isLoading
+                      ? countSpinner
+                      : cursorSessionCount
+                        ? String(cursorSessionCount)
+                        : noSessionsLabel
                   }
                   onSelect={() => setAppFilter("cursor")}
                 />
               </DropdownMenuContent>
             </DropdownMenu>
 
-            <div className="relative min-w-0 flex-1">
+            <div className="relative min-w-32 flex-1">
               <SearchField
                 id="session-search"
                 ref={searchRef}
+                busy={isSearchingContent}
                 value={query}
                 onValueChange={setQuery}
                 clearLabel={t("sessionManager.clearSearch", {
@@ -1402,9 +1666,15 @@ export function SessionManagerPage({
                 aria-label={t("sessionManager.searchSessions", {
                   defaultValue: "搜索会话",
                 })}
-                placeholder={t("sessionManager.searchPlaceholder", {
-                  defaultValue: "搜索标题、目录、首末消息或会话 ID",
-                })}
+                placeholder={
+                  contentSearchEnabled
+                    ? t("sessionManager.searchPlaceholderContent", {
+                        defaultValue: "搜索标题、目录、消息正文或会话 ID",
+                      })
+                    : t("sessionManager.searchPlaceholder", {
+                        defaultValue: "搜索标题、目录、首末消息或会话 ID",
+                      })
+                }
                 autoComplete="off"
               />
               <span role="status" className="sr-only">
@@ -1416,6 +1686,33 @@ export function SessionManagerPage({
                   : ""}
               </span>
             </div>
+
+            {appFilter === "codex" && (
+              <Select
+                value={archiveFilter}
+                onValueChange={(value: ArchiveFilter) =>
+                  setArchiveFilter(value)
+                }
+              >
+                <SelectTrigger
+                  aria-label={t("sessionManager.archiveStatus", {
+                    defaultValue: "归档状态",
+                  })}
+                  className="h-8 w-auto max-w-48 gap-2"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {(["all", "archived", "unarchived"] as const).map(
+                    (status) => (
+                      <SelectItem key={status} value={status}>
+                        {archiveLabels[status]}
+                      </SelectItem>
+                    ),
+                  )}
+                </SelectContent>
+              </Select>
+            )}
 
             <SegmentedControl<GroupMode>
               aria-label={t("sessionManager.groupBy", {
@@ -1440,6 +1737,48 @@ export function SessionManagerPage({
               ]}
             />
           </div>
+
+          {/* 还有标题/目录命中时列表照常显示，只在上面说明正文部分不可用；
+              一条都没命中时由空状态承载同样的说明（见 renderEmpty） */}
+          {trimmedQuery &&
+            contentSearchEnabled &&
+            contentSearchError &&
+            matches.length > 0 && (
+              <div role="status" className="mx-6 mt-2 shrink-0">
+                <Notice
+                  tone="warning"
+                  title={t("sessionManager.contentSearchFailed", {
+                    defaultValue:
+                      "正文搜索失败，暂时只能按标题、目录和首末消息查找",
+                  })}
+                  actions={
+                    <Button
+                      variant="neutral"
+                      size="compact"
+                      onClick={retryContentSearch}
+                    >
+                      {t("common.retry", { defaultValue: "重试" })}
+                    </Button>
+                  }
+                >
+                  {contentSearchError}
+                </Notice>
+              </div>
+            )}
+
+          {trimmedQuery && indexStatus?.running && (
+            <p
+              role="status"
+              className="m-0 mx-6 mt-2 shrink-0 text-caption text-fg-2"
+            >
+              {t("sessionManager.contentIndexing", {
+                defaultValue:
+                  "正在建立正文索引（{{processed}}/{{total}}），正文结果可能还不全",
+                processed: indexStatus.processed,
+                total: indexStatus.total,
+              })}
+            </p>
+          )}
 
           {fromApp === "claude-desktop" && appFilter === "claude" && (
             <p className="m-0 mx-6 mt-2 shrink-0 text-caption text-fg-2">
@@ -1524,9 +1863,12 @@ export function SessionManagerPage({
                 className={linkButton}
                 onClick={() =>
                   setSelectedKeys((current) => {
-                    const next = new Set(current);
+                    const next =
+                      activeArchiveFilter === "all"
+                        ? new Set(current)
+                        : new Set<string>();
                     matches
-                      .filter(isSessionDeletable)
+                      .filter(isSessionBulkDeletable)
                       .forEach((session) => next.add(getSessionKey(session)));
                     return next;
                   })
@@ -1550,10 +1892,16 @@ export function SessionManagerPage({
           )}
 
           {isLoading ? (
-            <div className="flex flex-1 items-center justify-center text-body text-fg-2">
-              {t("sessionManager.loadingSessions", {
-                defaultValue: "加载会话中...",
-              })}
+            <div
+              role="status"
+              className="flex flex-1 items-center justify-center gap-2 text-body text-fg-2"
+            >
+              <Loader2
+                aria-hidden="true"
+                className="h-4 w-4 animate-spin motion-reduce:animate-none"
+                strokeWidth={2}
+              />
+              {loadingSessionsLabel}
             </div>
           ) : matches.length === 0 ? (
             renderEmpty()
@@ -1636,6 +1984,15 @@ export function SessionManagerPage({
 
       <SessionDeleteDialog
         targets={deleteTargets}
+        archiveSelection={
+          appFilter === "codex" && deleteSourceRef.current === "bar"
+            ? {
+                status: archiveLabels[activeArchiveFilter],
+                query: trimmedQuery,
+                hiddenCount: hiddenSelected,
+              }
+            : undefined
+        }
         pending={isDeleting}
         onConfirm={() => void handleDeleteConfirm()}
         onCancel={cancelDelete}
@@ -1649,7 +2006,7 @@ export function SessionManagerPage({
         onOpenChange={setNewSessionOpen}
         sessions={sessions}
         selectedSession={null}
-        providerFilter={appFilter}
+        providerFilter={appFilter === "all" ? (fromApp ?? "all") : appFilter}
         onLaunch={(launch) => {
           setNewSessionOpen(false);
           void (async () => {
@@ -1715,7 +2072,7 @@ function AppMenuItem({
   dimmed?: boolean;
   icon: React.ReactNode;
   label: string;
-  count: string;
+  count: React.ReactNode;
   onSelect: () => void;
 }) {
   return (
@@ -1752,11 +2109,14 @@ function AppMenuItem({
 function EmptyState({
   title,
   hint,
+  primaryAction,
   action,
   onAction,
 }: {
   title: string;
   hint?: string;
+  /** 排在 action 前面的实心按钮（如没开正文搜索时的「搜索消息正文」） */
+  primaryAction?: { label: string; disabled?: boolean; onClick: () => void };
   action: string;
   onAction: () => void;
 }) {
@@ -1764,14 +2124,21 @@ function EmptyState({
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1.5 px-6 pb-10 text-center">
       <p className="m-0 max-w-[560px] text-section text-fg-1">{title}</p>
       {hint && <p className="m-0 text-caption text-fg-2">{hint}</p>}
-      <Button
-        variant="neutral"
-        size="regular"
-        className="mt-2.5"
-        onClick={onAction}
-      >
-        {action}
-      </Button>
+      <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+        {primaryAction && (
+          <Button
+            variant="solid"
+            size="regular"
+            disabled={primaryAction.disabled}
+            onClick={primaryAction.onClick}
+          >
+            {primaryAction.label}
+          </Button>
+        )}
+        <Button variant="neutral" size="regular" onClick={onAction}>
+          {action}
+        </Button>
+      </div>
     </div>
   );
 }

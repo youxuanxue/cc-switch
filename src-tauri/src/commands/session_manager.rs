@@ -1,9 +1,8 @@
 #![allow(non_snake_case)]
 
 use std::path::Path;
-
-use tauri::ipc::{Channel, Response};
-use tauri::AppHandle;
+use tauri::ipc::{Channel, InvokeResponseBody, IpcResponse, Response};
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::codex_config::get_codex_config_dir;
@@ -17,6 +16,10 @@ use crate::session_manager::resume::{
     ResumeDecision, ResumeLaunchResult, SessionResumeState,
 };
 
+#[cfg(test)]
+#[path = "session_manager_tests.rs"]
+mod tests;
+
 #[tauri::command]
 pub async fn list_sessions() -> Result<Vec<session_manager::SessionMeta>, String> {
     let sessions = tauri::async_runtime::spawn_blocking(session_manager::scan_sessions)
@@ -25,15 +28,66 @@ pub async fn list_sessions() -> Result<Vec<session_manager::SessionMeta>, String
     Ok(sessions)
 }
 
+/// 在后台把会话正文索引同步到当前会话列表；进度通过 `session-index-status` 事件推送。
+/// 已在同步时只排一次重跑，立即返回当前进度。
+#[tauri::command]
+pub async fn sync_session_index<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<session_manager::search::IndexStatus, String> {
+    Ok(session_manager::search::start_sync(move |status| {
+        let _ = app.emit("session-index-status", status);
+    }))
+}
+
+#[tauri::command]
+pub fn cancel_session_content_search(requestId: String) {
+    session_manager::search::cancel_search(&requestId);
+}
+
+/// 在消息正文里搜索，按会话聚合；`providerIds` 为空时不按应用过滤
+#[tauri::command]
+pub async fn search_session_content(
+    query: String,
+    providerIds: Option<Vec<String>>,
+    limit: Option<usize>,
+    requestId: Option<String>,
+) -> Result<session_manager::search::ContentSearchResult, String> {
+    let request = session_manager::search::begin_search(
+        requestId.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        session_manager::search::search(
+            &query,
+            providerIds,
+            limit.unwrap_or(session_manager::search::DEFAULT_LIMIT),
+            request,
+        )
+    })
+    .await
+    .map_err(|e| format!("Failed to search session content: {e}"))?
+}
+
+/// 删除会话正文索引文件（关闭「搜索消息正文」时调用）
+#[tauri::command]
+pub async fn clear_session_index() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(session_manager::search::clear)
+        .await
+        .map_err(|e| format!("Failed to clear session index: {e}"))??;
+    Ok(true)
+}
+
 /// 一次性返回全部消息（兼容旧前端；「复制整段」等一次性场景也用它）。走解析缓存。
 #[tauri::command]
 pub async fn get_session_messages(
     providerId: String,
     sourcePath: String,
-) -> Result<Vec<session_manager::SessionMessage>, String> {
+) -> Result<InvokeResponseBody, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        session_manager::load_transcript(&providerId, &sourcePath)
-            .map(|loaded| loaded.transcript.messages.clone())
+        session_manager::load_transcript(&providerId, &sourcePath).and_then(|loaded| {
+            (&loaded.transcript.messages)
+                .body()
+                .map_err(|e| e.to_string())
+        })
     })
     .await
     .map_err(|e| format!("Failed to load session messages: {e}"))?
@@ -46,35 +100,38 @@ pub async fn get_session_messages(
 pub async fn stream_session_messages(
     providerId: String,
     sourcePath: String,
-    onChunk: Channel<TranscriptChunk>,
+    onChunk: Channel,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // Channel owns the serialized body; the cached messages only need to be
+        // borrowed until serialization completes, not cloned for each IPC chunk.
+        let send = |chunk: TranscriptChunk<'_>| {
+            let body = chunk
+                .body()
+                .map_err(|e| format!("Failed to serialize session chunk: {e}"))?;
+            onChunk
+                .send(body)
+                .map_err(|e| format!("Failed to send session chunk: {e}"))
+        };
         let loaded = match session_manager::load_transcript(&providerId, &sourcePath) {
             Ok(loaded) => loaded,
             Err(message) => {
-                let _ = onChunk.send(TranscriptChunk::Error {
-                    message: message.clone(),
-                });
+                let _ = send(TranscriptChunk::Error { message: &message });
                 return Err(message);
             }
         };
         let transcript = loaded.transcript;
-        let send = |chunk: TranscriptChunk| {
-            onChunk
-                .send(chunk)
-                .map_err(|e| format!("Failed to send session chunk: {e}"))
-        };
 
         send(TranscriptChunk::Header {
             total: transcript.messages.len(),
-            turns: transcript.turns.clone(),
+            turns: &transcript.turns,
             cached: loaded.cached,
             parse_ms: loaded.parse_ms,
         })?;
         for (start, end) in chunk_ranges(&transcript.message_bytes) {
             send(TranscriptChunk::Messages {
                 start,
-                messages: transcript.messages[start..end].to_vec(),
+                messages: &transcript.messages[start..end],
             })?;
         }
         send(TranscriptChunk::Done {
@@ -120,10 +177,10 @@ pub async fn get_session_image(
 
 /// 在文件管理器中显示某个已存在的文件或目录（决策 D3）；不提供「用默认程序打开」。
 #[tauri::command]
-pub async fn reveal_session_path(path: String) -> Result<bool, String> {
+pub async fn reveal_session_path(handle: tauri::AppHandle, path: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = content::resolve_reveal_path(&path)?;
-        tauri_plugin_opener::reveal_item_in_dir(&path)
+        crate::host_open::reveal_path(&handle, &path)
             .map_err(|_| "无法在文件管理器中显示该路径".to_string())?;
         Ok(true)
     })
@@ -177,21 +234,10 @@ pub async fn launch_session_terminal(
     sourcePath: Option<String>,
     terminal: Option<String>,
 ) -> Result<ResumeLaunchResult, String> {
-    // Antigravity 第三方 Key 的会话：命令里只有私有目录、没有 Key，按「打开终端」的方式补上
-    // 那张卡的 Key 再恢复。
-    if let Some((provider, conversation)) =
-        crate::services::provider::agy_direct::key_resume_target(&state.db, &command)
-            .map_err(|e| e.to_string())?
-    {
-        crate::commands::misc::open_agy_resume_terminal(&provider, &conversation, cwd)?;
-        return Ok(ResumeLaunchResult::Launched);
-    }
-    let command = command.clone();
-    let cwd = cwd.clone();
-    let custom_config = custom_config.clone();
-    let session_id = sessionId.clone();
-    let source_path = sourcePath.clone();
-    let provider_id = providerId.clone();
+    let db = state.db.clone();
+    let session_id = sessionId;
+    let source_path = sourcePath;
+    let provider_id = providerId;
     let preferred = crate::settings::get_preferred_terminal();
     let target = session_manager::terminal::resolve_session_terminal_target(
         terminal.as_deref(),
@@ -212,6 +258,21 @@ pub async fn launch_session_terminal(
             }
         }
 
+        // Only prepare the private Antigravity profile after ruling out a live session.
+        if let Some((provider, conversation)) =
+            crate::services::provider::agy_direct::key_resume_target(&db, &command)?
+        {
+            crate::commands::terminal_launch::open_agy_resume_terminal(
+                &provider,
+                &conversation,
+                cwd,
+            )?;
+            return Ok(ResumeLaunchResult::Launched);
+        }
+        let command = with_resume_proxy(
+            &command,
+            crate::proxy::http_client::get_current_proxy_url().as_deref(),
+        );
         session_manager::terminal::launch_terminal(
             &target,
             &command,
@@ -244,6 +305,7 @@ pub async fn list_wts_workspaces(
 #[tauri::command]
 pub async fn spawn_session_pty(
     app: AppHandle,
+    state: tauri::State<'_, crate::store::AppState>,
     command: String,
     cwd: Option<String>,
     cols: Option<u16>,
@@ -281,8 +343,33 @@ pub async fn spawn_session_pty(
         }
     }
 
-    let pty_id =
-        session_manager::pty::spawn_shell_command(app, &command, cwd.as_deref(), cols, rows)?;
+    let mut launch_command = with_resume_proxy(
+        &command,
+        crate::proxy::http_client::get_current_proxy_url().as_deref(),
+    );
+    if command.starts_with("agy ") {
+        if let Some((provider, _)) =
+            crate::services::provider::agy_direct::key_resume_target(&state.db, &command)?
+        {
+            // Prepare the same private profile as an external launch. Clear inherited
+            // gateway overrides after the login shell has read its startup files.
+            let profile = crate::services::provider::agy_direct::terminal_launch(&provider)?;
+            if !profile.key_mode {
+                return Err("The Antigravity private profile is no longer available".into());
+            }
+            launch_command = format!(
+                "unset {}; {launch_command}",
+                crate::agy_config::LAUNCH_CLEARED_ENV.join(" ")
+            );
+        }
+    }
+    let pty_id = session_manager::pty::spawn_shell_command(
+        app,
+        &launch_command,
+        cwd.as_deref(),
+        cols,
+        rows,
+    )?;
     Ok(SessionPtySpawnResult::Launched { pty_id })
 }
 
@@ -336,10 +423,7 @@ pub async fn classify_session_live_states(
     items: Vec<session_manager::SessionLiveProbe>,
 ) -> Result<Vec<session_manager::SessionLiveState>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(session_manager::classify_session_live_states(
-            &items,
-            &LiveProcessView,
-        ))
+        session_manager::classify_session_live_states(&items, &LiveProcessView)
     })
     .await
     .map_err(|e| format!("Failed to classify session live states: {e}"))?
@@ -365,6 +449,33 @@ pub async fn get_session_resume_state(
     })
     .await
     .map_err(|e| format!("Failed to inspect session resume state: {e}"))?
+}
+
+/// 把设置里的全局代理加在恢复命令前面（`NAME=值 命令`，用户 shell 的 alias / 函数照常生效）。
+///
+/// 这条命令会原样显示在终端里，所以带用户名、密码的代理不加，免得凭据露在屏幕和历史里；
+/// 规则同「打开终端」：agy（Go）也传 SOCKS5，其余只传 http(s) 并让本机地址直连。
+fn with_resume_proxy(command: &str, proxy_url: Option<&str>) -> String {
+    let Some(url) = proxy_url else {
+        return command.to_string();
+    };
+    if url::Url::parse(url.trim())
+        .is_ok_and(|parsed| !parsed.username().is_empty() || parsed.password().is_some())
+    {
+        log::info!("全局代理带凭据，恢复会话的命令里不加代理");
+        return command.to_string();
+    }
+    let go_client = command.trim_start().starts_with("agy ");
+    let vars =
+        crate::services::claude_account::login::global_proxy_env(url, go_client, |_| go_client);
+    if vars.is_empty() {
+        return command.to_string();
+    }
+    let assignments: Vec<String> = vars
+        .iter()
+        .map(|(name, value)| format!("{name}={}", session_manager::terminal::shell_escape(value)))
+        .collect();
+    format!("{} {command}", assignments.join(" "))
 }
 
 #[tauri::command]
@@ -417,6 +528,6 @@ pub async fn export_session_markdown<R: tauri::Runtime>(
     let path = picked
         .into_path()
         .map_err(|e| format!("无效的保存路径: {e}"))?;
-    crate::config::write_text_file(&path, &content).map_err(|e| e.to_string())?;
+    crate::config::write_text_file(&path, &content)?;
     Ok(Some(path.to_string_lossy().into_owned()))
 }

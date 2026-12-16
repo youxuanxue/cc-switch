@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { APP_IDS } from "@/config/appConfig";
+import { APP_IDS } from "@/config/appSpecs";
 import {
   APP_SWITCHER_RECENT_WINDOW_MS,
   sortAppsByRecentSessionCount,

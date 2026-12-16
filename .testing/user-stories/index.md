@@ -12,6 +12,10 @@
 | [US-004](stories/US-004-cursor-unsupported-capabilities.md) | Keep unsupported Cursor capabilities absent and explicit | Done | Design sections 2, 3.2–3.3, 7.4, 9, 10, 12.1–12.3, 13 |
 | [US-005](stories/US-005-cursor-transcript-preview.md) | Preview Cursor conversation history without enabling deletion | Done | Design sections 3.3, 4.1, 7.3–7.4, 9, 12, 13 |
 
+## Upgrade regressions
+
+- [US-006](stories/US-006-upstream-integration.md) — 本机状态升级、Skills 投影、凭证与会话保护（InTest）。
+
 ## Coverage map
 
 | Approved completion outcome | Story |

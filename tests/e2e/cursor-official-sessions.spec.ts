@@ -493,15 +493,16 @@ test("US-004 disables batch checkbox for a non-eligible Cursor session", async (
   await page.goto("/");
   await selectCursor(page);
   const list = page.getByRole("region", { name: "会话列表" });
-  await list
-    .getByRole("checkbox", { name: "选择 Cursor Locked" })
-    .click({ force: true });
-  await expect(
-    list.getByRole("checkbox", { name: "选择 Cursor Locked" }),
-  ).toHaveAttribute("aria-disabled", "true");
+  const checkbox = list.getByRole("checkbox", { name: "选择 Cursor Locked" });
+  await expect(checkbox).toBeDisabled();
+  await expect(checkbox).toHaveAttribute("aria-disabled", "true");
+  await page.getByRole("button", { name: "选择多个", exact: true }).click();
+  await expect(checkbox).toHaveAttribute("aria-disabled", "true");
+  await checkbox.click({ force: true });
+  await expect(checkbox).not.toBeChecked();
   expect(
-    (await getRecordedInvokes(page)).some(
-      (call) => call.command === "delete_session",
+    (await getRecordedInvokes(page)).some((call) =>
+      ["delete_session", "delete_sessions"].includes(call.command),
     ),
   ).toBe(false);
 });

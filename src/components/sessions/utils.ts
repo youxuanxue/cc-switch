@@ -1,14 +1,15 @@
 import type { ReactNode } from "react";
 import { createElement } from "react";
 import type { AppId } from "@/lib/api";
-import type { SessionMeta } from "@/types";
+import { isWindows } from "@/lib/platform";
+import type { SessionMeta, SessionTextRange } from "@/types";
 
 const CODEX_IDE_CONTEXT_PREFIX = "# Context from my IDE setup:";
 const CODEX_REQUEST_MARKER = "my request for codex";
 
 export const UNKNOWN_PROJECT_DIR_KEY = "__unknown_project_dir__";
 
-/** 会话来源：10 个应用（Claude Desktop 没有自己的会话记录，用 Claude Code 的）。 */
+/** 会话来源：18 个应用（Claude Desktop 没有自己的会话记录，用 Claude Code 的）。 */
 export const SESSION_APP_IDS = [
   "claude",
   "codex",
@@ -21,8 +22,13 @@ export const SESSION_APP_IDS = [
   "openclaw",
   "mcode",
   "kimi",
+  "codebuddy",
   "dsh",
   "agy",
+  "copilot",
+  "workbuddy",
+  "zcode",
+  "qoder",
 ] as const satisfies readonly AppId[];
 
 export type SessionAppId = (typeof SESSION_APP_IDS)[number];
@@ -43,10 +49,21 @@ export const SESSION_SOURCE_PATHS: Record<SessionAppId, string[]> = {
   omp: ["~/.omp/agent/sessions"],
   mcode: ["~/.minimax"],
   kimi: ["~/.kimi-code/sessions"],
+  codebuddy: ["~/.codebuddy/projects"],
   dsh: ["~/.dsh/sessions/<project>/<session>/session.v*.jsonl[.zstd]"],
+  workbuddy: ["~/.workbuddy/projects"],
+  zcode: ["~/.zcode/cli/db/db.sqlite"],
+  // 国际版和国内版的会话都列出来
+  qoder: ["~/.qoder/projects", "~/.qoder-cn/projects"],
   agy: [
     "~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs",
+    "~/.gemini/antigravity/brain/<conversation>/.system_generated/logs",
+    "~/.gemini/antigravity-ide/brain/<conversation>/.system_generated/logs",
+    "~/.gemini/antigravity-acp/brain/<conversation>/.system_generated/logs",
+    "~/.t3/userdata/providers/antigravity/<instance>/antigravity-acp/brain/<conversation>/.system_generated/logs",
+    "<app data>/orca/agy-sessions/<chat>/brain/<conversation>/.system_generated/logs",
   ],
+  copilot: ["~/.copilot/session-state"],
 };
 
 export interface SessionDirectoryGroup {
@@ -308,15 +325,6 @@ export const formatRelativeTime = (
   });
 };
 
-export const getProviderLabel = (
-  providerId: string,
-  t: (key: string) => string,
-) => {
-  const key = `apps.${providerId}`;
-  const translated = t(key);
-  return translated === key ? providerId : translated;
-};
-
 // 根据 providerId 获取对应的图标名称
 export const getProviderIconName = (providerId: string) => {
   if (providerId === "cursor") return "cursor";
@@ -326,24 +334,6 @@ export const getProviderIconName = (providerId: string) => {
   if (providerId === "opencode") return "opencode";
   if (providerId === "openclaw") return "openclaw";
   return providerId;
-};
-
-export const getRoleTone = (role: string) => {
-  const normalized = role.toLowerCase();
-  if (normalized === "assistant") return "text-blue-500";
-  if (normalized === "user") return "text-emerald-500";
-  if (normalized === "system") return "text-amber-500";
-  if (normalized === "tool") return "text-purple-500";
-  return "text-muted-foreground";
-};
-
-export const getRoleLabel = (role: string, t: (key: string) => string) => {
-  const normalized = role.toLowerCase();
-  if (normalized === "assistant") return "AI";
-  if (normalized === "user") return t("sessionManager.roleUser");
-  if (normalized === "system") return t("sessionManager.roleSystem");
-  if (normalized === "tool") return t("sessionManager.roleTool");
-  return role;
 };
 
 export const formatSessionTitle = (session: SessionMeta) => {
@@ -425,23 +415,41 @@ export const groupSessionsByProviderAndDirectory = (
   return providerGroups;
 };
 
+/**
+ * Codex 桌面版不带项目的聊天，工作目录建在 `<Documents>/Codex/<YYYY-MM-DD>/<slug>`，
+ * 一次一个目录；桌面端侧栏把它们统一放在「最近」里。捕获组是 `<Documents>/Codex`。
+ */
+const CODEX_CHAT_DIR_RE =
+  /^(.*[\\/]Documents[\\/]Codex)[\\/]\d{4}-\d{2}-\d{2}[\\/][^\\/]+[\\/]*$/i;
+
+const CODEX_CHATS_KEY_PREFIX = "__codex_chats__:";
+
+/**
+ * 按项目目录分组（选了「全部应用」时跨应用合并）。分组及组内成员保持传入顺序。
+ * Codex 桌面版不带项目的聊天合成一组（和桌面端一致），组目录显示
+ * `<Documents>/Codex`。
+ */
 export const groupSessionsByProject = (
   sessions: SessionMeta[],
   unknownDirectoryLabel: string,
-  options?: ProjectIdentityOptions,
+  options?: ProjectIdentityOptions & { codexChatsLabel?: string },
 ): SessionProjectGroup[] => {
   const projectGroups: SessionProjectGroup[] = [];
   const projectGroupMap = new Map<string, SessionProjectGroup>();
 
   sessions.forEach((session) => {
-    const projectDir = session.projectDir?.trim() || null;
-    const identity = resolveWtsProjectIdentity(projectDir, options);
-    const isWorktree = identity.worktreeSlug !== null;
-    const rawKey = projectDir
-      ? isWorktree
-        ? identity.key
-        : getProjectDirKey(projectDir)
-      : UNKNOWN_PROJECT_DIR_KEY;
+    const rawDir = session.projectDir?.trim() || null;
+    const codexChatsRoot = rawDir?.match(CODEX_CHAT_DIR_RE)?.[1] ?? null;
+    const identity = resolveWtsProjectIdentity(
+      codexChatsRoot ?? rawDir,
+      options,
+    );
+    const projectDir = identity.canonicalDir;
+    const rawKey = codexChatsRoot
+      ? CODEX_CHATS_KEY_PREFIX + getProjectDirKey(codexChatsRoot)
+      : projectDir
+        ? getProjectDirKey(projectDir)
+        : UNKNOWN_PROJECT_DIR_KEY;
     const key = options?.caseInsensitive ? rawKey.toLowerCase() : rawKey;
     const workspaceDir = normalizeProjectDir(session.projectDir);
     let projectGroup = projectGroupMap.get(key);
@@ -449,16 +457,11 @@ export const groupSessionsByProject = (
     if (!projectGroup) {
       projectGroup = {
         key,
-        projectDir: isWorktree
-          ? identity.canonicalDir
-          : normalizeProjectDir(projectDir),
-        label: isWorktree
-          ? identity.canonicalDir
-            ? identity.label
-            : unknownDirectoryLabel
-          : normalizeProjectDir(projectDir)
-            ? getBaseName(normalizeProjectDir(projectDir)) ||
-              normalizeProjectDir(projectDir)!
+        projectDir,
+        label: codexChatsRoot
+          ? (options?.codexChatsLabel ?? identity.label)
+          : projectDir
+            ? identity.label || projectDir
             : unknownDirectoryLabel,
         sessions: [],
         providerIds: [],
@@ -596,27 +599,140 @@ export const groupSessionsByTime = (
     .map((bucket) => ({ bucket, sessions: buckets.get(bucket)! }));
 };
 
-/** 恢复命令前面加上进入项目目录（POSIX shell）。 */
+/** 恢复命令前面加上进入项目目录：macOS/Linux 用 POSIX 的 `cd '...' && ...`；
+ *  Windows 的恢复命令是 PowerShell 语法（`&&` 在 Windows PowerShell 5.1 里是语法错误），
+ *  改用 `Set-Location '...'` 串接，路径里的单引号按 PowerShell 规则双写。 */
 export const buildCdResumeCommand = (projectDir: string, command: string) =>
-  `cd '${projectDir.replace(/'/g, `'\\''`)}' && ${command}`;
+  isWindows()
+    ? `Set-Location '${projectDir.replace(/'/g, "''")}'; ${command}`
+    : `cd '${projectDir.replace(/'/g, `'\\''`)}' && ${command}`;
 
-export const highlightText = (text: string, query: string): ReactNode => {
-  if (!query) return text;
-  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const parts = text.split(new RegExp(`(${escaped})`, "gi"));
-  if (parts.length === 1) return text;
-  return parts.map((part, i) =>
-    i % 2 === 1
-      ? createElement(
-          "mark",
-          {
-            key: i,
-            className: "rounded-sm bg-warning-soft px-0.5 text-inherit",
-          },
-          part,
-        )
-      : part,
-  );
+/** 非重叠的小写字符串匹配，位置映射回原文的 UTF-16 偏移。 */
+export function* findTextMatches(text: string, query: string) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return;
+  const haystack = text.toLowerCase();
+  let at = haystack.indexOf(needle);
+  if (at < 0) return;
+
+  // ASCII 小写长度不变；大段日志不需要逐码点构建偏移数组。
+  if (!/[^\x00-\x7f]/.test(text)) {
+    while (at >= 0) {
+      yield { start: at, end: at + needle.length };
+      at = haystack.indexOf(needle, at + needle.length);
+    }
+    return;
+  }
+
+  // 内容必须整串小写以保留词尾 Σ → ς；逐码点小写只用于计算偏移长度。
+  // 默认 Unicode 小写的上下文规则不会改变长度，İ → i + ◌̇ 则映射回同一码点。
+  const offsets: number[] = [];
+  let originalAt = 0;
+  for (const point of text) {
+    const length = point.toLowerCase().length;
+    for (let i = 0; i < length; i += 1) {
+      offsets.push(originalAt);
+    }
+    originalAt += point.length;
+  }
+
+  while (at >= 0) {
+    const last = offsets[at + needle.length - 1];
+    yield {
+      start: offsets[at],
+      end: last + (text.codePointAt(last)! > 0xffff ? 2 : 1),
+    };
+    at = haystack.indexOf(needle, at + needle.length);
+  }
+}
+
+/** 只渲染纯文本和已验证的原文范围，不重新匹配截断后的上下文。 */
+export const highlightTextRanges = (
+  text: string,
+  ranges: readonly SessionTextRange[],
+): ReactNode => {
+  if (!Array.isArray(ranges)) return text;
+  const valid = ranges
+    .filter(
+      (range) =>
+        range &&
+        Number.isInteger(range.start) &&
+        Number.isInteger(range.end) &&
+        range.start >= 0 &&
+        range.start < range.end &&
+        range.end <= text.length &&
+        !(range.start > 0 && text.codePointAt(range.start - 1)! > 0xffff) &&
+        !(text.codePointAt(range.end - 1)! > 0xffff),
+    )
+    .map(({ start, end }) => ({ start, end }))
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const matches: SessionTextRange[] = [];
+  for (const match of valid) {
+    const previous = matches[matches.length - 1];
+    // 小写扩展中的不同匹配可能覆盖同一原文码点；合并，避免重复显示原文。
+    if (previous && match.start < previous.end) {
+      previous.end = Math.max(previous.end, match.end);
+    } else {
+      matches.push(match);
+    }
+  }
+  if (!matches.length) return text;
+
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  for (const { start, end } of matches) {
+    parts.push(
+      text.slice(cursor, start),
+      createElement(
+        "mark",
+        {
+          key: start,
+          className: "rounded-sm bg-warning-soft px-0.5 text-inherit",
+        },
+        text.slice(start, end),
+      ),
+    );
+    cursor = end;
+  }
+  parts.push(text.slice(cursor));
+  return parts;
+};
+
+export const highlightText = (text: string, query: string): ReactNode =>
+  highlightTextRanges(text, [...findTextMatches(text, query)]);
+
+/** 截取并压缩空白，把完整原文的命中范围映射到最终摘录的 UTF-16 坐标。 */
+export const createHighlightedSnippet = (
+  text: string,
+  matches: readonly SessionTextRange[],
+  start = 0,
+  end = text.length,
+): { text: string; highlights: SessionTextRange[] } => {
+  const source = text.slice(start, end);
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let snippet = start > 0 ? "…" : "";
+  for (const part of source.matchAll(/\s+|\S+/g)) {
+    const value = part[0];
+    const whitespace = /^\s/.test(value);
+    const offset = snippet.length;
+    snippet += whitespace ? " " : value;
+    for (let i = 0; i < value.length; i += 1) {
+      starts[part.index + i] = offset + (whitespace ? 0 : i);
+      ends[part.index + i] = offset + (whitespace ? 1 : i + 1);
+    }
+  }
+  const highlights = matches.flatMap((match) => {
+    const left = Math.max(start, match.start);
+    const right = Math.min(end, match.end);
+    return left < right
+      ? [{ start: starts[left - start], end: ends[right - start - 1] }]
+      : [];
+  });
+  return {
+    text: snippet + (end < text.length ? "…" : ""),
+    highlights,
+  };
 };
 
 export const countMatches = (text: string, query: string) => {

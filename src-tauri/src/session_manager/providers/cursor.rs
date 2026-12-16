@@ -7,9 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::session_manager::codeg::{self, CodegSidebarSnapshot};
 use crate::session_manager::{SessionMessage, SessionMeta};
 
-use super::utils::{extract_text, remove_dir_if_present, truncate_summary, TITLE_MAX_CHARS};
+use super::utils::{
+    extract_text, remove_dir_if_present, truncate_summary, ScanStatus, TITLE_MAX_CHARS,
+};
 use crate::session_manager::resume::{is_session_live, LiveProcessView, ProcessView};
 
 const PROVIDER_ID: &str = "cursor";
@@ -103,7 +106,7 @@ fn index_unavailable(reason: impl AsRef<str>) -> String {
     ))
 }
 
-fn resolve_index_layout(root: &Path) -> Result<CursorIndexLayout, String> {
+fn resolve_index_layout(root: &Path, status: &mut ScanStatus) -> Result<CursorIndexLayout, String> {
     let metadata = fs::metadata(root).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             index_unavailable("root does not exist")
@@ -124,21 +127,27 @@ fn resolve_index_layout(root: &Path) -> Result<CursorIndexLayout, String> {
 
     for bucket in entries {
         saw_root_entry = true;
-        let Ok(bucket) = bucket else {
+        let Some(bucket) = status.record(bucket) else {
             continue;
         };
-        if !bucket.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if !status
+            .record(bucket.file_type())
+            .is_some_and(|kind| kind.is_dir())
+        {
             continue;
         }
-        let Ok(chat_entries) = fs::read_dir(bucket.path()) else {
+        let Some(chat_entries) = status.record(fs::read_dir(bucket.path())) else {
             continue;
         };
 
         for chat in chat_entries {
-            let Ok(chat) = chat else {
+            let Some(chat) = status.record(chat) else {
                 continue;
             };
-            if !chat.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if !status
+                .record(chat.file_type())
+                .is_some_and(|kind| kind.is_dir())
+            {
                 continue;
             }
             let Some(chat_id) = chat.file_name().to_str().map(str::to_owned) else {
@@ -148,8 +157,14 @@ fn resolve_index_layout(root: &Path) -> Result<CursorIndexLayout, String> {
                 continue;
             }
             let metadata_path = chat.path().join("meta.json");
-            if !fs::symlink_metadata(&metadata_path).is_ok_and(|metadata| metadata.is_file()) {
-                continue;
+            match fs::symlink_metadata(&metadata_path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    status.incomplete = true;
+                    continue;
+                }
             }
             metadata_locations.push(CursorMetadataLocation {
                 chat_id,
@@ -197,12 +212,16 @@ fn candidate_wins(candidate: &CursorCandidate, current: &CursorCandidate) -> boo
             && candidate.normalized_metadata_path < current.normalized_metadata_path)
 }
 
-fn scan_records_in(root: &Path) -> Result<Vec<CursorSessionRecord>, String> {
-    let layout = resolve_index_layout(root)?;
+fn scan_records_in(
+    root: &Path,
+    status: &mut ScanStatus,
+) -> Result<Vec<CursorSessionRecord>, String> {
+    let layout = resolve_index_layout(root, status)?;
     let mut winners: HashMap<String, CursorCandidate> = HashMap::new();
 
     for location in layout.metadata_locations {
         let Some(candidate) = parse_candidate(&location.metadata_path, &location.chat_id) else {
+            status.incomplete = true;
             continue;
         };
 
@@ -233,8 +252,8 @@ fn scan_records_in(root: &Path) -> Result<Vec<CursorSessionRecord>, String> {
     Ok(records)
 }
 
-fn scan_sessions_in(root: &Path) -> Result<Vec<SessionMeta>, String> {
-    scan_records_in(root).map(|records| {
+fn scan_sessions_in(root: &Path, status: &mut ScanStatus) -> Result<Vec<SessionMeta>, String> {
+    scan_records_in(root, status).map(|records| {
         records
             .into_iter()
             .map(|record| SessionMeta {
@@ -248,17 +267,21 @@ fn scan_sessions_in(root: &Path) -> Result<Vec<SessionMeta>, String> {
                 project_dir: record.cwd,
                 created_at: record.created_at_ms,
                 last_active_at: record.updated_at_ms,
-                source_path: delete_target_path(&record.metadata_path),
+                source_path: delete_target_path(&record.metadata_path, status),
                 resume_command: None,
             })
             .collect()
     })
 }
 
-fn scan_sessions_or_empty_in(root: &Path) -> Vec<SessionMeta> {
-    match scan_sessions_in(root) {
+fn scan_sessions_or_empty_in(root: &Path, status: &mut ScanStatus) -> Vec<SessionMeta> {
+    if status.metadata(root).is_none() {
+        return Vec::new();
+    }
+    match scan_sessions_in(root, status) {
         Ok(sessions) => sessions,
         Err(error) => {
+            status.incomplete = true;
             log::debug!("Cursor session index unavailable: {error}");
             Vec::new()
         }
@@ -266,7 +289,7 @@ fn scan_sessions_or_empty_in(root: &Path) -> Vec<SessionMeta> {
 }
 
 fn index_status_in(root: &Path) -> CursorIndexStatus {
-    match resolve_index_layout(root) {
+    match resolve_index_layout(root, &mut ScanStatus::default()) {
         Ok(_) => CursorIndexStatus::IndexReady,
         Err(reason) => CursorIndexStatus::IndexUnavailable { reason },
     }
@@ -274,7 +297,7 @@ fn index_status_in(root: &Path) -> CursorIndexStatus {
 
 fn find_session_in(root: &Path, session_id: &str) -> Result<CursorSessionRecord, String> {
     Uuid::parse_str(session_id).map_err(|_| "Invalid Cursor chat ID".to_string())?;
-    scan_records_in(root)?
+    scan_records_in(root, &mut ScanStatus::default())?
         .into_iter()
         .find(|record| record.chat_id == session_id)
         .ok_or_else(|| "Cursor session not found".to_string())
@@ -284,8 +307,8 @@ pub fn session_roots() -> Vec<PathBuf> {
     vec![cursor_chats_root()]
 }
 
-pub fn scan_sessions() -> Vec<SessionMeta> {
-    scan_sessions_or_empty_in(&cursor_chats_root())
+pub(crate) fn scan_sessions_with_status(status: &mut ScanStatus) -> Vec<SessionMeta> {
+    scan_sessions_or_empty_in(&cursor_chats_root(), status)
 }
 
 pub fn index_status() -> CursorIndexStatus {
@@ -307,15 +330,16 @@ pub fn live_writer_source_path(metadata_path: &Path) -> PathBuf {
         .unwrap_or_else(|| metadata_path.to_path_buf())
 }
 
-fn store_path_if_present(metadata_path: &Path) -> Option<String> {
+fn store_path_if_present(metadata_path: &Path, status: &mut ScanStatus) -> Option<String> {
     let store = metadata_path.parent()?.join("store.db");
-    store
-        .is_file()
+    status
+        .metadata(&store)
+        .is_some_and(|meta| meta.is_file())
         .then(|| store.to_string_lossy().replace('\\', "/"))
 }
 
-fn delete_target_path(metadata_path: &Path) -> Option<String> {
-    store_path_if_present(metadata_path)
+fn delete_target_path(metadata_path: &Path, status: &mut ScanStatus) -> Option<String> {
+    store_path_if_present(metadata_path, status)
         .or_else(|| metadata_path.to_str().map(|value| value.replace('\\', "/")))
 }
 
@@ -373,13 +397,15 @@ fn resolve_agent_cli_chat_dir(root: &Path, path: &Path) -> Result<PathBuf, Strin
     Ok(chat_dir)
 }
 
-fn read_chat_has_conversation(chat_dir: &Path) -> Option<bool> {
-    let meta_path = chat_dir.join("meta.json");
-    if !meta_path.is_file() {
-        return None;
-    }
-    let metadata: CursorMetadata = serde_json::from_slice(&fs::read(&meta_path).ok()?).ok()?;
-    Some(metadata.has_conversation)
+fn read_chat_has_conversation(chat_dir: &Path) -> Result<Option<bool>, String> {
+    let bytes = match fs::read(chat_dir.join("meta.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot inspect Cursor chat: {error}")),
+    };
+    let metadata: CursorMetadata = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Cannot parse Cursor metadata: {error}"))?;
+    Ok(Some(metadata.has_conversation))
 }
 
 fn chat_live_probe_source_path(chat_dir: &Path) -> Option<PathBuf> {
@@ -392,7 +418,11 @@ fn chat_live_probe_source_path(chat_dir: &Path) -> Option<PathBuf> {
     meta_path.is_file().then_some(meta_path)
 }
 
-fn chat_dir_is_live(session_id: &str, chat_dir: &Path, view: &dyn ProcessView) -> bool {
+fn chat_dir_is_live(
+    session_id: &str,
+    chat_dir: &Path,
+    view: &dyn ProcessView,
+) -> Result<bool, String> {
     let source_path = chat_live_probe_source_path(chat_dir);
     is_session_live(session_id, source_path.as_deref(), None, view)
 }
@@ -401,14 +431,23 @@ fn remove_chat_dir_if_not_live(
     chat_dir: &Path,
     session_id: &str,
     view: &dyn ProcessView,
+    sidebar: &CodegSidebarSnapshot,
 ) -> Result<bool, String> {
-    if !chat_dir.exists() {
+    if sidebar.is_session_protected(session_id) || !chat_dir.exists() {
         return Ok(false);
     }
-    if chat_dir_is_live(session_id, chat_dir, view) {
+    if chat_dir_is_live(session_id, chat_dir, view)? {
         return Ok(false);
     }
-    remove_dir_if_present(chat_dir, "Cursor Agent CLI chat")
+    let removed = remove_dir_if_present(chat_dir, "Cursor Agent CLI chat")?;
+    if removed {
+        let store = chat_dir
+            .join("store.db")
+            .to_string_lossy()
+            .replace('\\', "/");
+        crate::session_manager::forget_deleted_source(PROVIDER_ID, &store);
+    }
+    Ok(removed)
 }
 
 fn cleanup_bucket_after_chat_removal(
@@ -420,6 +459,7 @@ fn cleanup_bucket_after_chat_removal(
         return Ok(());
     }
 
+    let sidebar = codeg::load_default_codeg_sidebar_snapshot()?;
     for chat in fs::read_dir(bucket).into_iter().flatten().flatten() {
         if !chat.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
@@ -432,9 +472,9 @@ fn cleanup_bucket_after_chat_removal(
         }
 
         let chat_dir = chat.path();
-        match read_chat_has_conversation(&chat_dir) {
+        match read_chat_has_conversation(&chat_dir)? {
             None | Some(false) => {
-                let _ = remove_chat_dir_if_not_live(&chat_dir, &chat_id, view)?;
+                let _ = remove_chat_dir_if_not_live(&chat_dir, &chat_id, view, &sidebar)?;
             }
             Some(true) => {}
         }
@@ -483,7 +523,10 @@ pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool
             chat_dir.display()
         )
     })?;
-    cleanup_bucket_after_chat_removal(root, &bucket, &LiveProcessView)?;
+    // The chat is already gone. A failed sibling probe must not suppress cache invalidation.
+    if let Err(error) = cleanup_bucket_after_chat_removal(root, &bucket, &LiveProcessView) {
+        log::warn!("Skipped Cursor sibling cleanup: {error}");
+    }
     Ok(true)
 }
 
@@ -512,6 +555,7 @@ fn prune_empty_agent_cli_buckets_in_with_view(
         return Ok(result);
     }
 
+    let sidebar = codeg::load_default_codeg_sidebar_snapshot()?;
     for bucket in fs::read_dir(root).into_iter().flatten().flatten() {
         if !bucket.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
@@ -533,14 +577,14 @@ fn prune_empty_agent_cli_buckets_in_with_view(
             }
 
             let chat_dir = chat.path();
-            match read_chat_has_conversation(&chat_dir) {
+            match read_chat_has_conversation(&chat_dir)? {
                 None => {
-                    if remove_chat_dir_if_not_live(&chat_dir, &chat_id, view)? {
+                    if remove_chat_dir_if_not_live(&chat_dir, &chat_id, view, &sidebar)? {
                         result.orphan_dirs_removed += 1;
                     }
                 }
                 Some(false) => {
-                    if remove_chat_dir_if_not_live(&chat_dir, &chat_id, view)? {
+                    if remove_chat_dir_if_not_live(&chat_dir, &chat_id, view, &sidebar)? {
                         result.stale_chats_removed += 1;
                     }
                 }
@@ -711,20 +755,16 @@ mod tests {
     }
 
     impl ProcessView for TestProcessView {
-        fn lock_holder_pid(&self, path: &Path) -> Option<u32> {
-            self.lock_holder_pids(path).into_iter().next()
-        }
-
-        fn lock_holder_pids(&self, path: &Path) -> Vec<u32> {
-            self.holders.get(path).cloned().unwrap_or_default()
+        fn lock_holder_pids(&self, path: &Path) -> Result<Vec<u32>, String> {
+            Ok(self.holders.get(path).cloned().unwrap_or_default())
         }
 
         fn process_info(&self, pid: u32) -> Option<crate::session_manager::resume::ProcessInfo> {
             self.processes.get(&pid).cloned()
         }
 
-        fn processes(&self) -> Vec<crate::session_manager::resume::ProcessInfo> {
-            self.processes.values().cloned().collect()
+        fn processes(&self) -> Result<Vec<crate::session_manager::resume::ProcessInfo>, String> {
+            Ok(self.processes.values().cloned().collect())
         }
     }
 
@@ -786,7 +826,8 @@ mod tests {
             Some("/workspace/app"),
         );
 
-        let sessions = scan_sessions_in(root.path()).expect("recognized Cursor index");
+        let sessions = scan_sessions_in(root.path(), &mut ScanStatus::default())
+            .expect("recognized Cursor index");
 
         assert_eq!(sessions.len(), 1);
         let session = &sessions[0];
@@ -846,7 +887,8 @@ mod tests {
             &[(&"33".repeat(32), b"{}".to_vec())],
         );
 
-        let sessions = scan_sessions_in(root.path()).expect("recognized Cursor index");
+        let sessions = scan_sessions_in(root.path(), &mut ScanStatus::default())
+            .expect("recognized Cursor index");
         assert_eq!(sessions.len(), 1);
         let source = PathBuf::from(sessions[0].source_path.as_deref().unwrap());
         let chat_dir = chat_dir.canonicalize().unwrap();
@@ -945,7 +987,8 @@ mod tests {
         .canonicalize()
         .unwrap();
 
-        let records = scan_records_in(root.path()).expect("recognized Cursor index");
+        let records = scan_records_in(root.path(), &mut ScanStatus::default())
+            .expect("recognized Cursor index");
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].chat_id, SECOND_CHAT_ID);
@@ -998,7 +1041,8 @@ mod tests {
             Some("/workspace/invalid"),
         );
 
-        let sessions = scan_sessions_in(root.path()).expect("recognized Cursor index");
+        let sessions = scan_sessions_in(root.path(), &mut ScanStatus::default())
+            .expect("recognized Cursor index");
 
         assert_eq!(sessions.len(), 3);
         assert_eq!(
@@ -1025,7 +1069,7 @@ mod tests {
             index_status_in(&missing),
             CursorIndexStatus::IndexUnavailable { .. }
         ));
-        assert!(scan_sessions_or_empty_in(&missing).is_empty());
+        assert!(scan_sessions_or_empty_in(&missing, &mut ScanStatus::default()).is_empty());
 
         let not_a_directory = parent.path().join("chats-file");
         std::fs::write(&not_a_directory, b"not a directory").unwrap();
@@ -1033,12 +1077,14 @@ mod tests {
             index_status_in(&not_a_directory),
             CursorIndexStatus::IndexUnavailable { .. }
         ));
-        assert!(scan_sessions_or_empty_in(&not_a_directory).is_empty());
+        assert!(scan_sessions_or_empty_in(&not_a_directory, &mut ScanStatus::default()).is_empty());
 
         let empty = parent.path().join("empty");
         std::fs::create_dir(&empty).unwrap();
         assert_eq!(index_status_in(&empty), CursorIndexStatus::IndexReady);
-        assert!(scan_sessions_in(&empty).unwrap().is_empty());
+        assert!(scan_sessions_in(&empty, &mut ScanStatus::default())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1052,7 +1098,12 @@ mod tests {
             index_status_in(root.path()),
             CursorIndexStatus::IndexUnavailable { .. }
         ));
-        assert!(scan_sessions_or_empty_in(root.path()).is_empty());
+        let mut scan = ScanStatus::default();
+        assert!(scan_sessions_or_empty_in(root.path(), &mut scan).is_empty());
+        assert!(
+            scan.incomplete,
+            "an unavailable index must not authorize pruning"
+        );
     }
 
     #[test]
@@ -1162,10 +1213,37 @@ mod tests {
     fn remove_chat_dir_if_not_live_ignores_already_removed_dirs() {
         let root = tempdir().unwrap();
         let missing = root.path().join("missing-chat");
-        assert!(
-            !remove_chat_dir_if_not_live(&missing, CHAT_ID, &TestProcessView::default())
-                .expect("missing dir is noop")
-        );
+        assert!(!remove_chat_dir_if_not_live(
+            &missing,
+            CHAT_ID,
+            &TestProcessView::default(),
+            &CodegSidebarSnapshot::default()
+        )
+        .expect("missing dir is noop"));
+    }
+
+    #[test]
+    fn prune_retains_codeg_sidebar_chats_and_unreadable_metadata() {
+        let root = tempdir().unwrap();
+        let chat_dir = root.path().join("workspace-a").join(CHAT_ID);
+        fs::create_dir_all(&chat_dir).unwrap();
+        let mut sidebar = CodegSidebarSnapshot::default();
+        sidebar.protected_session_ids.insert(CHAT_ID.into());
+        assert!(!remove_chat_dir_if_not_live(
+            &chat_dir,
+            CHAT_ID,
+            &TestProcessView::default(),
+            &sidebar
+        )
+        .unwrap());
+        let path = chat_dir.join("meta.json");
+        fs::write(&path, "invalid").unwrap();
+        assert!(prune_empty_agent_cli_buckets_in_with_view(
+            root.path(),
+            &TestProcessView::default()
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "invalid");
     }
 
     #[test]

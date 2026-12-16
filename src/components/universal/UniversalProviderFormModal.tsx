@@ -86,6 +86,9 @@ export function UniversalProviderFormModal({
 
   // Populate before paint so opening the panel never shows empty/stale fields.
   useLayoutEffect(() => {
+    setShowApiKey(false);
+    setSyncConfirmOpen(false);
+    setPendingProvider(null);
     if (editingProvider) {
       // 编辑模式：加载现有数据
       setName(editingProvider.name);
@@ -196,7 +199,6 @@ export function UniversalProviderFormModal({
     const configToml = `model_provider = "custom"
 model = "${model}"
 model_reasoning_effort = "${reasoningEffort}"
-disable_response_storage = true
 
 [model_providers.custom]
 name = "NewAPI"

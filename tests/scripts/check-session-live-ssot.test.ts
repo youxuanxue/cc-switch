@@ -359,6 +359,8 @@ fn assess() {}
     );
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("SESSION_LIVE_PRUNE_SAFETY");
-    expect(result.stderr).toContain("must protect worktrees currently open in the Codeg sidebar");
+    expect(result.stderr).toContain(
+      "must protect worktrees currently open in the Codeg sidebar",
+    );
   });
 });

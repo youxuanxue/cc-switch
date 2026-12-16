@@ -71,8 +71,8 @@ describe("Pi provider presets", () => {
 
     expect(requestUrls).toMatchObject({
       "Kimi For Coding": "https://api.kimi.com/coding/v1/messages",
-      PackyCode: "https://www.packyapi.ai/v1/messages",
-      AICodeMirror: "https://api.aicodemirror.ai/api/claudecode/v1/messages",
+      PackyCode: "https://www.packyapi.net/v1/messages",
+      AICodeMirror: "https://api.aicodemirror.net/v1/messages",
       OpenRouter: "https://openrouter.ai/api/v1/messages",
     });
   });
@@ -133,7 +133,9 @@ describe("Pi provider presets", () => {
 
   // Agent Plan 控制台语言目录（/subscription/agent-plan）；无 Bearer /models
   it("ships the Volcengine Agent Plan console language catalog", () => {
-    const preset = piProviderPresets.find((item) => item.name === "火山 Agent Plan");
+    const preset = piProviderPresets.find(
+      (item) => item.name === "火山 Agent Plan",
+    );
     expect(preset?.settingsConfig.models.map((model) => model.id)).toEqual([
       "ark-code-latest",
       "Doubao-Seed-2.1-pro",
@@ -220,5 +222,21 @@ describe("Pi provider presets", () => {
     for (const item of preset("QwenCloud For Coding").settingsConfig.models) {
       expect(item.compat).toBeUndefined();
     }
+  });
+  it("never labels a model with a different model's ID", () => {
+    // A name that is itself a raw model ID must be this model's ID; otherwise
+    // the picker shows one model while requests go to another.
+    const looksLikeModelId = /^[a-z0-9][a-z0-9._:/-]*$/;
+    const mislabeled = piProviderPresets.flatMap((preset) =>
+      preset.settingsConfig.models
+        .filter(
+          (model) =>
+            looksLikeModelId.test(model.name) &&
+            model.name !== model.id &&
+            model.name !== model.id.split("/").pop(),
+        )
+        .map((model) => `${preset.name}: ${model.id} is named ${model.name}`),
+    );
+    expect(mislabeled).toEqual([]);
   });
 });

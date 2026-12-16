@@ -6,6 +6,15 @@ import type { AppId } from "./types";
 
 export type HealthStatus = "operational" | "degraded" | "failed";
 
+/** 连不上的原因（后端 `proxy::error::NetworkErrorKind`） */
+export type NetworkErrorKind =
+  | "blocked"
+  | "refused"
+  | "timeout"
+  | "dns"
+  | "tls"
+  | "other";
+
 export interface StreamCheckConfig {
   /** 单次探测超时（秒） */
   timeoutSecs: number;
@@ -23,6 +32,7 @@ export interface StreamCheckResult {
   httpStatus?: number;
   testedAt: number;
   retryCount: number;
+  errorKind?: NetworkErrorKind;
 }
 
 // ===== 连通性检查 API =====

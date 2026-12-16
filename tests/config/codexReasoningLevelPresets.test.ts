@@ -84,21 +84,70 @@ describe("Codex preset pre-filled reasoning levels", () => {
     // xAI Reasoning guide 模型级枚举；grok-4.5 不可关思考故无 none
     ["xAI (Grok)", "grok-4.5", ["low", "medium", "high", "xhigh"]],
     ["xAI (Grok) OAuth", "grok-4.5", ["low", "medium", "high", "xhigh"]],
+    // grok-4.7（docs.x.ai，2026-11-03 复核）：官方默认 high ≠ 回落档
+    // （子集最高档 xhigh）→ 显式声明
+    ["xAI (Grok)", "grok-4.7", ["low", "medium", "high", "xhigh"], "high"],
+    [
+      "xAI (Grok) OAuth",
+      "grok-4.7",
+      ["low", "medium", "high", "xhigh"],
+      "high",
+    ],
     // DeepSeek 直连照抄官方 catalog 镜像（Jason 2026-08-15 拍板：表单可见性
     // 优先，接受快照过时风险——官方目录变更时须同步）
     ["DeepSeek", "deepseek-flash", ["low", "high", "max"]],
-    // MiniMax-M3 官方 catalog=none/high；M3.1 Flash 思考不可关，实测 low–max 可用、none 报 2013；MiMo 2026-09-23 官方目录为四档、默认 low。
-    ["MiniMax", "MiniMax-M3", ["none", "high"]],
+    // 官方 MiniMax Token Plan：M4 / M3.1-Flash 思考不可关；DeepSeek-Flash 可关。
+    // Pay-as-you-go 预设名不同，仍保留 M4 / M3.1-Flash。MiMo 2026-09-23 官方目录为四档、默认 low。
     [
       "MiniMax",
       "MiniMax-M3.1-Flash",
       ["low", "medium", "high", "xhigh", "max"],
     ],
-    ["MiniMax en", "MiniMax-M3", ["none", "high"]],
+    ["MiniMax", "MiniMax-M4", ["low", "medium", "high", "xhigh", "max"], "max"],
+    [
+      "MiniMax",
+      "DeepSeek-Flash",
+      ["none", "low", "medium", "high", "xhigh", "max"],
+      "max",
+    ],
     [
       "MiniMax en",
       "MiniMax-M3.1-Flash",
       ["low", "medium", "high", "xhigh", "max"],
+    ],
+    [
+      "MiniMax en",
+      "MiniMax-M4",
+      ["low", "medium", "high", "xhigh", "max"],
+      "max",
+    ],
+    [
+      "MiniMax en",
+      "DeepSeek-Flash",
+      ["none", "low", "medium", "high", "xhigh", "max"],
+      "max",
+    ],
+    [
+      "MiniMax Pay-as-you-go",
+      "MiniMax-M3.1-Flash",
+      ["low", "medium", "high", "xhigh", "max"],
+    ],
+    [
+      "MiniMax Pay-as-you-go",
+      "MiniMax-M4",
+      ["low", "medium", "high", "xhigh", "max"],
+      "max",
+    ],
+    [
+      "MiniMax Pay-as-you-go en",
+      "MiniMax-M3.1-Flash",
+      ["low", "medium", "high", "xhigh", "max"],
+    ],
+    [
+      "MiniMax Pay-as-you-go en",
+      "MiniMax-M4",
+      ["low", "medium", "high", "xhigh", "max"],
+      "max",
     ],
     ["Xiaomi MiMo", "mimo-v2.6-pro", ["none", "low", "medium", "high"], "low"],
     [
@@ -266,7 +315,7 @@ describe("Codex preset pre-filled reasoning levels", () => {
     ["DeepInfra", "zai-org/GLM-5.3", ["low", "high", "max"]],
     // Vercel AI Gateway（原生 Responses 直连）：GET ai-gateway.vercel.sh/codex/
     // v1/models 的 supported_reasoning_levels（2026-10-14）；GPT-6 Astra /
-    // 6.1 Sol 另声明的 ultra 不放
+    // 6.2 Sol（2026-12-07）另声明的 ultra 不放
     [
       "Vercel AI Gateway",
       "openai/gpt-6-astra",
@@ -274,7 +323,7 @@ describe("Codex preset pre-filled reasoning levels", () => {
     ],
     [
       "Vercel AI Gateway",
-      "openai/gpt-6.1-sol",
+      "openai/gpt-6.2-sol",
       ["low", "medium", "high", "xhigh", "max"],
     ],
     [
@@ -329,6 +378,11 @@ describe("Codex preset pre-filled reasoning levels", () => {
       "accounts/fireworks/models/glm-5p3-flash",
       ["low", "high", "max"],
     ],
+    // Google Gemini（Chat 路由）：Carbon 支持 low/medium/high，Hydrogen/Neon 额外支持 xhigh，
+    // 均含 high，无需显式默认
+    ["Gemini", "gemini-4-carbon", ["low", "medium", "high"]],
+    ["Gemini", "gemini-4-hydrogen", ["low", "medium", "high", "xhigh"]],
+    ["Gemini", "gemini-4-neon", ["low", "medium", "high", "xhigh"]],
   ];
 
   it.each(EXPECTED)(
@@ -359,8 +413,9 @@ describe("Codex preset pre-filled reasoning levels", () => {
       // DeepInfra GLM-5.2 曾在此列（平台未声明、各处口径不一）；2026-10-24
       // 已从 DeepInfra 目录移除，不再断言
       // Mistral AI：开推理后流式 content 为分块数组、转换层暂不解析，且
-      // 现有 effortValueMode 发不出 "none"，第一版不下发推理参数、不填档位
-      ["Mistral AI", "mistral-medium-3-5"],
+      // 现有 effortValueMode 发不出 Small 4 的 "none"，第一版不下发推理参数、
+      // 不填档位
+      ["Mistral AI", "mistral-large-4"],
       ["Mistral AI", "mistral-small-2603"],
     ];
     for (const [presetName, modelId] of UNFILLED) {

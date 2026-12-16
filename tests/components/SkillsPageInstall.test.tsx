@@ -1,9 +1,10 @@
 import { createRef } from "react";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
+import { settingsApi } from "@/lib/api";
 import {
   SkillsPage,
   getSkillsPageHeaderActions,
@@ -11,6 +12,8 @@ import {
 } from "@/components/skills/SkillsPage";
 import type {
   DiscoverableSkill,
+  InstalledSkill,
+  SkillRepoFailure,
   SkillRepo,
   SkillsShDiscoverableSkill,
   SkillsShSearchResult,
@@ -20,6 +23,12 @@ const installMutateAsyncMock = vi.fn();
 let discoverableSkillsMock: DiscoverableSkill[] = [];
 let skillReposMock: SkillRepo[] = [];
 const refetchDiscoverableMock = vi.fn();
+const addRepo = vi.fn();
+const setToken = vi.fn();
+const deleteToken = vi.fn();
+let failures: SkillRepoFailure[] = [];
+let installed: InstalledSkill[] = [];
+let discoveryError: Error | null = null;
 
 // Stable cache so repeated renders see referentially-equal data.
 // SkillsPage has `useEffect([skillsShResult, ...])` that calls setState — a
@@ -31,6 +40,9 @@ const searchCache = new Map<
     isLoading: boolean;
     isFetching: boolean;
     isPlaceholderData?: boolean;
+    isError?: boolean;
+    dataUpdatedAt?: number;
+    refetch?: () => void;
   }
 >();
 
@@ -42,21 +54,26 @@ const setSearchResult = (
     isLoading: boolean;
     isFetching: boolean;
     isPlaceholderData: boolean;
+    isError: boolean;
+    dataUpdatedAt: number;
+    refetch: () => void;
   }> = {},
 ) => {
   searchCache.set(`${query}:${offset}`, {
     data: result,
+    refetch: vi.fn(),
     isLoading: false,
     isFetching: false,
     ...state,
   });
 };
 
-vi.mock("sonner", () => ({
+vi.mock("@/lib/toast", () => ({
   toast: {
     success: vi.fn(),
     error: vi.fn(),
     info: vi.fn(),
+    warning: vi.fn(),
   },
 }));
 
@@ -65,10 +82,17 @@ vi.mock("@/hooks/useSkills", () => ({
     data: discoverableSkillsMock,
     isLoading: false,
     isFetching: false,
-    refetch: refetchDiscoverableMock,
+    isError: Boolean(discoveryError),
+    error: discoveryError,
   }),
+  useRefreshDiscoverableSkills: () => refetchDiscoverableMock,
+  useDiscoverableSkillsFailures: () => ({ data: failures }),
+  useSkillRepoTokens: () => ({
+    data: { hosts: ["forge.example"], secureStorage: true },
+  }),
+  useSkillRepoTokenActions: () => ({ setToken, deleteToken }),
   useInstalledSkills: () => ({
-    data: [],
+    data: installed,
     isLoading: false,
   }),
   useInstallSkill: () => ({
@@ -79,7 +103,7 @@ vi.mock("@/hooks/useSkills", () => ({
     refetch: vi.fn(),
   }),
   useAddSkillRepo: () => ({
-    mutateAsync: vi.fn(),
+    mutateAsync: addRepo,
   }),
   useRemoveSkillRepo: () => ({
     mutateAsync: vi.fn(),
@@ -134,6 +158,11 @@ describe("SkillsPage - skills.sh install (regression)", () => {
     discoverableSkillsMock = [];
     skillReposMock = [];
     refetchDiscoverableMock.mockReset();
+    installed = [];
+    failures = [];
+    discoveryError = null;
+    addRepo.mockReset().mockResolvedValue({ skills: [], failures: [] });
+    vi.clearAllMocks();
     searchCache.clear();
   });
 
@@ -334,5 +363,234 @@ describe("SkillsPage - skills.sh install (regression)", () => {
     expect(
       getSkillsPageHeaderActions("skillssh").map((action) => action.key),
     ).toEqual(["manage-repos"]);
+  });
+
+  it("retries a failed skills.sh first page without changing the query", async () => {
+    const refetch = vi.fn();
+    setSearchResult("react", 0, undefined, { isError: true, refetch });
+    render(<SkillsPage />);
+    await userEvent.type(
+      screen.getByRole("textbox", { name: "skillsPage.discover.skillsShAria" }),
+      "react{Enter}",
+    );
+    expect(screen.getByText("skills.skillssh.error")).toBeVisible();
+    expect(
+      screen.queryByText("skills.skillssh.noResults"),
+    ).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "common.retry" }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes from page zero and replaces background-refetched pages without duplicating skills", async () => {
+    const refetch = vi.fn();
+    const first = makeSkillsShSkill();
+    const second = makeSkillsShSkill({ key: "next", name: "Page 2" });
+    const page2 = { skills: [first, second], totalCount: 25, query: "react" };
+    setSearchResult(
+      "react",
+      0,
+      { skills: [first], totalCount: 25, query: "react" },
+      { refetch },
+    );
+    setSearchResult("react", 20, page2, { dataUpdatedAt: 1 });
+    const ref = createRef<SkillsPageHandle>();
+    const { rerender } = render(<SkillsPage ref={ref} />);
+    const input = screen.getByRole("textbox", {
+      name: "skillsPage.discover.skillsShAria",
+    });
+    await userEvent.type(input, "react{Enter}");
+    await screen.findByText("Agent Browser");
+    act(() => ref.current!.refresh());
+    expect(refetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Agent Browser")).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("button", { name: "skills.skillssh.loadMore" }),
+    );
+    await screen.findByText("Page 2");
+    setSearchResult("react", 20, { ...page2 }, { dataUpdatedAt: 2 });
+    rerender(<SkillsPage ref={ref} />);
+    expect(screen.getAllByText("Agent Browser")).toHaveLength(1);
+    expect(screen.getAllByText("Page 2")).toHaveLength(1);
+    await userEvent.type(input, "{Enter}");
+    await waitFor(() => expect(refetch).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("Page 2")).not.toBeInTheDocument();
+    expect(screen.getByText("Agent Browser")).toBeVisible();
+  });
+
+  it("allows an explicit empty repository view and a shortcut back to skills.sh", async () => {
+    render(<SkillsPage />);
+    await userEvent.click(
+      screen.getByRole("button", { name: "skills.searchSource.repos" }),
+    );
+    expect(screen.getByText("skills.repo.empty")).toBeVisible();
+    expect(
+      screen.queryByText("skillsPage.discover.noneRead"),
+    ).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "skills.sh" }));
+    expect(
+      screen.getByRole("textbox", { name: "skillsPage.discover.skillsShAria" }),
+    ).toBeVisible();
+  });
+
+  it("shows paths for ambiguous names within one host and opens docs on that host", async () => {
+    const openExternal = vi
+      .spyOn(settingsApi, "openExternal")
+      .mockResolvedValue(undefined);
+    skillReposMock = [makeSkillRepo({ host: "forge.example" })];
+    discoverableSkillsMock = [
+      makeDiscoverableSkill({
+        repoHost: "forge.example",
+        directory: "skills/a",
+        readmeUrl: undefined,
+      }),
+      makeDiscoverableSkill({
+        repoHost: "forge.example",
+        directory: "skills/b",
+        key: "b",
+      }),
+      makeDiscoverableSkill({ directory: "skills/c", key: "c" }),
+    ];
+    render(<SkillsPage />);
+    expect(screen.getByText("skills/a")).toBeVisible();
+    expect(screen.getByText("skills/b")).toBeVisible();
+    expect(screen.queryByText("skills/c")).not.toBeInTheDocument();
+    await userEvent.click(
+      screen.getAllByRole("button", { name: "skills.view" })[0],
+    );
+    expect(openExternal).toHaveBeenCalledWith(
+      "https://forge.example/owner-a/repo-a",
+    );
+    await userEvent.click(
+      screen.getAllByRole("button", { name: "skills.view" })[1],
+    );
+    expect(openExternal).toHaveBeenCalledWith("https://example.com/repo-skill");
+    openExternal.mockRestore();
+  });
+
+  it("does not mistake another host for an installation or offer an uninstall from discovery", () => {
+    skillReposMock = [makeSkillRepo()];
+    installed = [
+      {
+        id: "local:demo",
+        name: "Demo",
+        directory: "repo-skill",
+        repoOwner: "owner-a",
+        repoName: "repo-a",
+        installedAt: 1,
+        updatedAt: 1,
+        apps: {
+          claude: true,
+          codex: false,
+          gemini: false,
+          opencode: false,
+          openclaw: false,
+          hermes: false,
+          pi: false,
+        },
+      },
+    ];
+    discoverableSkillsMock = [
+      makeDiscoverableSkill({
+        repoHost: "gitlab.example.com",
+        directory: "skills/repo-skill",
+      }),
+    ];
+    const { rerender } = render(<SkillsPage />);
+    expect(screen.queryByText("skills.installed")).not.toBeInTheDocument();
+    expect(screen.getByText("skillsPage.discover.dirTaken")).toBeVisible();
+    discoverableSkillsMock = [
+      makeDiscoverableSkill({ repoHost: "github.com" }),
+    ];
+    rerender(<SkillsPage />);
+    expect(screen.getByText("skills.installed")).toBeVisible();
+    expect(screen.queryByText("skills.uninstall")).not.toBeInTheDocument();
+    expect(screen.queryByText("skills.install")).not.toBeInTheDocument();
+  });
+
+  it("distinguishes empty results, per-repo failures and query errors, with a forced retry", async () => {
+    skillReposMock = [makeSkillRepo()];
+    const { rerender } = render(<SkillsPage />);
+    expect(screen.getByText("skillsPage.discover.noneRead")).toBeVisible();
+    failures = [
+      {
+        owner: "owner-a",
+        name: "repo-a",
+        branch: "main",
+        error: "unavailable",
+      },
+    ];
+    rerender(<SkillsPage />);
+    expect(screen.getByText("skillsPage.discover.loadFailed")).toBeVisible();
+    expect(screen.getByText("skillsPage.repoFail.title")).toBeVisible();
+    expect(
+      screen.queryByText("skillsPage.discover.noneRead"),
+    ).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "common.retry" }));
+    expect(refetchDiscoverableMock).toHaveBeenCalledTimes(1);
+    failures = [];
+    discoveryError = new Error("offline");
+    skillReposMock = [];
+    rerender(<SkillsPage />);
+    expect(screen.getByText("offline")).toBeVisible();
+    expect(screen.queryByText("skills.repo.empty")).not.toBeInTheDocument();
+  });
+
+  it("keeps successes on partial failure and wires repository toggle, credentials and single-repository errors", async () => {
+    const bad = makeSkillRepo({ owner: "other", host: "forge.example" });
+    skillReposMock = [makeSkillRepo(), bad];
+    failures = [
+      {
+        owner: bad.owner,
+        name: bad.name,
+        branch: bad.branch,
+        error: "unavailable",
+      },
+    ];
+    discoverableSkillsMock = [makeDiscoverableSkill()];
+    const ref = createRef<SkillsPageHandle>();
+    render(<SkillsPage ref={ref} />);
+    expect(screen.getByText("Repo Skill")).toBeVisible();
+    expect(screen.getByText("skillsPage.repoFail.title")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "common.retry" }));
+    expect(refetchDiscoverableMock).toHaveBeenCalledTimes(1);
+    act(() => ref.current!.openRepoManager());
+    expect(
+      await screen.findByText("skillsPage.repos.readFailed"),
+    ).toBeVisible();
+    await userEvent.click(
+      screen.getAllByRole("checkbox", {
+        name: "skillsPage.repos.enableAria",
+      })[1],
+    );
+    expect(addRepo).toHaveBeenCalledWith({ ...bad, enabled: false });
+    await userEvent.click(
+      screen.getByRole("button", { name: "skills.repo.token.removeAria" }),
+    );
+    expect(deleteToken).toHaveBeenCalledWith("forge.example");
+    const host = screen.getByLabelText("skills.repo.token.host");
+    await userEvent.clear(host);
+    await userEvent.type(host, "forge.example");
+    await userEvent.type(
+      screen.getByLabelText("skills.repo.token.value"),
+      "example-token",
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "skills.repo.token.save" }),
+    );
+    expect(setToken).toHaveBeenCalledWith("forge.example", "example-token");
+    addRepo.mockResolvedValueOnce({ skills: [], failures });
+    await userEvent.type(
+      screen.getByLabelText("skills.repo.url"),
+      "https://forge.example/other/repo-a",
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "skills.repo.add" }),
+    );
+    expect(addRepo).toHaveBeenCalledWith(bad);
+    expect(toast.warning).toHaveBeenCalledWith("skillsPage.repoFail.title", {
+      closeButton: true,
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(refetchDiscoverableMock).toHaveBeenCalledTimes(1);
   });
 });
