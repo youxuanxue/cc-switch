@@ -1,5 +1,6 @@
 ---
 title: 上游对齐与 fork 行为保留
+status: pending
 risk_level: high
 approved_by: pending
 ---

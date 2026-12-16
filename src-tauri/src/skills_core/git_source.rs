@@ -75,11 +75,10 @@ pub(super) fn git_output(root: &Path, args: &[&str]) -> Result<String, AppError>
     }
 }
 
-pub(super) fn resolve(
+/// Validate the declaration alone, without consulting Git, the cache or the network.
+pub(super) fn validate_source(
     source: &CatalogSource,
-    name: &str,
-    fetch: bool,
-) -> Result<PathBuf, AppError> {
+) -> Result<(&str, &str, &str, url::Url), AppError> {
     let repo = source
         .repo
         .as_deref()
@@ -131,6 +130,15 @@ pub(super) fn resolve(
     {
         return Err(invalid("Git source path must stay inside the repository"));
     }
+    Ok((repo, revision, rel, url))
+}
+
+pub(super) fn resolve(
+    source: &CatalogSource,
+    name: &str,
+    fetch: bool,
+) -> Result<PathBuf, AppError> {
+    let (repo, revision, rel, url) = validate_source(source)?;
     let cache = get_app_config_dir()
         .join("catalog-sources")
         .join(format!("{:x}", Sha256::digest(repo.as_bytes())));
@@ -153,7 +161,7 @@ pub(super) fn resolve(
         )
         .is_err()
         {
-            let ssh = format!("git@github.com:{}", parts.join("/"));
+            let ssh = format!("git@github.com:{}", url.path().trim_start_matches('/'));
             git_output(
                 staging.path(),
                 &["fetch", "--quiet", "--depth=1", "--no-tags", &ssh, revision],
@@ -202,29 +210,89 @@ fn validate(root: &Path, rel: &str, name: &str, revision: &str) -> Result<PathBu
     if !canonical.starts_with(fs::canonicalize(root).map_err(|e| AppError::io(root, e))?) {
         return Err(invalid("Git skill path escapes its repository"));
     }
-    validate_tree(&path)?;
-    let file = path.join("SKILL.md");
-    let body = fs::read_to_string(&file).map_err(|e| AppError::io(&file, e))?;
-    let frontmatter = body
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---").map(|(yaml, _)| yaml))
-        .ok_or_else(|| invalid("Git skill is missing YAML frontmatter"))?;
-    let meta: serde_yaml::Value = serde_yaml::from_str(frontmatter)
-        .map_err(|e| invalid(format!("Invalid skill YAML: {e}")))?;
-    if meta["name"].as_str() != Some(name) {
-        return Err(invalid("Git skill name does not match the catalog"));
-    }
+    validate_package(&path, name, false)?;
     Ok(path)
 }
 
-fn validate_tree(path: &Path) -> Result<(), AppError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| AppError::io(path, e))?;
+pub(super) enum PackageValidationError {
+    Format(AppError),
+    Identity(AppError),
+    Unsafe(AppError),
+    Unavailable(AppError),
+}
+
+impl From<PackageValidationError> for AppError {
+    fn from(error: PackageValidationError) -> Self {
+        match error {
+            PackageValidationError::Format(error)
+            | PackageValidationError::Identity(error)
+            | PackageValidationError::Unsafe(error)
+            | PackageValidationError::Unavailable(error) => error,
+        }
+    }
+}
+
+fn package_io(path: &Path, error: std::io::Error) -> PackageValidationError {
+    PackageValidationError::Unavailable(AppError::io(path, error))
+}
+
+pub(super) fn validate_package(path: &Path, name: &str, strict: bool) -> Result<(), AppError> {
+    validate_package_typed(path, name, strict).map_err(Into::into)
+}
+
+pub(super) fn validate_package_typed(
+    path: &Path,
+    name: &str,
+    strict: bool,
+) -> Result<(), PackageValidationError> {
+    validate_tree(path)?;
+    let file = path.join("SKILL.md");
+    let body = fs::read_to_string(&file).map_err(|e| package_io(&file, e))?;
+    let normalized;
+    let frontmatter = if strict {
+        normalized = body.replace("\r\n", "\n");
+        normalized.strip_prefix("---\n").and_then(|rest| {
+            rest.split_once("\n---\n")
+                .map(|(yaml, _)| yaml)
+                .or_else(|| rest.strip_suffix("\n---"))
+        })
+    } else {
+        // Keep the historical loader's delimiter behavior until authoring cutover.
+        body.strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---").map(|(yaml, _)| yaml))
+    }
+    .ok_or_else(|| {
+        PackageValidationError::Format(invalid("Git skill is missing YAML frontmatter"))
+    })?;
+    let meta: serde_yaml::Value = serde_yaml::from_str(frontmatter)
+        .map_err(|e| PackageValidationError::Format(invalid(format!("Invalid skill YAML: {e}"))))?;
+    if meta["name"].as_str() != Some(name) {
+        return Err(PackageValidationError::Identity(invalid(
+            "Git skill name does not match the catalog",
+        )));
+    }
+    if strict
+        && meta["description"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(PackageValidationError::Format(invalid(
+            "Missing skill description",
+        )));
+    }
+    Ok(())
+}
+
+fn validate_tree(path: &Path) -> Result<(), PackageValidationError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| package_io(path, e))?;
     if meta.file_type().is_symlink() {
-        return Err(invalid("Git skill packages cannot contain symlinks"));
+        return Err(PackageValidationError::Unsafe(invalid(
+            "Git skill packages cannot contain symlinks",
+        )));
     }
     if meta.is_dir() {
-        for entry in fs::read_dir(path).map_err(|e| AppError::io(path, e))? {
-            validate_tree(&entry.map_err(|e| AppError::io(path, e))?.path())?;
+        for entry in fs::read_dir(path).map_err(|e| package_io(path, e))? {
+            validate_tree(&entry.map_err(|e| package_io(path, e))?.path())?;
         }
     }
     Ok(())

@@ -34,6 +34,20 @@ fn run_cli_inner(
                 .into(),
         ));
     }
+    // Platform-looking values are positional arguments for these legacy commands.
+    // Other malformed platform invocations still fail closed before DB initialization.
+    let legacy_positional = matches!(
+        args[0].as_str(),
+        "open" | "install" | "uninstall" | "import" | "upgrade"
+    );
+    if !legacy_positional
+        && args
+            .iter()
+            .any(|arg| matches!(arg.split('=').next(), Some("--platform" | "--catalog")))
+    {
+        let flags = if args[0] == "doctor" { &args[1..] } else { &[] };
+        return super::platform_doctor::run(flags, stdout);
+    }
     let db = Database::init()?;
     match args[0].as_str() {
         "open" => {
