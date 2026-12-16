@@ -196,7 +196,9 @@ export function ClaudeStackModelsField({
       {rows.length === 0 ? (
         <p className="text-xs leading-relaxed text-fg-2">
           {workbuddy
-            ? t("providerForm.stackModelsEmpty", { defaultValue: "Add at least one model" })
+            ? t("providerForm.stackModelsEmpty", {
+                defaultValue: "Add at least one model",
+              })
             : t("providerForm.stackModelsEmpty", {
                 defaultValue:
                   "未配置模型：把这家加入聚合后，模型选择器里不会多出它的模型",
