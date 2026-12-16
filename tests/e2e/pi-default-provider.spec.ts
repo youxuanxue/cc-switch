@@ -29,7 +29,9 @@ test("sets Pi defaults and changes the model on the default provider through the
     },
   });
   await page.goto("/");
-  await page.getByRole("button", { name: "我知道了", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Pi", exact: true }),
+  ).toBeVisible();
   const alpha = page
     .locator("div.group.relative.rounded-panel")
     .filter({ has: page.getByText("alpha Pi", { exact: true }) });

@@ -9,11 +9,14 @@ mod git_source;
 mod ops;
 mod state;
 
+pub(crate) use agent::parse_agents;
 pub use cli::run_cli;
+pub(crate) use ops::migrate_library;
 pub use ops::{
     agents_add, agents_remove, doctor, doctor_json, follow_catalog, import_paths, install, open,
     preview_first_open, save_local_draft, sync, uninstall, upgrade,
 };
+pub(crate) use state::load_state;
 pub use state::{
     CatalogRef, DoctorReport, FirstOpenPreview, LibrarySkill, NameConflict, Projection,
     SkillCandidate, DEFAULT_CATALOG_REPO,

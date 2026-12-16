@@ -1,11 +1,11 @@
-import type { WtsProjectContext, WtsWorkspace } from "@/lib/api/sessions";
+import type { WtsWorkspace } from "@/lib/api/sessions";
 import type { SessionMeta } from "@/types";
 import {
   resolveWtsProjectIdentity,
   type ProjectIdentityOptions,
 } from "./utils";
 
-export type { WtsProjectContext, WtsWorkspace };
+export type { WtsWorkspace };
 
 export const MAIN_WORKSPACE = "main";
 

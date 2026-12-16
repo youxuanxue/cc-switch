@@ -175,15 +175,17 @@ pub fn prune_stale_wts_worktrees_in(codes_dir: &Path) -> Result<WtsWorktreePrune
         skipped_dirty: 0,
     };
 
+    let sidebar = codeg::load_default_codeg_sidebar_snapshot()?;
     for repo_path in discover_main_git_repos_in(codes_dir)? {
-        result.merge(prune_stale_wts_worktrees_for_repo(&repo_path)?);
+        result.merge(prune_stale_wts_worktrees_for_repo(&repo_path, &sidebar)?);
     }
 
     Ok(result)
 }
 
-pub fn prune_stale_wts_worktrees_for_repo(
+fn prune_stale_wts_worktrees_for_repo(
     project_dir: &Path,
+    sidebar: &CodegSidebarSnapshot,
 ) -> Result<WtsWorktreePruneResult, String> {
     let project_dir = project_dir
         .canonicalize()
@@ -211,6 +213,10 @@ pub fn prune_stale_wts_worktrees_for_repo(
             continue;
         }
         if is_ephemeral_worktree_path(worktree, &project_dir) {
+            if sidebar.is_open_folder(worktree) {
+                result.retained += 1;
+                continue;
+            }
             match git_worktree_remove(&project_dir, worktree) {
                 Ok(()) => result.git_removed += 1,
                 Err(error) if error.contains("dirty") || error.contains("modified") => {
@@ -225,9 +231,10 @@ pub fn prune_stale_wts_worktrees_for_repo(
     for workspace in context.workspaces {
         let workspace_path = PathBuf::from(&workspace.path);
         let canonical = canonical_path(&workspace_path);
-        if registered
-            .iter()
-            .any(|path| canonical_path(path) == canonical)
+        if sidebar.is_open_folder(&canonical)
+            || registered
+                .iter()
+                .any(|path| canonical_path(path) == canonical)
         {
             result.retained += 1;
             continue;
@@ -423,7 +430,7 @@ pub fn session_counts_by_project_dir(sessions: &[SessionMeta]) -> HashMap<PathBu
 pub fn classify_stale_registered_wts_worktrees(
     sessions: &[SessionMeta],
 ) -> Result<ClassifyStaleRegisteredWtsResult, String> {
-    let sidebar = codeg::load_default_codeg_sidebar_snapshot();
+    let sidebar = codeg::load_default_codeg_sidebar_snapshot()?;
     classify_stale_registered_wts_worktrees_with_sidebar(&default_codes_dir(), sessions, &sidebar)
 }
 
@@ -482,7 +489,7 @@ pub fn remove_stale_registered_wts_worktrees(
     paths: &[String],
 ) -> Result<RemoveStaleRegisteredWtsResult, String> {
     let sessions = crate::session_manager::scan_sessions();
-    let sidebar = codeg::load_default_codeg_sidebar_snapshot();
+    let sidebar = codeg::load_default_codeg_sidebar_snapshot()?;
     remove_stale_registered_wts_worktrees_with_sidebar(
         &default_codes_dir(),
         paths,
@@ -889,6 +896,14 @@ mod tests {
         let orphan = root.path().join("sub2api-wt-orphan");
         fs::create_dir_all(&orphan).expect("orphan");
 
+        let mut sidebar = CodegSidebarSnapshot::default();
+        sidebar
+            .open_folder_paths
+            .insert(orphan.canonicalize().unwrap());
+        let protected = super::prune_stale_wts_worktrees_for_repo(&repo, &sidebar).unwrap();
+        assert_eq!(protected.retained, 1);
+        assert!(orphan.is_dir());
+
         let result = super::prune_stale_wts_worktrees_in(root.path()).expect("prune");
         assert_eq!(result.removed, 1);
         assert_eq!(result.retained, 0);
@@ -1189,7 +1204,7 @@ mod tests {
 
         let result = super::remove_stale_registered_wts_worktrees_in(
             root.path(),
-            &[path.clone()],
+            std::slice::from_ref(&path),
             &sessions,
         )
         .expect("remove");
@@ -1230,9 +1245,12 @@ mod tests {
         fs::write(dirty.join("scratch.txt"), "uncommitted").expect("dirty file");
 
         let path = dirty.to_string_lossy().replace('\\', "/");
-        let result =
-            super::remove_stale_registered_wts_worktrees_in(root.path(), &[path.clone()], &[])
-                .expect("remove");
+        let result = super::remove_stale_registered_wts_worktrees_in(
+            root.path(),
+            std::slice::from_ref(&path),
+            &[],
+        )
+        .expect("remove");
         assert_eq!(result.removed, 0);
         assert_eq!(result.failed.len(), 1);
         assert!(

@@ -1,4 +1,4 @@
-import { APP_IDS } from "@/config/appConfig";
+import { APP_IDS } from "@/config/appSpecs";
 import {
   MS_PER_DAY,
   getSessionActivityAt,

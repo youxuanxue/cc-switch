@@ -13,11 +13,14 @@ import {
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { skillsApi, type MigrationResult } from "@/lib/api/skills";
-import type { SkillStorageLocation } from "@/types";
+import { useCcSwitchSkillsDir } from "@/hooks/useSkills";
+import { shortenHomePath } from "@/components/sessions/utils";
+import { useQueryClient } from "@tanstack/react-query";
+import type { Settings, SkillStorageLocation } from "@/types";
 
 export interface SkillStorageLocationSettingsProps {
   value: SkillStorageLocation;
-  installedCount: number;
+  installedCount: number | undefined;
   onMigrated: (target: SkillStorageLocation) => void;
 }
 
@@ -27,12 +30,17 @@ export function SkillStorageLocationSettings({
   onMigrated,
 }: SkillStorageLocationSettingsProps) {
   const { t } = useTranslation();
+  const { data: storageDir } = useCcSwitchSkillsDir();
+  const ccDir = storageDir
+    ? shortenHomePath(storageDir)
+    : "~/.cc-switch/skills";
+  const queryClient = useQueryClient();
   const [pendingTarget, setPendingTarget] =
     useState<SkillStorageLocation | null>(null);
   const [isMigrating, setIsMigrating] = useState(false);
 
   const handleSelect = (target: SkillStorageLocation) => {
-    if (target === value) return;
+    if (target === value || installedCount === undefined || isMigrating) return;
     if (installedCount > 0) {
       setPendingTarget(target);
     } else {
@@ -59,6 +67,12 @@ export function SkillStorageLocationSettings({
           }),
         );
       }
+      // The backend has already persisted this location. Keep the baseline for
+      // subsequent whole-object saves current without replaying stale settings.
+      queryClient.setQueryData<Settings>(["settings"], (current) =>
+        current ? { ...current, skillStorageLocation: target } : current,
+      );
+      await queryClient.invalidateQueries({ queryKey: ["settings"] });
       onMigrated(target);
     } catch (error) {
       toast.error(String(error));
@@ -80,14 +94,14 @@ export function SkillStorageLocationSettings({
       <div className="inline-flex gap-1 rounded-md border border-border-default bg-background p-1">
         <StorageButton
           active={value === "cc_switch"}
-          disabled={isMigrating}
+          disabled={isMigrating || installedCount === undefined}
           onClick={() => handleSelect("cc_switch")}
         >
           {t("settings.skillStorage.ccSwitch")}
         </StorageButton>
         <StorageButton
           active={value === "unified"}
-          disabled={isMigrating}
+          disabled={isMigrating || installedCount === undefined}
           onClick={() => handleSelect("unified")}
         >
           {isMigrating && value !== "unified" ? (
@@ -101,6 +115,26 @@ export function SkillStorageLocationSettings({
           ? t("settings.skillStorage.unifiedHint")
           : t("settings.skillStorage.ccSwitchHint")}
       </p>
+
+      <div className="flex items-center gap-2 text-xs text-fg-2">
+        <code>{value === "unified" ? "~/.agents/skills" : ccDir}</code>
+        {value === "cc_switch" && (
+          <Button
+            variant="quiet"
+            type="button"
+            aria-label={t("skills.storageSheet.openFolderAria", {
+              path: ccDir,
+            })}
+            onClick={() =>
+              void skillsApi
+                .openCcSwitchSkillsDir()
+                .catch((error) => toast.error(String(error)))
+            }
+          >
+            {t("skills.storageSheet.openFolder")}
+          </Button>
+        )}
+      </div>
 
       {/* 迁移确认对话框 */}
       <Dialog
@@ -149,7 +183,8 @@ function StorageButton({
     <Button
       type="button"
       onClick={onClick}
-      disabled={disabled}
+      disabled={disabled || active}
+      aria-pressed={active}
       size="sm"
       variant={active ? "default" : "ghost"}
       className={cn(

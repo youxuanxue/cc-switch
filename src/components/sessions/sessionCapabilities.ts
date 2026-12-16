@@ -27,19 +27,38 @@ export function sessionMessageSourcePath(
 }
 
 /** These providers must delete sessions together with their native runtime state. */
-export function nativeSessionDeleteHint(providerId: string) {
-  switch (providerId) {
-    case "agy":
-      return "sessionManager.agyDeleteHint";
+export function nativeSessionDeleteHint(session: SessionMeta) {
+  switch (session.providerId) {
+    case "agy": {
+      // Only an exported CLI transcript has a matching native index deletion path.
+      const cliId = session.sourcePath
+        ?.replace(/\\/g, "/")
+        .match(
+          /\/antigravity-cli\/brain\/([^/]+)\/\.system_generated\/logs\/transcript_full\.jsonl$/,
+        )?.[1];
+      return cliId === session.sessionId
+        ? undefined
+        : "sessionManager.agyDeleteHint";
+    }
     case "mcode":
       return "sessionManager.mcodeDeleteHint";
     case "dsh":
       return "dsh.deleteSessionHint";
+    case "copilot":
+      return "sessionManager.copilotDeleteHint";
+    case "workbuddy":
+      return "workbuddy.deleteSessionHint";
+    case "codebuddy":
+      return "sessionManager.codebuddyDeleteHint";
+    case "zcode":
+      return "sessionManager.zcodeDeleteHint";
+    case "qoder":
+      return "qoder.deleteSessionHint";
   }
 }
 
 export function isSessionDeletable(session: SessionMeta): boolean {
-  if (!session.sourcePath || nativeSessionDeleteHint(session.providerId)) {
+  if (!session.sourcePath || nativeSessionDeleteHint(session)) {
     return false;
   }
   if (session.providerId === "cursor") {
@@ -49,6 +68,11 @@ export function isSessionDeletable(session: SessionMeta): boolean {
     );
   }
   return true;
+}
+
+/** Even CLI Antigravity sessions require an explicit individual confirmation. */
+export function isSessionBulkDeletable(session: SessionMeta): boolean {
+  return session.providerId !== "agy" && isSessionDeletable(session);
 }
 
 export function normalizeStaleCleanupDays(days: number): number | null {
@@ -90,7 +114,7 @@ export function summarizeCleanupCandidates(
     const candidates: SessionMeta[] = [];
     let skippedNotDeletable = 0;
     for (const session of sessions) {
-      if (isSessionDeletable(session)) {
+      if (isSessionBulkDeletable(session)) {
         candidates.push(session);
       } else {
         skippedNotDeletable += 1;
@@ -140,7 +164,7 @@ export function summarizeStaleCleanup(
     if (!activityAt || activityAt > cutoff) {
       continue;
     }
-    if (isSessionDeletable(session)) {
+    if (isSessionBulkDeletable(session)) {
       targets.push(session);
     } else {
       skipped += 1;

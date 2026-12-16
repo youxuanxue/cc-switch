@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::database::Database;
 use crate::error::AppError;
-use crate::services::skill::SkillService;
+use crate::services::skill::{skill_state_write_guard, SkillService};
 
 use super::agent::{parse_agents, remove_dir_symlink, sanitize_skill_name, AgentToken};
 use super::catalog::{load_catalog, LoadedCatalog};
@@ -29,6 +29,7 @@ pub fn preview_first_open(_db: &Database, agents: &[String]) -> Result<FirstOpen
 }
 
 pub fn open(db: &Database, agents: &[String], skills: &[String]) -> Result<(), AppError> {
+    let _guard = skill_state_write_guard();
     let prev = load_state(db)?;
     if prev.is_open() {
         return Err(AppError::InvalidInput("已开张，不能再次 open".into()));
@@ -115,9 +116,10 @@ pub fn open(db: &Database, agents: &[String], skills: &[String]) -> Result<(), A
 }
 
 pub fn install(db: &Database, names: &[String]) -> Result<(), AppError> {
+    let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     let catalog = load_catalog()?;
-    let snapshot = snapshot_library(&state)?;
+    let mut snapshot = snapshot_library(&state)?;
     let result = (|| {
         for name in names {
             let name = sanitize_skill_name(name)?;
@@ -126,7 +128,11 @@ pub fn install(db: &Database, names: &[String]) -> Result<(), AppError> {
                 .ok_or_else(|| AppError::InvalidInput(format!("货架没有技能 {name}")))?;
             let src = catalog.materialize_source(skill)?;
             reject_local_draft_overwrite(&state, &name, &src)?;
+            let new = !library_skill_dir(&name)?.exists();
             ingest_skill(&src, &name)?;
+            if new {
+                snapshot.created.push(name.clone());
+            }
             let hash = content_hash(&library_skill_dir(&name)?)?;
             upsert_library(
                 &mut state,
@@ -154,6 +160,7 @@ pub fn install(db: &Database, names: &[String]) -> Result<(), AppError> {
 }
 
 pub fn uninstall(db: &Database, names: &[String]) -> Result<(), AppError> {
+    let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     let snapshot = snapshot_library(&state)?;
     let result = (|| {
@@ -179,23 +186,83 @@ pub fn uninstall(db: &Database, names: &[String]) -> Result<(), AppError> {
 }
 
 pub fn import_paths(db: &Database, paths: &[PathBuf]) -> Result<(), AppError> {
+    let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
-    let snapshot = snapshot_library(&state)?;
-    let result = (|| {
-        for path in paths {
-            if !path.join("SKILL.md").is_file() {
-                return Err(AppError::InvalidInput(format!(
-                    "导入路径缺少 SKILL.md: {}",
-                    path.display()
-                )));
+    let mut archives = Vec::new();
+    let mut sources = Vec::new();
+    for path in paths {
+        if path.is_file()
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("skill")
+            })
+        {
+            let (temp, entries) = SkillService::prepare_zip_import(path)
+                .map_err(|err| AppError::Message(err.to_string()))?;
+            archives.push(temp);
+            for entry in entries {
+                sources.push((sanitize_skill_name(&entry.name)?, entry.directory));
             }
+        } else {
             let name = sanitize_skill_name(
                 path.file_name()
                     .and_then(|s| s.to_str())
                     .ok_or_else(|| AppError::InvalidInput("导入路径无效".into()))?,
             )?;
-            ingest_skill(path, &name)?;
-            let hash = content_hash(&library_skill_dir(&name)?)?;
+            sources.push((name, path.clone()));
+        }
+    }
+
+    // An import is one batch of new drafts. Unlike the old ZIP installer, do
+    // not silently skip a name, overwrite a draft or adopt a foreign projection.
+    let mut names: HashSet<_> = state
+        .library
+        .iter()
+        .map(|entry| entry.name.to_lowercase())
+        .collect();
+    let agents = parse_agents(&state.in_use_agents)?;
+    let mut fields = Vec::new();
+    let library = library_root()?;
+    for (name, path) in &sources {
+        if !path.join("SKILL.md").is_file() {
+            return Err(AppError::InvalidInput(format!(
+                "导入路径缺少 SKILL.md: {}",
+                path.display()
+            )));
+        }
+        let dest = library.join(name);
+        // A caller may explicitly re-import the exact old library folder after
+        // closing Core. Never infer membership just because that folder exists.
+        if !names.insert(name.to_lowercase())
+            || (path != &dest
+                && (dest.symlink_metadata().is_ok() || SkillService::paths_overlap(path, &library)))
+            || dest.is_symlink()
+        {
+            return Err(AppError::InvalidInput(format!("技能目录冲突: {name}")));
+        }
+        for agent in &agents {
+            let root = agent.projection_root()?;
+            let projection = root.join(name);
+            if projection == *path && !root.is_symlink() {
+                fields.push(projection);
+                continue;
+            }
+            if root.is_symlink() || projection.symlink_metadata().is_ok() {
+                return Err(AppError::InvalidInput(format!(
+                    "投影目标已被占用: {}/{name}",
+                    agent.as_str()
+                )));
+            }
+        }
+    }
+    let mut snapshot = snapshot_library(&state)?;
+    let result = (|| {
+        for (name, path) in sources {
+            ingest_skill(&path, &name)?;
+            let dest = library.join(&name);
+            if path != dest {
+                snapshot.created.push(name.clone());
+            }
+            let hash = content_hash(&dest)?;
             upsert_library(
                 &mut state,
                 LibraryEntry {
@@ -205,6 +272,17 @@ pub fn import_paths(db: &Database, paths: &[PathBuf]) -> Result<(), AppError> {
                     catalog_revision: None,
                 },
             );
+        }
+        // A selected field directory is also a projection target. Preserve the
+        // original (including ignored files) until every agent has succeeded.
+        for field in fields {
+            let root = field
+                .parent()
+                .expect("field is a child of a projection root");
+            let temp = tempfile::tempdir_in(root).map_err(|e| AppError::io(root, e))?;
+            fs::rename(&field, temp.path().join("original"))
+                .map_err(|e| AppError::io(&field, e))?;
+            snapshot.fields.push((field, temp));
         }
         project_all(&state)?;
         save_state(db, &state)?;
@@ -218,6 +296,7 @@ pub fn import_paths(db: &Database, paths: &[PathBuf]) -> Result<(), AppError> {
 }
 
 pub fn agents_add(db: &Database, token: &str) -> Result<(), AppError> {
+    let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     let parsed = AgentToken::parse(token)?;
     if state.in_use_agents.iter().any(|a| a == parsed.as_str()) {
@@ -238,6 +317,7 @@ pub fn agents_add(db: &Database, token: &str) -> Result<(), AppError> {
 }
 
 pub fn agents_remove(db: &Database, token: &str) -> Result<(), AppError> {
+    let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     let parsed = AgentToken::parse(token)?;
     state.in_use_agents.retain(|a| a != parsed.as_str());
@@ -253,6 +333,7 @@ pub fn agents_remove(db: &Database, token: &str) -> Result<(), AppError> {
 }
 
 pub fn follow_catalog(db: &Database, on: bool) -> Result<(), AppError> {
+    let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     state.follow_catalog = on;
     save_state(db, &state)?;
@@ -264,6 +345,7 @@ pub fn sync(db: &Database, check: bool) -> Result<DoctorReport, AppError> {
     if check {
         return doctor(db);
     }
+    let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     let catalog = load_catalog()?;
     let snapshot = snapshot_library(&state)?;
@@ -288,6 +370,7 @@ pub fn sync(db: &Database, check: bool) -> Result<DoctorReport, AppError> {
 }
 
 pub fn upgrade(db: &Database, name: Option<String>) -> Result<(), AppError> {
+    let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     let catalog = load_catalog()?;
     let snapshot = snapshot_library(&state)?;
@@ -307,6 +390,7 @@ pub fn upgrade(db: &Database, name: Option<String>) -> Result<(), AppError> {
 }
 
 pub fn save_local_draft(db: &Database, name: &str, body: &str) -> Result<(), AppError> {
+    let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     let entry = state
         .library
@@ -553,10 +637,9 @@ fn ingest_skill(src: &Path, name: &str) -> Result<(), AppError> {
             return Ok(());
         }
     }
-    let staging = dest.with_file_name(format!(".{name}.ingesting"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging).map_err(|e| AppError::io(&staging, e))?;
-    }
+    let parent = library_root()?;
+    let temp = tempfile::tempdir_in(&parent).map_err(|e| AppError::io(&parent, e))?;
+    let staging = temp.path().join("skill");
     copy_dir(src, &staging)?;
     if dest.exists() {
         fs::remove_dir_all(&dest).map_err(|e| AppError::io(&dest, e))?;
@@ -595,6 +678,101 @@ fn library_root() -> Result<PathBuf, AppError> {
 
 fn library_skill_dir(name: &str) -> Result<PathBuf, AppError> {
     Ok(library_root()?.join(sanitize_skill_name(name)?))
+}
+
+/// The caller holds the same Skills lock as open/install/sync. Only move the
+/// current library, never old matrix rows or foreign directories. Rename (not
+/// copy/delete) keeps the original tree intact on failure, including hidden files.
+pub(crate) fn migrate_library(
+    state: &ControlState,
+    old: &Path,
+    new: &Path,
+    persist: impl FnOnce() -> Result<(), AppError>,
+) -> anyhow::Result<()> {
+    let roots = parse_agents(&state.in_use_agents)?
+        .into_iter()
+        .map(|agent| agent.projection_root())
+        .collect::<Result<Vec<_>, _>>()?;
+    anyhow::ensure!(
+        !SkillService::paths_overlap(old, new),
+        "Skill storage roots overlap"
+    );
+    for root in &roots {
+        anyhow::ensure!(
+            !root.is_symlink()
+                && !SkillService::paths_overlap(root, old)
+                && !SkillService::paths_overlap(root, new),
+            "Invalid Skills projection root: {}",
+            root.display()
+        );
+    }
+    let mut moves = Vec::new();
+    let mut links = Vec::new();
+    for entry in &state.library {
+        let name = sanitize_skill_name(&entry.name)?;
+        let source = old.join(&name);
+        let target = new.join(&name);
+        anyhow::ensure!(
+            source.symlink_metadata()?.is_dir() && source.join("SKILL.md").is_file(),
+            "Missing Core skill: {name}"
+        );
+        anyhow::ensure!(
+            matches!(target.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+            "Skill destination occupied: {}",
+            target.display()
+        );
+        let canonical = source.canonicalize()?;
+        for root in &roots {
+            let link = root.join(&name);
+            anyhow::ensure!(
+                link.is_symlink() && link.canonicalize()? == canonical,
+                "Projection is missing or foreign: {}",
+                link.display()
+            );
+            links.push((link.clone(), fs::read_link(link)?, target.clone()));
+        }
+        moves.push((source, target));
+    }
+
+    let mut moved = 0;
+    let mut detached = 0;
+    let result = (|| -> anyhow::Result<()> {
+        for (source, target) in &moves {
+            fs::rename(source, target)?;
+            moved += 1;
+        }
+        for (link, _, target) in &links {
+            remove_dir_symlink(link)?;
+            detached += 1;
+            symlink_dir(target, link)?;
+        }
+        persist()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let mut failures = Vec::new();
+        for (source, target) in moves[..moved].iter().rev() {
+            if let Err(err) = fs::rename(target, source) {
+                failures.push(format!("{}: {err}", source.display()));
+            }
+        }
+        for (link, previous, target) in links[..detached].iter().rev() {
+            let restore = || -> Result<(), AppError> {
+                if fs::read_link(link).as_ref().ok() == Some(target) {
+                    remove_dir_symlink(link)?;
+                }
+                symlink_dir(previous, link)
+            };
+            if let Err(err) = restore() {
+                failures.push(format!("{}: {err}", link.display()));
+            }
+        }
+        if !failures.is_empty() {
+            anyhow::bail!("{error}; Skills rollback failed: {}", failures.join(", "));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn project_all(state: &ControlState) -> Result<(), AppError> {
@@ -759,10 +937,11 @@ fn inspect_runtime(
     Ok(())
 }
 
-#[derive(Clone)]
 struct LibrarySnapshot {
     state: ControlState,
-    dirs: BTreeMap<String, Option<PathBuf>>,
+    created: Vec<String>,
+    fields: Vec<(PathBuf, tempfile::TempDir)>,
+    dirs: BTreeMap<String, Option<tempfile::TempDir>>,
 }
 
 fn snapshot_library(state: &ControlState) -> Result<LibrarySnapshot, AppError> {
@@ -770,37 +949,43 @@ fn snapshot_library(state: &ControlState) -> Result<LibrarySnapshot, AppError> {
     for skill in &state.library {
         let src = library_skill_dir(&skill.name)?;
         if src.exists() {
-            let backup = std::env::temp_dir().join(format!(
-                "cc-switch-skills-snap-{}-{}",
-                std::process::id(),
-                skill.name
-            ));
-            if backup.exists() {
-                fs::remove_dir_all(&backup).map_err(|e| AppError::io(&backup, e))?;
-            }
-            copy_dir(&src, &backup)?;
+            let backup = tempfile::tempdir().map_err(|e| AppError::io(std::env::temp_dir(), e))?;
+            copy_dir(&src, backup.path())?;
             dirs.insert(skill.name.clone(), Some(backup));
         } else {
             dirs.insert(skill.name.clone(), None);
         }
     }
     Ok(LibrarySnapshot {
+        created: Vec::new(),
+        fields: Vec::new(),
         state: state.clone(),
         dirs,
     })
 }
 
 fn restore_snapshot(db: &Database, snapshot: LibrarySnapshot) -> Result<(), AppError> {
-    if let Ok(root) = library_root() {
-        if root.is_dir() {
-            for entry in fs::read_dir(&root).map_err(|e| AppError::io(&root, e))? {
-                let entry = entry.map_err(|e| AppError::io(&root, e))?;
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !snapshot.dirs.contains_key(&name) && entry.path().is_dir() {
-                    let _ = fs::remove_dir_all(entry.path());
-                }
+    for (field, backup) in snapshot.fields {
+        let original = backup.keep().join("original");
+        if field.is_symlink() {
+            remove_dir_symlink(&field)?;
+        }
+        fs::rename(&original, &field).map_err(|e| AppError::io(&original, e))?;
+        if let Some(parent) = original.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+    // Roll back only the paths this batch created, not every directory absent
+    // from the SQLite library (the shared root may also contain foreign skills).
+    for name in snapshot.created {
+        let dest = library_skill_dir(&name)?;
+        for agent in parse_agents(&snapshot.state.in_use_agents)? {
+            let link = agent.projection_root()?.join(&name);
+            if fs::read_link(&link).is_ok_and(|target| target == dest) {
+                remove_dir_symlink(&link)?;
             }
         }
+        fs::remove_dir_all(&dest).map_err(|e| AppError::io(&dest, e))?;
     }
     for (name, backup) in snapshot.dirs {
         let dest = library_skill_dir(&name)?;
@@ -808,8 +993,7 @@ fn restore_snapshot(db: &Database, snapshot: LibrarySnapshot) -> Result<(), AppE
             let _ = fs::remove_dir_all(&dest);
         }
         if let Some(backup) = backup {
-            let _ = copy_dir(&backup, &dest);
-            let _ = fs::remove_dir_all(&backup);
+            copy_dir(backup.path(), &dest)?;
         }
     }
     save_state(db, &snapshot.state)?;

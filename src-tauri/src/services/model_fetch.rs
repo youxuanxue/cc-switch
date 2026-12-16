@@ -32,29 +32,100 @@ struct ModelsResponse {
 struct ModelEntry {
     id: String,
     owned_by: Option<String>,
+    /// new-api 系中转站给每个模型标的接口类型，主类型排第一位，如
+    /// `["image-generation", "gemini", "openai"]`。收成 `Value`：形状对不上时
+    /// 只当没有这个字段，不连累整个响应解析失败（同 #7593）。
+    #[serde(default)]
+    supported_endpoint_types: Option<serde_json::Value>,
 }
 
-/// `models[]` 条目 id：`name`（去 models/ 前缀）→ `slug` → `id`；无法识别则跳过。
+/// new-api 的非对话接口类型：图片、视频、向量、重排。
+const NON_CHAT_ENDPOINT_TYPES: &[&str] = &[
+    "image-generation",
+    "openai-video",
+    "embeddings",
+    "jina-rerank",
+];
+
+/// 主接口类型（第一位）是图片 / 视频 / 向量 / 重排的模型选进编程客户端只会
+/// 每条消息都失败（#10026），获取模型列表时直接滤掉。没有这个字段、形状不对、
+/// 或主类型不认识的一律保留，不改变其他供应商的行为。
+fn is_non_chat_model(entry: &ModelEntry) -> bool {
+    let Some(serde_json::Value::Array(types)) = &entry.supported_endpoint_types else {
+        return false;
+    };
+    types
+        .first()
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| NON_CHAT_ENDPOINT_TYPES.contains(&t))
+}
+
+/// `data[]` 转成选择器条目；`include_non_chat_models` 为 false 时滤掉非对话模型。
+fn data_models(data: Vec<ModelEntry>, include_non_chat_models: bool) -> Vec<FetchedModel> {
+    data.into_iter()
+        .filter(|m| include_non_chat_models || !is_non_chat_model(m))
+        .map(|m| FetchedModel {
+            id: m.id,
+            owned_by: m.owned_by,
+        })
+        .collect()
+}
+
+/// Gemini Native（含 TokenKey / New API）的 name 是模型 id，有无 models/ 前缀都认。
 fn catalog_and_gemini_model_ids(models: Option<serde_json::Value>) -> Vec<String> {
+    catalog_model_ids(models, true)
+}
+
+/// 非 Gemini 目录优先使用 slug、id，只有带 models/ 前缀的 name 才不是显示名。
+fn catalog_model_ids(models: Option<serde_json::Value>, gemini_protocol: bool) -> Vec<String> {
     let Some(serde_json::Value::Array(entries)) = models else {
         return Vec::new();
     };
     entries
         .iter()
-        .filter_map(|m| {
-            if let Some(name) = m
-                .get("name")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                return Some(name.strip_prefix("models/").unwrap_or(name).to_string());
+        .filter_map(|entry| {
+            let name = entry.get("name").and_then(|v| v.as_str());
+            let prefixed = name.and_then(|name| name.strip_prefix("models/"));
+            if gemini_protocol {
+                if let Some(id) = prefixed.or(name).filter(|s| !s.is_empty()) {
+                    return Some(id);
+                }
             }
             ["slug", "id"]
-                .iter()
-                .find_map(|k| m.get(*k)?.as_str().filter(|s| !s.is_empty()))
-                .map(str::to_string)
+                .into_iter()
+                .find_map(|key| entry.get(key)?.as_str().filter(|s| !s.is_empty()))
+                .or_else(|| prefixed.filter(|s| !s.is_empty()))
         })
+        .map(str::to_string)
         .collect()
+}
+
+/// 同时返回 data 与 models 的中转站要取并集。相同 id 保留 data 的归属与过滤结果，
+/// 不能由第二份目录重新加入已滤掉的非对话模型。
+fn normalize_models_response(
+    response: ModelsResponse,
+    api_format: Option<&str>,
+    include_non_chat_models: bool,
+) -> Vec<FetchedModel> {
+    let data = response.data.unwrap_or_default();
+    let mut ids = if api_format == Some("google-generative-ai") {
+        catalog_and_gemini_model_ids(response.models)
+    } else {
+        catalog_model_ids(response.models, false)
+    };
+    if !ids.is_empty() && !data.is_empty() {
+        let data_ids: std::collections::HashSet<_> = data.iter().map(|m| m.id.as_str()).collect();
+        ids.retain(|id| !data_ids.contains(id.as_str()));
+    }
+    let mut models = data_models(data, include_non_chat_models);
+    models.extend(
+        ids.into_iter()
+            .map(|id| FetchedModel { id, owned_by: None }),
+    );
+    models.retain(|m| !m.id.is_empty());
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    models
 }
 
 const FETCH_TIMEOUT_SECS: u64 = 15;
@@ -82,6 +153,9 @@ const KNOWN_COMPAT_SUFFIXES: &[&str] = &[
 /// 获取供应商的可用模型列表
 ///
 /// 按 API 协议生成候选端点并顺序尝试。
+/// `include_non_chat_models` 为 true 时不滤图片 / 视频 / 向量模型（WorkBuddy 能用
+/// 第三方生图模型，#10129）。
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_models(
     base_url: &str,
     api_key: &str,
@@ -90,6 +164,7 @@ pub async fn fetch_models(
     user_agent: Option<HeaderValue>,
     api_format: Option<&str>,
     request_headers: Option<&BTreeMap<String, String>>,
+    include_non_chat_models: bool,
 ) -> Result<Vec<FetchedModel>, String> {
     let candidates = build_models_url_candidates_for_format(
         base_url,
@@ -97,7 +172,6 @@ pub async fn fetch_models(
         models_url_override,
         api_format,
     )?;
-    let client = crate::proxy::http_client::get();
     let mut last_err: Option<String> = None;
     let mut known_secrets = vec![api_key.to_string()];
     if let Some(request_headers) = request_headers {
@@ -118,10 +192,17 @@ pub async fn fetch_models(
             "[ModelFetch] Trying endpoint: {}",
             crate::url_for_log_with_secrets(url, &known_secrets)
         );
-        let request = client
+        let mut request = crate::proxy::http_client::get_for_url(url)
             .get(url)
-            .headers(headers.clone())
+            .headers(headers)
             .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS));
+        // Google 默认只返回 50 项。仅对自动生成的原生端点请求最大页，
+        // 不修改用户的精确覆写或 OpenAI 兼容兜底。
+        if candidate_api_format == Some("google-generative-ai")
+            && models_url_override.is_none_or(|url| url.trim().is_empty())
+        {
+            request = request.query(&[("pageSize", 1000)]);
+        }
         let response = match request.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -136,7 +217,12 @@ pub async fn fetch_models(
                 .json()
                 .await
                 .map_err(|e| format!("Failed to parse response: {e}"))?;
-            return Ok(normalize_models_response(resp));
+
+            return Ok(normalize_models_response(
+                resp,
+                api_format,
+                include_non_chat_models,
+            ));
         }
 
         if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
@@ -159,28 +245,6 @@ pub async fn fetch_models(
         "All candidates failed: {}",
         last_err.unwrap_or_else(|| "no candidates".to_string())
     ))
-}
-
-fn normalize_models_response(response: ModelsResponse) -> Vec<FetchedModel> {
-    let mut models: Vec<FetchedModel> = response
-        .data
-        .unwrap_or_default()
-        .into_iter()
-        .map(|model| FetchedModel {
-            id: model.id,
-            owned_by: model.owned_by,
-        })
-        .chain(
-            catalog_and_gemini_model_ids(response.models)
-                .into_iter()
-                .map(|id| FetchedModel { id, owned_by: None }),
-        )
-        .filter(|model| !model.id.is_empty())
-        .collect();
-
-    models.sort_by(|a, b| a.id.cmp(&b.id));
-    models.dedup_by(|a, b| a.id == b.id);
-    models
 }
 
 fn model_fetch_api_format_for_candidate(
@@ -235,6 +299,13 @@ fn build_model_fetch_headers(
         };
         headers.insert(name, value);
     }
+    // Anthropic 的 /v1/models 缺版本头会直接 400（#3738）
+    if api_format == Some("anthropic-messages") {
+        headers.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static("2023-06-01"),
+        );
+    }
 
     if let Some(user_agent) = user_agent {
         headers.insert(USER_AGENT, user_agent.clone());
@@ -256,6 +327,13 @@ fn build_model_fetch_headers(
             headers.insert(name, value);
         }
     }
+
+    // 兜底 User-Agent：reqwest 默认不发 UA，而前置 Cloudflare/WAF 的端点对
+    // 无 UA 请求一律 403，且会被前端误读成「API Key 无效」（#7427）。
+    // 供应商自定义 UA 与请求头里的 UA 都在上面 insert 过，优先级高于兜底。
+    headers
+        .entry(USER_AGENT)
+        .or_insert_with(|| HeaderValue::from_static("cc-switch"));
 
     Ok(headers)
 }
@@ -374,14 +452,15 @@ fn build_models_url_candidates_for_format(
     };
 
     let mut candidates = vec![native_endpoint];
-    let openai_base_url = if !is_full_url {
-        trimmed.strip_suffix("/v1beta").unwrap_or(base_url)
+    // `/v1beta/models/<id>:generateContent` 的模型路径不能拼到 /v1/models 前。
+    let beta_root = if is_full_url {
+        trimmed.split_once("/v1beta/").map(|(root, _)| root)
     } else {
-        base_url
+        trimmed.strip_suffix("/v1beta")
     };
     candidates.extend(build_models_url_candidates(
-        openai_base_url,
-        is_full_url,
+        beta_root.unwrap_or(base_url),
+        is_full_url && beta_root.is_none(),
         None,
     )?);
     Ok(deduplicate_urls(candidates))
@@ -441,6 +520,7 @@ mod tests {
             build_model_fetch_headers("anthropic-key", Some("anthropic-messages"), None, None)
                 .unwrap();
         assert_eq!(anthropic["x-api-key"], "anthropic-key");
+        assert_eq!(anthropic["anthropic-version"], "2023-06-01");
         assert!(!anthropic.contains_key(AUTHORIZATION));
 
         let google =
@@ -452,6 +532,33 @@ mod tests {
         let openai =
             build_model_fetch_headers("openai-key", Some("openai-responses"), None, None).unwrap();
         assert_eq!(openai[AUTHORIZATION], "Bearer openai-key");
+    }
+
+    #[test]
+    fn model_fetch_headers_default_user_agent_when_unset() {
+        // #7427：无 User-Agent 的请求会被前置 Cloudflare/WAF 的端点一律 403，
+        // 且被前端误读成「API Key 无效」。未配置任何 UA 时补默认值。
+        let headers = build_model_fetch_headers("key", None, None, None).unwrap();
+        assert_eq!(headers[USER_AGENT], "cc-switch");
+
+        // 纯请求头鉴权（无 api_key）同样要带默认 UA。
+        let header_only = BTreeMap::from([("Authorization".to_string(), "Token x".to_string())]);
+        let headers = build_model_fetch_headers("", None, None, Some(&header_only)).unwrap();
+        assert_eq!(headers[USER_AGENT], "cc-switch");
+    }
+
+    #[test]
+    fn model_fetch_headers_keep_explicit_user_agent_priority() {
+        // 供应商自定义 UA 优先于默认值；请求头里的 UA 优先于两者。
+        let custom = HeaderValue::from_str("my-agent/1.0").unwrap();
+        let headers = build_model_fetch_headers("key", None, Some(&custom), None).unwrap();
+        assert_eq!(headers[USER_AGENT], "my-agent/1.0");
+
+        let request_headers =
+            BTreeMap::from([("User-Agent".to_string(), "header-agent/2.0".to_string())]);
+        let headers =
+            build_model_fetch_headers("key", None, Some(&custom), Some(&request_headers)).unwrap();
+        assert_eq!(headers[USER_AGENT], "header-agent/2.0");
     }
 
     #[test]
@@ -516,6 +623,64 @@ mod tests {
     fn test_candidates_plain_root() {
         let c = build_models_url_candidates("https://api.siliconflow.cn", false, None).unwrap();
         assert_eq!(c, vec!["https://api.siliconflow.cn/v1/models"]);
+    }
+
+    #[tokio::test]
+    async fn gemini_discovery_retries_missing_native_endpoint_but_not_an_override() {
+        use axum::{http::Uri, routing::get, Json, Router};
+        let app = Router::new()
+            .route(
+                "/v1beta/models",
+                get(|uri: Uri, headers: HeaderMap| async move {
+                    assert_eq!(uri.query(), Some("pageSize=1000"));
+                    assert_eq!(headers["x-goog-api-key"], "test-key");
+                    assert!(!headers.contains_key(AUTHORIZATION));
+                    StatusCode::NOT_FOUND
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(|uri: Uri, headers: HeaderMap| async move {
+                    assert!(uri.query().is_none());
+                    assert_eq!(headers[AUTHORIZATION], "Bearer test-key");
+                    assert!(!headers.contains_key("x-goog-api-key"));
+                    Json(serde_json::json!({"data":[{"id":"fallback"}]}))
+                }),
+            )
+            .route(
+                "/custom",
+                get(|uri: Uri, headers: HeaderMap| async move {
+                    assert_eq!(uri.query(), Some("limit=2"));
+                    assert_eq!(headers["x-goog-api-key"], "test-key");
+                    StatusCode::METHOD_NOT_ALLOWED
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let full_url = format!("{root}/v1beta/models/test:generateContent");
+        let protocol = Some("google-generative-ai");
+        let models = fetch_models(
+            &full_url, "test-key", true, None, None, protocol, None, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(models[0].id, "fallback");
+        let custom = format!("{root}/custom?limit=2");
+        let error = fetch_models(
+            &root,
+            "test-key",
+            false,
+            Some(&custom),
+            None,
+            protocol,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("405"), "{error}");
+        server.abort();
     }
 
     #[test]
@@ -799,7 +964,7 @@ mod tests {
         let json =
             r#"{"models":[{"name":"models/gemini-2.5-pro"},{"name":"models/gemini-2.5-flash"}]}"#;
         let response: ModelsResponse = serde_json::from_str(json).unwrap();
-        let models = normalize_models_response(response);
+        let models = normalize_models_response(response, Some("google-generative-ai"), false);
         assert_eq!(
             models.into_iter().map(|model| model.id).collect::<Vec<_>>(),
             vec!["gemini-2.5-flash", "gemini-2.5-pro"]
@@ -807,10 +972,31 @@ mod tests {
     }
 
     #[test]
+    fn gemini_mixed_catalog_keeps_data_ownership_and_non_chat_filter() {
+        let json = r#"{
+            "data":[{"id":"chat", "owned_by":"relay"},
+                    {"id":"image", "supported_endpoint_types":["image-generation"]}],
+            "models":[{"name":"models/chat"},{"name":"models/image"},
+                      {"name":"native", "slug":"ignored"},{"name":"models/native"}]
+        }"#;
+        for include in [false, true] {
+            let response = serde_json::from_str(json).unwrap();
+            let models = normalize_models_response(response, Some("google-generative-ai"), include);
+            assert_eq!(models[0].owned_by.as_deref(), Some("relay"));
+            let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+            if include {
+                assert_eq!(ids, ["chat", "image", "native"]);
+            } else {
+                assert_eq!(ids, ["chat", "native"]);
+            }
+        }
+    }
+
+    #[test]
     fn test_non_array_models_does_not_reject_openai_data() {
         let json = r#"{"data":[{"id":"gpt-compatible"}],"models":{"unexpected":true}}"#;
         let response: ModelsResponse = serde_json::from_str(json).unwrap();
-        let models = normalize_models_response(response);
+        let models = normalize_models_response(response, None, false);
         assert_eq!(
             models.into_iter().map(|model| model.id).collect::<Vec<_>>(),
             vec!["gpt-compatible"]
@@ -824,6 +1010,41 @@ mod tests {
         let data = resp.data.unwrap();
         assert_eq!(data[0].id, "my-model");
         assert!(data[0].owned_by.is_none());
+    }
+
+    #[test]
+    fn test_non_chat_models_filtered_by_endpoint_types() {
+        // #10026：new-api 系中转站用 supported_endpoint_types 标主接口类型。
+        let json = r#"{"data":[
+            {"id":"deepseek-flash","supported_endpoint_types":["openai"]},
+            {"id":"gemini-nano-banana-2.1","supported_endpoint_types":["image-generation","gemini","openai"]},
+            {"id":"dreamina-seedance-2-5-260628","supported_endpoint_types":["openai-video"]},
+            {"id":"text-embedding-3-small","supported_endpoint_types":["embeddings"]},
+            {"id":"claude-sonnet","supported_endpoint_types":["anthropic","openai"]},
+            {"id":"plain-model"},
+            {"id":"empty-types","supported_endpoint_types":[]},
+            {"id":"odd-shape","supported_endpoint_types":"image-generation"}
+        ]}"#;
+        let ids = |include: bool| -> Vec<String> {
+            let resp: ModelsResponse = serde_json::from_str(json).unwrap();
+            data_models(resp.data.unwrap(), include)
+                .into_iter()
+                .map(|m| m.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(false),
+            vec![
+                "deepseek-flash",
+                "claude-sonnet",
+                "plain-model",
+                "empty-types",
+                "odd-shape"
+            ]
+        );
+        // #10129：WorkBuddy 要用第三方生图模型，选择保留时一个不滤。
+        assert_eq!(ids(true).len(), 8);
+        assert!(ids(true).contains(&"gemini-nano-banana-2.1".to_string()));
     }
 
     #[test]
@@ -858,6 +1079,39 @@ mod tests {
 
     #[test]
     fn agy_google_model_catalog_keeps_other_protocol_ids() {
+        let models = catalog_model_ids(
+            Some(serde_json::json!([
+                {"name":"models/gemini-test"}, {"id":"models/custom-id"},
+                {"slug":"slug","name":"models/ignored"}, {"name":"Display name"}
+            ])),
+            false,
+        );
+        assert_eq!(models, ["gemini-test", "models/custom-id", "slug"]);
+    }
+
+    #[test]
+    fn gemini_protocol_accepts_new_api_names_without_models_prefix() {
+        // New API 的 GET /v1beta/models：name 不带 models/ 前缀，其余字段多为 null
+        let json = r#"{"models": [
+            {"name": "gemini-b", "baseModelId": null, "displayName": "gemini-b",
+             "supportedGenerationMethods": null},
+            {"name": "models/gemini-a", "displayName": "Gemini A"},
+            {"name": "models/"}, {"name": ""}, {"name": null}
+        ], "nextPageToken": null}"#;
+        let ids = |api_format| {
+            let resp: ModelsResponse = serde_json::from_str(json).unwrap();
+            normalize_models_response(resp, api_format, false)
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(Some("google-generative-ai")), ["gemini-a", "gemini-b"]);
+        // 其他协议不变：没有前缀的 name 可能只是显示名
+        assert_eq!(ids(None), ["gemini-a"]);
+    }
+
+    #[test]
+    fn gemini_native_catalog_prefers_name_over_other_protocol_ids() {
         let models = catalog_and_gemini_model_ids(Some(serde_json::json!([
             {"name":"models/gemini-test"}, {"id":"models/custom-id"},
             {"slug":"slug","name":"models/ignored"}, {"name":"Display name"}
@@ -890,6 +1144,23 @@ mod tests {
     }
 
     #[test]
+    fn test_catalog_model_ids_slug_then_id() {
+        // `models` 条目解析：slug 优先，回退 id，两者皆缺时跳过。
+        let json = r#"{"models": [
+            {"slug": "glm-4.7"},
+            {"id": "openai-shaped"},
+            {"name": "neither-slug-nor-id"},
+            {}
+        ]}"#;
+        let resp: ModelsResponse = serde_json::from_str(json).unwrap();
+        let ids = catalog_model_ids(resp.models, false);
+        assert_eq!(
+            ids,
+            vec!["glm-4.7".to_string(), "openai-shaped".to_string()]
+        );
+    }
+
+    #[test]
     fn test_parse_response_tolerates_any_models_shape() {
         // #7593：data 合法时，任意形状的 models 都不能让整体解析失败
         for models in [
@@ -906,6 +1177,10 @@ mod tests {
         // 无 data 时：非字符串 id 跳过，slug 照常可用
         let resp: ModelsResponse =
             serde_json::from_str(r#"{"models":[{"slug":"glm","id":123}]}"#).unwrap();
+        assert_eq!(
+            catalog_model_ids(resp.models.clone(), false),
+            vec!["glm".to_string()]
+        );
         assert_eq!(
             catalog_and_gemini_model_ids(resp.models),
             vec!["glm".to_string()]

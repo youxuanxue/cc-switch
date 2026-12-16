@@ -1,3 +1,5 @@
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createTestQueryClient } from "../utils/testQueryClient";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import "@testing-library/jest-dom";
@@ -17,6 +19,7 @@ vi.mock("@/components/settings/TerminalSettings", () => ({
 }));
 
 vi.mock("@/hooks/useSkills", () => ({
+  useCcSwitchSkillsDir: () => ({ data: "/home/test/.cc-switch/skills" }),
   useInstalledSkills: () => ({ data: [] }),
 }));
 
@@ -35,11 +38,13 @@ const baseSettings = {
 function renderSection(settings: Partial<SettingsFormState> = {}) {
   const onAutoSave = vi.fn().mockResolvedValue(true);
   render(
-    <GeneralSection
-      settings={{ ...baseSettings, ...settings }}
-      onAutoSave={onAutoSave}
-      onOpenApps={vi.fn()}
-    />,
+    <QueryClientProvider client={createTestQueryClient()}>
+      <GeneralSection
+        settings={{ ...baseSettings, ...settings }}
+        onAutoSave={onAutoSave}
+        onOpenApps={vi.fn()}
+      />
+    </QueryClientProvider>,
   );
   return onAutoSave;
 }

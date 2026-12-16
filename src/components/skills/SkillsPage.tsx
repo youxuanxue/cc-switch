@@ -1,6 +1,7 @@
 import {
   useState,
   useMemo,
+  useRef,
   useEffect,
   forwardRef,
   useImperativeHandle,
@@ -22,11 +23,19 @@ import {
   Settings,
   type LucideIcon,
 } from "lucide-react";
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
+import { Notice } from "@/components/ui/notice";
+import { formatSkillError } from "@/lib/errors/skillErrorParser";
+import { describeRepoFailures } from "./repoFailures";
+import { GITHUB_HOST } from "./repoUrl";
 import { SkillCard } from "./SkillCard";
 import { RepoManagerPanel } from "./RepoManagerPanel";
 import {
   useDiscoverableSkills,
+  useDiscoverableSkillsFailures,
+  useRefreshDiscoverableSkills,
+  useSkillRepoTokens,
+  useSkillRepoTokenActions,
   useInstalledSkills,
   useSkillRepos,
   useAddSkillRepo,
@@ -84,6 +93,34 @@ export const getSkillsPageHeaderActions = (source: SkillsPageSource) =>
 
 const SKILLSSH_PAGE_SIZE = 20;
 
+function repoLabel(skill: DiscoverableSkill) {
+  const host =
+    skill.repoHost && skill.repoHost !== GITHUB_HOST
+      ? `${skill.repoHost}/`
+      : "";
+  return `${host}${skill.repoOwner}/${skill.repoName}`;
+}
+
+function RepoManager({
+  onClose,
+  ...props
+}: Omit<React.ComponentProps<typeof RepoManagerPanel>, "tokens">) {
+  const { data: repoTokens } = useSkillRepoTokens();
+  const { setToken, deleteToken } = useSkillRepoTokenActions();
+  return (
+    <RepoManagerPanel
+      {...props}
+      onClose={onClose}
+      tokens={{
+        hosts: repoTokens?.hosts ?? [],
+        secureStorage: repoTokens?.secureStorage ?? true,
+        onSave: setToken,
+        onRemove: deleteToken,
+      }}
+    />
+  );
+}
+
 /**
  * Skills 发现面板
  * 用于浏览和安装来自仓库或 skills.sh 的 Skills
@@ -99,226 +136,237 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
     >("all");
 
     // skills.sh 搜索状态
-    const [searchSource, setSearchSource] = useState<SkillsPageSource>("repos");
+    const [searchSource, setSearchSource] = useState<SkillsPageSource>();
     const [skillsShInput, setSkillsShInput] = useState("");
     const [skillsShQuery, setSkillsShQuery] = useState("");
     const [skillsShOffset, setSkillsShOffset] = useState(0);
-    const [accumulatedResults, setAccumulatedResults] = useState<
-      SkillsShDiscoverableSkill[]
-    >([]);
-
-    // Queries
+    const [skillsShPages, setSkillsShPages] = useState<
+      Map<number, SkillsShDiscoverableSkill[]>
+    >(new Map());
     const {
-      data: discoverableSkills,
+      data: discoverableSkills = [],
       isLoading: loadingDiscoverable,
       isFetching: fetchingDiscoverable,
-      refetch: refetchDiscoverable,
+      isError: discoverError,
+      error: discoverErrorValue,
     } = useDiscoverableSkills();
-    const { data: installedSkills } = useInstalledSkills();
-    const { data: repos = [], refetch: refetchRepos } = useSkillRepos();
-
-    // skills.sh 搜索
+    const refreshDiscoverable = useRefreshDiscoverableSkills();
+    const { data: repoFailures = [] } = useDiscoverableSkillsFailures();
+    const { data: installedSkills = [] } = useInstalledSkills();
+    const {
+      data: repos = [],
+      refetch: refetchRepos,
+      isLoading: loadingRepos,
+      error: reposError,
+    } = useSkillRepos();
     const {
       data: skillsShResult,
       isLoading: loadingSkillsSh,
       isFetching: fetchingSkillsSh,
       isPlaceholderData: placeholderSkillsSh,
+      isError: skillsShError,
+      dataUpdatedAt: skillsShUpdatedAt,
+      refetch: refetchSkillsSh,
     } = useSearchSkillsSh(skillsShQuery, SKILLSSH_PAGE_SIZE, skillsShOffset);
-
-    // 当搜索结果返回时累积
+    // 按 offset 存每一页：同一页后台重拉（窗口聚焦/重连）时原地替换，不重复追加；
+    // 带上 skillsShUpdatedAt 确保返回相同数据时也同步更新。
     useEffect(() => {
       if (skillsShResult && !placeholderSkillsSh) {
-        if (skillsShOffset === 0) {
-          setAccumulatedResults(skillsShResult.skills);
-        } else {
-          setAccumulatedResults((prev) => [...prev, ...skillsShResult.skills]);
+        setSkillsShPages((prev) => {
+          const next = skillsShOffset === 0 ? new Map() : new Map(prev);
+          next.set(skillsShOffset, skillsShResult.skills);
+          return next;
+        });
+      }
+    }, [
+      skillsShResult,
+      skillsShOffset,
+      placeholderSkillsSh,
+      skillsShUpdatedAt,
+    ]);
+
+    const accumulatedResults = useMemo(() => {
+      const seen = new Set<string>();
+      const merged: SkillsShDiscoverableSkill[] = [];
+      const offsets = [...skillsShPages.keys()].sort((a, b) => a - b);
+      for (const offset of offsets) {
+        for (const item of skillsShPages.get(offset) ?? []) {
+          if (seen.has(item.key)) continue;
+          seen.add(item.key);
+          merged.push(item);
         }
       }
-    }, [skillsShResult, skillsShOffset, placeholderSkillsSh]);
+      return merged;
+    }, [skillsShPages]);
 
-    // 手动提交搜索
+    const refetchPageZeroRef = useRef(false);
+
+    useEffect(() => {
+      if (skillsShOffset === 0 && refetchPageZeroRef.current) {
+        refetchPageZeroRef.current = false;
+        void refetchSkillsSh();
+      }
+    }, [skillsShOffset, refetchSkillsSh]);
+
+    // 页头刷新：不先清空已展示的列表；翻过页时回到第一页并强制重拉（不吃 5 分钟缓存）
+    const refreshSkillsSh = () => {
+      if (skillsShQuery.length < 2) return;
+      if (skillsShOffset === 0) {
+        void refetchSkillsSh();
+      } else {
+        refetchPageZeroRef.current = true;
+        setSkillsShOffset(0);
+      }
+    };
+
     const handleSkillsShSearch = () => {
       const trimmed = skillsShInput.trim();
-      if (trimmed.length < 2) return;
-      if (trimmed === skillsShQuery && skillsShOffset === 0) return;
+      if (trimmed.length < 2 || fetchingSkillsSh) return;
+      if (trimmed === skillsShQuery) return refreshSkillsSh();
       setSkillsShOffset(0);
-      setAccumulatedResults([]);
+      setSkillsShPages(new Map());
       setSkillsShQuery(trimmed);
     };
 
-    // Mutations
+    // The repository table is keyed by owner/name. An installation also belongs
+    // to a host: switching forge cannot silently adopt the previous installation.
+    const byDir = useMemo(
+      () =>
+        new Map(
+          installedSkills.map((skill) => [
+            skill.directory.toLowerCase(),
+            skill,
+          ]),
+        ),
+      [installedSkills],
+    );
+    const withStatus = (skill: DiscoverableSkill) => {
+      const dir = skill.directory.split(/[/\\]/).pop()?.toLowerCase() ?? "";
+      const found = byDir.get(dir);
+      const installed =
+        !!found &&
+        (found.repoHost || GITHUB_HOST).toLowerCase() ===
+          (skill.repoHost || GITHUB_HOST).toLowerCase() &&
+        found.repoOwner?.toLowerCase() === skill.repoOwner.toLowerCase() &&
+        found.repoName?.toLowerCase() === skill.repoName.toLowerCase();
+      return { ...skill, installed, conflict: installed ? undefined : found };
+    };
+    const repoOptions = Array.from(
+      new Set(discoverableSkills.map(repoLabel)),
+    ).sort();
+    const groups = new Map<string, number>();
+    const groupKey = (skill: DiscoverableSkill) =>
+      `${repoLabel(skill)}:${skill.name}`.toLowerCase();
+    for (const skill of discoverableSkills) {
+      const key = groupKey(skill);
+      groups.set(key, (groups.get(key) ?? 0) + 1);
+    }
+    const skills = discoverableSkills.map((skill) => ({
+      ...withStatus(skill),
+      showDirectory: (groups.get(groupKey(skill)) ?? 0) > 1,
+    }));
+    const loading =
+      loadingRepos ||
+      loadingDiscoverable ||
+      (fetchingDiscoverable && !skills.length);
+    const queryError = reposError || (discoverError && discoverErrorValue);
+    const loadError =
+      queryError &&
+      formatSkillError(
+        queryError instanceof Error ? queryError.message : String(queryError),
+        t,
+        "skillsPage.discover.loadFailed",
+      );
+    const effectiveSource =
+      searchSource ??
+      (!repos.length && !loading && !loadError && !repoFailures.length
+        ? "skillssh"
+        : "repos");
+    const reload = () => {
+      void refreshDiscoverable();
+      void refetchRepos();
+    };
+    useImperativeHandle(ref, () => ({
+      refresh: effectiveSource === "repos" ? reload : refreshSkillsSh,
+      openRepoManager: () => setRepoManagerOpen(true),
+    }));
+    const handleInstall = async () => {
+      toast.info(t("skills.core.installFromCatalogOnly"));
+    };
     const addRepoMutation = useAddSkillRepo();
     const removeRepoMutation = useRemoveSkillRepo();
 
-    // 已安装的 skill key 集合（使用 directory + repoOwner + repoName 组合判断）
-    const installedKeys = useMemo(() => {
-      if (!installedSkills) return new Set<string>();
-      return new Set(
-        installedSkills.map((s) => {
-          // 构建唯一 key：directory + repoOwner + repoName
-          const owner = s.repoOwner?.toLowerCase() || "";
-          const name = s.repoName?.toLowerCase() || "";
-          return `${s.directory.toLowerCase()}:${owner}:${name}`;
-        }),
-      );
-    }, [installedSkills]);
-
-    type DiscoverableSkillItem = DiscoverableSkill & { installed: boolean };
-
-    // 从可发现技能中提取所有仓库选项
-    const repoOptions = useMemo(() => {
-      if (!discoverableSkills) return [];
-      const repoSet = new Set<string>();
-      discoverableSkills.forEach((s) => {
-        if (s.repoOwner && s.repoName) {
-          repoSet.add(`${s.repoOwner}/${s.repoName}`);
-        }
-      });
-      return Array.from(repoSet).sort();
-    }, [discoverableSkills]);
-
-    // 为发现列表补齐 installed 状态，供 SkillCard 使用
-    const skills: DiscoverableSkillItem[] = useMemo(() => {
-      if (!discoverableSkills) return [];
-      return discoverableSkills.map((d) => {
-        // 同时处理 / 和 \ 路径分隔符（兼容 Windows 和 Unix）
-        const installName =
-          d.directory.split(/[/\\]/).pop()?.toLowerCase() ||
-          d.directory.toLowerCase();
-        // 使用 directory + repoOwner + repoName 组合判断是否已安装
-        const key = `${installName}:${d.repoOwner.toLowerCase()}:${d.repoName.toLowerCase()}`;
-        return {
-          ...d,
-          installed: installedKeys.has(key),
-        };
-      });
-    }, [discoverableSkills, installedKeys]);
-
-    // 检查 skills.sh 结果的安装状态
-    const isSkillsShInstalled = (skill: SkillsShDiscoverableSkill): boolean => {
-      const key = `${skill.directory.toLowerCase()}:${skill.repoOwner.toLowerCase()}:${skill.repoName.toLowerCase()}`;
-      return installedKeys.has(key);
-    };
-
-    const loading =
-      searchSource === "repos"
-        ? loadingDiscoverable || fetchingDiscoverable
-        : false;
-
-    useImperativeHandle(ref, () => ({
-      refresh: () => {
-        refetchDiscoverable();
-        refetchRepos();
-      },
-      openRepoManager: () => setRepoManagerOpen(true),
-    }));
-
-    // skills.sh 结果转为 DiscoverableSkill（复用现有安装流程）
-    const toDiscoverableSkill = (
-      s: SkillsShDiscoverableSkill,
-    ): DiscoverableSkill => ({
-      key: s.key,
-      name: s.name,
-      description: "",
-      directory: s.directory,
-      repoOwner: s.repoOwner,
-      repoName: s.repoName,
-      repoBranch: s.repoBranch,
-      readmeUrl: s.readmeUrl,
-    });
-
-    const handleInstall = async (_key: string) => {
-      toast.info(t("skills.core.installFromCatalogOnly"));
-    };
-
-    const handleUninstall = async (_directory: string) => {
-      // 在发现面板中，不支持卸载，需要在主面板中操作
-      toast.info(t("skills.uninstallInMainPanel"));
-    };
-
-    const handleAddRepo = async (repo: SkillRepo) => {
-      try {
-        await addRepoMutation.mutateAsync(repo);
-        // Await discovery so we can report the real count
-        const { data: freshSkills } = await refetchDiscoverable();
-        const count =
-          freshSkills?.filter(
-            (s) =>
-              s.repoOwner === repo.owner &&
-              s.repoName === repo.name &&
-              (s.repoBranch || "main") === (repo.branch || "main"),
-          ).length ?? 0;
-        toast.success(
-          t("skills.repo.addSuccess", {
-            owner: repo.owner,
-            name: repo.name,
-            count,
+    const addRepo = async (repo: SkillRepo) => {
+      const discovery = await addRepoMutation.mutateAsync(repo);
+      if (!discovery) {
+        toast.warning(t("skillsPage.discover.loadFailed"));
+        return;
+      }
+      // 已入库但没读到（下载失败、不是压缩包…）：别报「识别到 0 个」，把原因说出来（#9812）
+      const failures = discovery?.failures ?? [];
+      if (failures.length > 0) {
+        toast.warning(
+          t("skillsPage.repoFail.title", {
+            count: failures.length,
+            repos: describeRepoFailures(failures, t),
           }),
           { closeButton: true },
         );
-      } catch (error) {
-        toast.error(t("common.error"), {
-          description: String(error),
-        });
+        return;
       }
+      toast.success(
+        t("skills.repo.addSuccess", {
+          owner: repo.owner,
+          name: repo.name,
+          count: discovery?.skills.length ?? 0,
+        }),
+        { closeButton: true },
+      );
     };
 
-    const handleRemoveRepo = async (owner: string, name: string) => {
+    const removeRepo = async (owner: string, name: string) => {
       try {
         await removeRepoMutation.mutateAsync({ owner, name });
         toast.success(t("skills.repo.removeSuccess", { owner, name }), {
           closeButton: true,
         });
       } catch (error) {
-        toast.error(t("common.error"), {
-          description: String(error),
-        });
+        toast.error(t("common.error"), { description: String(error) });
       }
     };
 
-    // 过滤技能列表（仓库模式）
-    const filteredSkills = useMemo(() => {
-      // 按仓库筛选
-      const byRepo = skills.filter((skill) => {
-        if (filterRepo === "all") return true;
-        const skillRepo = `${skill.repoOwner}/${skill.repoName}`;
-        return skillRepo === filterRepo;
-      });
+    /** 勾掉 = 停用：add_skill_repo 是 INSERT OR REPLACE，带 enabled=false 写回即可 */
+    const setRepoEnabled = async (repo: SkillRepo, enabled: boolean) => {
+      try {
+        await addRepoMutation.mutateAsync({ ...repo, enabled });
+      } catch (error) {
+        toast.error(t("common.error"), { description: String(error) });
+      }
+    };
 
-      // 按安装状态筛选
-      const byStatus = byRepo.filter((skill) => {
-        if (filterStatus === "installed") return skill.installed;
-        if (filterStatus === "uninstalled") return !skill.installed;
-        return true;
-      });
-
-      // 按搜索关键词筛选
-      if (!searchQuery.trim()) return byStatus;
-
-      const query = searchQuery.toLowerCase();
-      return byStatus.filter((skill) => {
-        const name = skill.name?.toLowerCase() || "";
-        const repo =
-          skill.repoOwner && skill.repoName
-            ? `${skill.repoOwner}/${skill.repoName}`.toLowerCase()
-            : "";
-
-        return name.includes(query) || repo.includes(query);
-      });
-    }, [skills, searchQuery, filterRepo, filterStatus]);
-
-    // 是否有更多 skills.sh 结果
+    const filteredSkills = skills.filter((skill) => {
+      if (filterRepo !== "all" && repoLabel(skill) !== filterRepo) return false;
+      if (filterStatus === "installed" && !skill.installed) return false;
+      if (filterStatus === "uninstalled" && (skill.installed || skill.conflict))
+        return false;
+      const query = searchQuery.trim().toLowerCase();
+      return (
+        !query ||
+        [skill.name, skill.description, skill.directory, repoLabel(skill)].some(
+          (text) => text?.toLowerCase().includes(query),
+        )
+      );
+    });
+    const failureMessage = repoFailures.length
+      ? t("skillsPage.repoFail.title", {
+          count: repoFailures.length,
+          repos: describeRepoFailures(repoFailures, t),
+        })
+      : null;
     const hasMoreSkillsSh =
       skillsShResult && accumulatedResults.length < skillsShResult.totalCount;
     const searchingSkillsSh =
       (loadingSkillsSh || fetchingSkillsSh) && accumulatedResults.length === 0;
-
-    // 无仓库配置时默认切换到 skills.sh；仓库发现结果为空时仍保留仓库视图，方便手动刷新重试。
-    const effectiveSource =
-      searchSource === "repos" && repos.length === 0 && !loading
-        ? "skillssh"
-        : searchSource;
-
     useEffect(() => {
       onSourceChange?.(effectiveSource);
     }, [effectiveSource, onSourceChange]);
@@ -367,6 +415,7 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
                     <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                     <Input
                       type="text"
+                      aria-label={t("skillsPage.discover.searchAria")}
                       placeholder={t("skills.searchPlaceholder")}
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
@@ -376,7 +425,10 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
                   {/* 仓库筛选 */}
                   <div className="w-full md:w-56">
                     <Select value={filterRepo} onValueChange={setFilterRepo}>
-                      <SelectTrigger className="bg-card border shadow-sm text-foreground">
+                      <SelectTrigger
+                        aria-label={t("skills.filter.repo")}
+                        className="bg-card border shadow-sm text-foreground"
+                      >
                         <SelectValue
                           placeholder={t("skills.filter.repo")}
                           className="text-left truncate"
@@ -387,7 +439,7 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
                           value="all"
                           className="text-left pr-3 [&[data-state=checked]>span:first-child]:hidden"
                         >
-                          {t("skills.filter.allRepos")}
+                          {t("skills.filter.all")}
                         </SelectItem>
                         {repoOptions.map((repo) => (
                           <SelectItem
@@ -414,7 +466,10 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
                         )
                       }
                     >
-                      <SelectTrigger className="bg-card border shadow-sm text-foreground">
+                      <SelectTrigger
+                        aria-label={t("skills.filter.placeholder")}
+                        className="bg-card border shadow-sm text-foreground"
+                      >
                         <SelectValue
                           placeholder={t("skills.filter.placeholder")}
                           className="text-left"
@@ -455,6 +510,7 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
                     <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                     <Input
                       type="text"
+                      aria-label={t("skillsPage.discover.skillsShAria")}
                       placeholder={t("skills.skillssh.searchPlaceholder")}
                       value={skillsShInput}
                       onChange={(e) => setSkillsShInput(e.target.value)}
@@ -483,6 +539,32 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
               )}
             </div>
 
+            {effectiveSource === "repos" &&
+              skills.length > 0 &&
+              (loadError || failureMessage) && (
+                <Notice
+                  tone="warning"
+                  title={
+                    loadError
+                      ? t("skillsPage.discover.loadFailed")
+                      : failureMessage
+                  }
+                  actions={
+                    <Button
+                      variant="neutral"
+                      size="compact"
+                      disabled={fetchingDiscoverable}
+                      onClick={reload}
+                    >
+                      {t("common.retry")}
+                    </Button>
+                  }
+                >
+                  {loadError
+                    ? loadError.description
+                    : t("skillsPage.repoFail.discoverBody")}
+                </Notice>
+              )}
             {/* 内容区域 */}
             {effectiveSource === "repos" ? (
               /* ===== 仓库模式 ===== */
@@ -493,11 +575,26 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
               ) : skills.length === 0 ? (
                 <div className="flex flex-col items-center justify-center h-64 text-center">
                   <p className="text-lg font-medium text-foreground">
-                    {t("skills.empty")}
+                    {loadError || failureMessage
+                      ? t("skillsPage.discover.loadFailed")
+                      : repos.length === 0
+                        ? t("skills.repo.empty")
+                        : t("skillsPage.discover.noneRead")}
                   </p>
                   <p className="mt-2 text-sm text-muted-foreground">
-                    {t("skills.emptyDescription")}
+                    {loadError
+                      ? loadError.description
+                      : failureMessage ||
+                        (repos.length > 0 &&
+                          t("skillsPage.discover.noneReadBody", {
+                            count: repos.filter((repo) => repo.enabled).length,
+                          }))}
                   </p>
+                  {(repos.length > 0 || loadError || failureMessage) && (
+                    <Button variant="neutral" size="sm" onClick={reload}>
+                      {t("common.retry")}
+                    </Button>
+                  )}
                   <Button
                     variant="link"
                     onClick={() => setRepoManagerOpen(true)}
@@ -522,7 +619,6 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
                       key={skill.key}
                       skill={skill}
                       onInstall={handleInstall}
-                      onUninstall={handleUninstall}
                     />
                   ))}
                 </div>
@@ -530,6 +626,21 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
             ) : (
               /* ===== skills.sh 模式 ===== */
               <>
+                {skillsShError && !fetchingSkillsSh && (
+                  <Notice
+                    tone="warning"
+                    title={t("skills.skillssh.error")}
+                    actions={
+                      <Button
+                        variant="neutral"
+                        size="sm"
+                        onClick={refreshSkillsSh}
+                      >
+                        {t("common.retry")}
+                      </Button>
+                    }
+                  />
+                )}
                 {searchingSkillsSh ? (
                   <div className="flex items-center justify-center h-64">
                     <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
@@ -544,7 +655,8 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
                       {t("skills.skillssh.searchPlaceholder")}
                     </p>
                   </div>
-                ) : accumulatedResults.length === 0 ? (
+                ) : accumulatedResults.length === 0 &&
+                  skillsShError ? null : accumulatedResults.length === 0 ? (
                   <div className="flex flex-col items-center justify-center h-48 text-center">
                     <p className="text-lg font-medium text-foreground">
                       {t("skills.skillssh.noResults", {
@@ -555,21 +667,14 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
                 ) : (
                   <>
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                      {accumulatedResults.map((skill) => {
-                        const installed = isSkillsShInstalled(skill);
-                        return (
-                          <SkillCard
-                            key={skill.key}
-                            skill={{
-                              ...toDiscoverableSkill(skill),
-                              installed,
-                            }}
-                            installs={skill.installs}
-                            onInstall={handleInstall}
-                            onUninstall={handleUninstall}
-                          />
-                        );
-                      })}
+                      {accumulatedResults.map((skill) => (
+                        <SkillCard
+                          key={skill.key}
+                          skill={withStatus({ ...skill, description: "" })}
+                          installs={skill.installs}
+                          onInstall={handleInstall}
+                        />
+                      ))}
                     </div>
 
                     {/* 加载更多 + 底部信息 */}
@@ -604,11 +709,13 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
 
         {/* 仓库管理面板 */}
         {repoManagerOpen && (
-          <RepoManagerPanel
+          <RepoManager
             repos={repos}
             skills={skills}
-            onAdd={handleAddRepo}
-            onRemove={handleRemoveRepo}
+            failures={repoFailures}
+            onAdd={addRepo}
+            onRemove={removeRepo}
+            onToggle={setRepoEnabled}
             onClose={() => setRepoManagerOpen(false)}
           />
         )}

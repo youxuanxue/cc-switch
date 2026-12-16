@@ -72,7 +72,7 @@ impl CodegPruneResult {
     }
 }
 
-pub fn candidate_codeg_db_paths(home: &Path) -> Vec<PathBuf> {
+fn candidate_codeg_db_paths(home: &Path) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
     if let Ok(dir) = std::env::var("CODEG_DATA_DIR") {
         let trimmed = dir.trim();
@@ -107,37 +107,43 @@ pub fn candidate_codeg_db_paths(home: &Path) -> Vec<PathBuf> {
     );
 
     let mut seen = HashSet::new();
-    paths
-        .into_iter()
-        .filter(|path| path.is_file() && seen.insert(normalize_path_key(path)))
-        .collect()
+    let mut found = Vec::new();
+    for path in paths {
+        if path
+            .try_exists()
+            .map_err(|e| format!("Cannot check Codeg database: {e}"))?
+            && seen.insert(normalize_path_key(&path))
+        {
+            found.push(path);
+        }
+    }
+    Ok(found)
 }
 
-pub fn load_default_codeg_sidebar_snapshot() -> CodegSidebarSnapshot {
+pub fn load_default_codeg_sidebar_snapshot() -> Result<CodegSidebarSnapshot, String> {
     load_codeg_sidebar_snapshot_for_home(&get_home_dir())
 }
 
-pub fn load_codeg_sidebar_snapshot_for_home(home: &Path) -> CodegSidebarSnapshot {
+pub fn load_codeg_sidebar_snapshot_for_home(home: &Path) -> Result<CodegSidebarSnapshot, String> {
     let mut combined = CodegSidebarSnapshot::default();
-    for db_path in candidate_codeg_db_paths(home) {
-        if let Ok(snapshot) = load_codeg_sidebar_snapshot_from_db(&db_path) {
-            for path in snapshot.open_folder_paths {
-                combined
-                    .open_folder_keys_lower
-                    .insert(path.to_string_lossy().to_ascii_lowercase());
-                combined.open_folder_paths.insert(path);
-            }
-            for path in snapshot.closed_folder_paths {
-                let lower = path.to_string_lossy().to_ascii_lowercase();
-                if !combined.open_folder_keys_lower.contains(&lower) {
-                    combined.closed_folder_keys_lower.insert(lower);
-                    combined.closed_folder_paths.insert(path);
-                }
-            }
+    for db_path in candidate_codeg_db_paths(home)? {
+        let snapshot = load_codeg_sidebar_snapshot_from_db(&db_path)?;
+        for path in snapshot.open_folder_paths {
             combined
-                .protected_session_ids
-                .extend(snapshot.protected_session_ids);
+                .open_folder_keys_lower
+                .insert(path.to_string_lossy().to_ascii_lowercase());
+            combined.open_folder_paths.insert(path);
         }
+        for path in snapshot.closed_folder_paths {
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            if !combined.open_folder_keys_lower.contains(&lower) {
+                combined.closed_folder_keys_lower.insert(lower);
+                combined.closed_folder_paths.insert(path);
+            }
+        }
+        combined
+            .protected_session_ids
+            .extend(snapshot.protected_session_ids);
     }
     let open_paths = combined.open_folder_paths.clone();
     let open_lower = combined.open_folder_keys_lower.clone();
@@ -148,30 +154,34 @@ pub fn load_codeg_sidebar_snapshot_for_home(home: &Path) -> CodegSidebarSnapshot
     combined
         .closed_folder_keys_lower
         .retain(|key| !combined.open_folder_keys_lower.contains(key));
-    combined
+    Ok(combined)
 }
 
 pub fn load_codeg_sidebar_snapshot_from_db(db_path: &Path) -> Result<CodegSidebarSnapshot, String> {
-    if !db_path.is_file() {
+    if !db_path
+        .try_exists()
+        .map_err(|e| format!("Cannot check Codeg database: {e}"))?
+    {
         return Ok(CodegSidebarSnapshot::default());
     }
     let conn = open_readonly(db_path)?;
     let mut snapshot = CodegSidebarSnapshot::default();
 
-    if table_exists(&conn, "folder") {
+    if table_exists(&conn, "folder")? {
         let mut stmt = conn
             .prepare("SELECT path, is_open, deleted_at FROM folder")
             .map_err(|err| format!("Failed to query Codeg folder table: {err}"))?;
         let rows = stmt
             .query_map([], |row| {
                 let path: String = row.get(0)?;
-                let is_open: bool = row.get::<_, i64>(1).unwrap_or(0) != 0;
-                let deleted_at: Option<String> = row.get(2).ok().flatten();
+                let is_open: bool = row.get::<_, i64>(1)? != 0;
+                let deleted_at: Option<String> = row.get(2)?;
                 Ok((path, is_open, deleted_at))
             })
             .map_err(|err| format!("Failed to read Codeg folder rows: {err}"))?;
 
-        for row in rows.flatten() {
+        for row in rows {
+            let row = row.map_err(|e| format!("Cannot read Codeg row: {e}"))?;
             let (raw_path, is_open, deleted_at) = row;
             let trimmed = raw_path.trim();
             if trimmed.is_empty() {
@@ -201,10 +211,10 @@ pub fn load_codeg_sidebar_snapshot_from_db(db_path: &Path) -> Result<CodegSideba
             .retain(|key| !snapshot.open_folder_keys_lower.contains(key));
     }
 
-    let opened_tab_ids = read_opened_conversation_ids(&conn);
+    let opened_tab_ids = read_opened_conversation_ids(&conn)?;
 
-    if table_exists(&conn, "conversation") {
-        let query = if table_exists(&conn, "folder") {
+    if table_exists(&conn, "conversation")? {
+        let query = if table_exists(&conn, "folder")? {
             "SELECT c.id, c.external_id, c.status, c.pinned_at, c.deleted_at,
                     COALESCE(f.is_open, 0), f.deleted_at, COALESCE(f.kind, 'regular')
              FROM conversation c
@@ -221,17 +231,13 @@ pub fn load_codeg_sidebar_snapshot_from_db(db_path: &Path) -> Result<CodegSideba
         let rows = stmt
             .query_map([], |row| {
                 let id: i64 = row.get(0)?;
-                let external_id: Option<String> = row.get(1).ok().flatten();
-                let status: Option<String> = row.get(2).ok().flatten();
-                let pinned_at: Option<String> = row.get(3).ok().flatten();
-                let deleted_at: Option<String> = row.get(4).ok().flatten();
-                let folder_open: bool = row.get::<_, i64>(5).unwrap_or(0) != 0;
-                let folder_deleted_at: Option<String> = row.get(6).ok().flatten();
-                let folder_kind: String = row
-                    .get::<_, Option<String>>(7)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "regular".to_string());
+                let external_id: Option<String> = row.get(1)?;
+                let status: Option<String> = row.get(2)?;
+                let pinned_at: Option<String> = row.get(3)?;
+                let deleted_at: Option<String> = row.get(4)?;
+                let folder_open: bool = row.get::<_, i64>(5)? != 0;
+                let folder_deleted_at: Option<String> = row.get(6)?;
+                let folder_kind: String = row.get(7)?;
                 Ok((
                     id,
                     external_id,
@@ -245,7 +251,8 @@ pub fn load_codeg_sidebar_snapshot_from_db(db_path: &Path) -> Result<CodegSideba
             })
             .map_err(|err| format!("Failed to read Codeg conversation rows: {err}"))?;
 
-        for row in rows.flatten() {
+        for row in rows {
+            let row = row.map_err(|e| format!("Cannot read Codeg row: {e}"))?;
             let (
                 id,
                 external_id,
@@ -297,26 +304,29 @@ pub fn prune_non_sidebar_codeg_state() -> Result<CodegPruneResult, String> {
 
 pub fn prune_non_sidebar_codeg_state_for_home(home: &Path) -> Result<CodegPruneResult, String> {
     let mut total = CodegPruneResult::default();
-    for db_path in candidate_codeg_db_paths(home) {
+    for db_path in candidate_codeg_db_paths(home)? {
         total.merge(prune_non_sidebar_codeg_state_in(&db_path)?);
     }
     Ok(total)
 }
 
 pub fn prune_non_sidebar_codeg_state_in(db_path: &Path) -> Result<CodegPruneResult, String> {
-    if !db_path.is_file() {
+    if !db_path
+        .try_exists()
+        .map_err(|e| format!("Cannot check Codeg database: {e}"))?
+    {
         return Ok(CodegPruneResult::default());
     }
     let conn = open_readwrite(db_path)?;
-    if !table_exists(&conn, "folder") {
+    if !table_exists(&conn, "folder")? {
         return Ok(CodegPruneResult::default());
     }
 
-    let opened_tab_ids = read_opened_conversation_ids(&conn);
+    let opened_tab_ids = read_opened_conversation_ids(&conn)?;
     let credentials = read_codeg_web_credentials(&conn);
 
     let mut candidate_conversations: Vec<i64> = Vec::new();
-    if table_exists(&conn, "conversation") {
+    if table_exists(&conn, "conversation")? {
         let mut stmt = conn
             .prepare(
                 "SELECT c.id, c.status, c.pinned_at,
@@ -329,16 +339,12 @@ pub fn prune_non_sidebar_codeg_state_in(db_path: &Path) -> Result<CodegPruneResu
         let rows = stmt
             .query_map([], |row| {
                 let id: i64 = row.get(0)?;
-                let status: Option<String> = row.get(1).ok().flatten();
-                let pinned_at: Option<String> = row.get(2).ok().flatten();
-                let folder_id: Option<i64> = row.get(3).ok().flatten();
-                let folder_open: bool = row.get::<_, i64>(4).unwrap_or(0) != 0;
-                let folder_deleted_at: Option<String> = row.get(5).ok().flatten();
-                let folder_kind: String = row
-                    .get::<_, Option<String>>(6)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "regular".to_string());
+                let status: Option<String> = row.get(1)?;
+                let pinned_at: Option<String> = row.get(2)?;
+                let folder_id: Option<i64> = row.get(3)?;
+                let folder_open: bool = row.get::<_, i64>(4)? != 0;
+                let folder_deleted_at: Option<String> = row.get(5)?;
+                let folder_kind: String = row.get(6)?;
                 Ok((
                     id,
                     status,
@@ -351,7 +357,8 @@ pub fn prune_non_sidebar_codeg_state_in(db_path: &Path) -> Result<CodegPruneResu
             })
             .map_err(|err| format!("Failed to read Codeg conversations for prune: {err}"))?;
 
-        for row in rows.flatten() {
+        for row in rows {
+            let row = row.map_err(|e| format!("Cannot read Codeg row: {e}"))?;
             let (id, status, pinned_at, folder_id, folder_open, folder_deleted_at, folder_kind) =
                 row;
             let status_norm = status.as_deref().unwrap_or("").trim().to_ascii_lowercase();
@@ -389,7 +396,8 @@ pub fn prune_non_sidebar_codeg_state_in(db_path: &Path) -> Result<CodegPruneResu
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|err| format!("Failed to read closed Codeg folders: {err}"))?;
-        for row in rows.flatten() {
+        for row in rows {
+            let row = row.map_err(|e| format!("Cannot read Codeg row: {e}"))?;
             candidate_folders.push(row);
         }
     }
@@ -487,33 +495,33 @@ fn open_readwrite(db_path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn table_exists(conn: &Connection, name: &str) -> bool {
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, String> {
     conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         [name],
-        |_| Ok(()),
+        |row| row.get(0),
     )
-    .is_ok()
+    .map_err(|e| format!("Cannot inspect Codeg database: {e}"))
 }
 
-fn read_opened_conversation_ids(conn: &Connection) -> HashSet<i64> {
+fn read_opened_conversation_ids(conn: &Connection) -> Result<HashSet<i64>, String> {
     let mut ids = HashSet::new();
-    if !table_exists(conn, "app_metadata") {
-        return ids;
+    if !table_exists(conn, "app_metadata")? {
+        return Ok(ids);
     }
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT value FROM app_metadata
+    let mut stmt = conn
+        .prepare(
+            "SELECT value FROM app_metadata
          WHERE deleted_at IS NULL AND key LIKE 'opened_conversations:%'",
-    ) else {
-        return ids;
-    };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
-        return ids;
-    };
-    for raw in rows.flatten() {
-        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
+        )
+        .map_err(|e| format!("Cannot inspect Codeg tabs: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("Cannot inspect Codeg tabs: {e}"))?;
+    for row in rows {
+        let raw = row.map_err(|e| format!("Cannot read Codeg tab: {e}"))?;
+        let parsed: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("Cannot parse Codeg tabs: {e}"))?;
         if let Some(active_id) = parsed.get("active_id").and_then(Value::as_i64) {
             ids.insert(active_id);
         }
@@ -525,7 +533,7 @@ fn read_opened_conversation_ids(conn: &Connection) -> HashSet<i64> {
             }
         }
     }
-    ids
+    Ok(ids)
 }
 
 fn read_codeg_web_credentials(conn: &Connection) -> Option<(u16, String)> {
@@ -539,7 +547,7 @@ fn read_codeg_web_credentials(conn: &Connection) -> Option<(u16, String)> {
 
     let mut db_port: Option<u16> = None;
     let mut db_token: Option<String> = None;
-    if table_exists(conn, "app_metadata") {
+    if table_exists(conn, "app_metadata").unwrap_or(false) {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT key, value FROM app_metadata
              WHERE deleted_at IS NULL AND key IN ('web_service_port', 'web_service_token')",
@@ -677,6 +685,26 @@ mod tests {
         assert!(!snapshot.is_session_protected("uuid-completed-1"));
         assert!(!snapshot.is_session_protected("uuid-closed-1"));
         assert!(snapshot.is_session_protected("uuid-pinned-1"));
+    }
+
+    #[test]
+    fn unreadable_sidebar_is_not_an_empty_snapshot_or_permission_to_prune() {
+        let root = tempdir().unwrap();
+        let db_path = root.path().join("codeg.db");
+        let conn = seed_codeg_db(&db_path);
+        conn.execute_batch(
+            "INSERT INTO folder (id,name,path,is_open) VALUES(1,'closed','/tmp/closed',0);
+            INSERT INTO app_metadata (key,value) VALUES ('opened_conversations:1','invalid');",
+        )
+        .unwrap();
+        assert!(load_codeg_sidebar_snapshot_from_db(&db_path).is_err());
+        assert!(prune_non_sidebar_codeg_state_in(&db_path).is_err());
+        let deleted: Option<String> = conn
+            .query_row("SELECT deleted_at FROM folder WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(deleted, None);
     }
 
     #[test]

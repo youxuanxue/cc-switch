@@ -120,7 +120,7 @@ describe("skills core SSOT checker", () => {
     writeFixtureFile(
       root,
       "src/App.tsx",
-      'export function App() { return <div />; }',
+      "export function App() { return <div />; }",
     );
 
     const result = runChecker(root);
