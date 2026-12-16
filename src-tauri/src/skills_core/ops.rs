@@ -161,28 +161,112 @@ pub fn install(db: &Database, names: &[String]) -> Result<(), AppError> {
 
 pub fn uninstall(db: &Database, names: &[String]) -> Result<(), AppError> {
     let _guard = skill_state_write_guard();
-    let mut state = require_open(db)?;
-    let snapshot = snapshot_library(&state)?;
-    let result = (|| {
-        for name in names {
-            let name = sanitize_skill_name(name)?;
-            remove_projections_for_skill(&state, &name)?;
-            if let Ok(dir) = library_skill_dir(&name) {
-                if dir.exists() {
-                    fs::remove_dir_all(&dir).map_err(|e| AppError::io(&dir, e))?;
+    let state = require_open(db)?;
+    let names = names
+        .iter()
+        .map(|name| sanitize_skill_name(name))
+        .collect::<Result<HashSet<_>, _>>()?;
+    let library = library_root()?;
+    let roots = parse_agents(&state.in_use_agents)?
+        .into_iter()
+        .map(|agent| agent.projection_root())
+        .collect::<Result<Vec<_>, _>>()?;
+    for root in &roots {
+        if root.is_symlink() || SkillService::paths_overlap(root, &library) {
+            return Err(AppError::InvalidInput(format!(
+                "投影目录不安全: {}",
+                root.display()
+            )));
+        }
+    }
+    let mut links = Vec::new();
+    // Validate the whole batch before touching even the first projection. A stale
+    // UI selection or a CLI argument is not proof that Core owns a directory.
+    for name in &names {
+        let entry = state
+            .library
+            .iter()
+            .find(|s| s.name == *name)
+            .ok_or_else(|| AppError::InvalidInput(format!("库里没有 {name}")))?;
+        let dir = library.join(name);
+        if library.is_symlink()
+            || dir.is_symlink()
+            || !dir.join("SKILL.md").is_file()
+            || content_hash(&dir)? != entry.content_hash
+        {
+            return Err(AppError::InvalidInput(format!(
+                "技能副本缺失或已变更，拒绝卸载: {name}"
+            )));
+        }
+        for root in &roots {
+            let link = root.join(name);
+            match fs::read_link(&link) {
+                Ok(target) if target == dir => links.push((link, target)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {
+                    return Err(AppError::InvalidInput(format!(
+                        "非受管投影，拒绝卸载: {}",
+                        link.display()
+                    )))
                 }
             }
-            state.library.retain(|s| s.name != name);
         }
-        project_all(&state)?;
-        save_state(db, &state)?;
-        write_marker(&state)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        restore_snapshot(db, snapshot)?;
     }
-    result
+
+    // Stage removals on the same filesystem. Reprojecting the entire library
+    // here would overwrite unrelated links, including during a failed batch.
+    let staging = tempfile::tempdir_in(&library).map_err(|e| AppError::io(&library, e))?;
+    let mut moved = Vec::new();
+    let mut detached = 0;
+    let mut next = state.clone();
+    next.library.retain(|s| !names.contains(&s.name));
+    let result = (|| {
+        for (link, target) in &links {
+            if fs::read_link(link).as_ref().ok() != Some(target) {
+                return Err(AppError::InvalidInput(format!(
+                    "投影已变更: {}",
+                    link.display()
+                )));
+            }
+            remove_dir_symlink(link)?;
+            detached += 1;
+        }
+        for name in names {
+            let dir = library.join(&name);
+            let backup = staging.path().join(name);
+            fs::rename(&dir, &backup).map_err(|e| AppError::io(&dir, e))?;
+            moved.push((dir, backup));
+        }
+        save_state(db, &next)?;
+        write_marker(&next)
+    })();
+    if let Err(error) = result {
+        let backup_root = staging.keep();
+        let mut failures = Vec::new();
+        for (dir, backup) in moved.into_iter().rev() {
+            if let Err(e) = fs::rename(&backup, &dir) {
+                failures.push(format!("{}: {e}", backup.display()));
+            }
+        }
+        for (link, target) in &links[..detached] {
+            if let Err(e) = symlink_dir(target, link) {
+                failures.push(e.to_string());
+            }
+        }
+        if let Err(e) = save_state(db, &state) {
+            failures.push(e.to_string());
+        }
+        if !failures.is_empty() {
+            return Err(AppError::Message(format!(
+                "{error}; 回滚失败，备份保留于 {}: {}",
+                backup_root.display(),
+                failures.join(", ")
+            )));
+        }
+        fs::remove_dir(&backup_root).map_err(|e| AppError::io(&backup_root, e))?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn import_paths(db: &Database, paths: &[PathBuf]) -> Result<(), AppError> {
@@ -796,20 +880,6 @@ fn ensure_real_projection_root(root: &Path) -> Result<(), AppError> {
         }
     }
     fs::create_dir_all(root).map_err(|e| AppError::io(root, e))
-}
-
-fn remove_projections_for_skill(state: &ControlState, name: &str) -> Result<(), AppError> {
-    for token_s in &state.in_use_agents {
-        let token = AgentToken::parse(token_s)?;
-        let dest = token.projection_root()?.join(name);
-        if dest.symlink_metadata().is_ok() {
-            let meta = fs::symlink_metadata(&dest).map_err(|e| AppError::io(&dest, e))?;
-            if meta.file_type().is_symlink() {
-                remove_dir_symlink(&dest)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn apply_catalog_updates(

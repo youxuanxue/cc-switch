@@ -645,6 +645,97 @@ fn catalog_new_entries_do_not_enter_library_on_sync() {
 }
 
 #[test]
+fn uninstall_rejects_unregistered_names_before_mutating_the_batch() {
+    let (_guard, home, state) = setup();
+    let db = &*state.db;
+    write_catalog(&home, &"1".repeat(40), &[("owned", true, "owned")]);
+    skills_core::open(db, &["cursor".into()], &["owned".into()]).unwrap();
+    let root = home.join(".cursor/skills");
+    let foreign = library_dir().join("foreign");
+    write_skill(&foreign, "foreign", "keep");
+    let other = home.join("elsewhere");
+    write_skill(&other, "other", "external");
+    symlink_dir(&other, &root.join("foreign"));
+    let marker = fs::read(marker_path(&home)).unwrap();
+    let before = fs::read(foreign.join("SKILL.md")).unwrap();
+
+    assert!(skills_core::uninstall(db, &["owned".into(), "foreign".into()]).is_err());
+    assert_eq!(fs::read(foreign.join("SKILL.md")).unwrap(), before);
+    assert_per_skill_link(&root.join("foreign"), &other);
+    assert_per_skill_link(&root.join("owned"), &library_dir().join("owned"));
+    assert_eq!(skills_core::doctor(db).unwrap().library[0].name, "owned");
+    assert_eq!(fs::read(marker_path(&home)).unwrap(), marker);
+}
+
+#[test]
+fn uninstall_rejects_retargeted_projections_and_changed_library_content() {
+    let (_guard, home, state) = setup();
+    let db = &*state.db;
+    write_catalog(&home, &"2".repeat(40), &[("demo", true, "original")]);
+    skills_core::open(db, &["claude".into(), "cursor".into()], &["demo".into()]).unwrap();
+    let owned = library_dir().join("demo");
+    let claude = home.join(".claude/skills/demo");
+    let cursor = home.join(".cursor/skills/demo");
+    let previous = home.join("old-link");
+    fs::rename(&cursor, &previous).unwrap();
+    let other = home.join("other");
+    write_skill(&other, "other", "external");
+    symlink_dir(&other, &cursor);
+    let names = ["demo".to_string()];
+    assert!(skills_core::uninstall(db, &names).is_err());
+    assert_per_skill_link(&cursor, &other);
+    assert_per_skill_link(&claude, &owned);
+    fs::rename(&cursor, home.join("user-link")).unwrap();
+    fs::rename(&previous, &cursor).unwrap();
+
+    let original = fs::read(owned.join("SKILL.md")).unwrap();
+    fs::write(owned.join("SKILL.md"), "local edits").unwrap();
+    assert!(skills_core::uninstall(db, &names).is_err());
+    assert_eq!(
+        fs::read_to_string(owned.join("SKILL.md")).unwrap(),
+        "local edits"
+    );
+    assert_per_skill_link(&cursor, &owned);
+    fs::write(owned.join("SKILL.md"), original).unwrap();
+    skills_core::uninstall(db, &names).unwrap();
+    assert!(skills_core::doctor(db).unwrap().library.is_empty());
+    for path in [claude, cursor, owned] {
+        assert_eq!(
+            path.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+    assert_per_skill_link(&home.join("user-link"), &other);
+}
+
+#[test]
+fn uninstall_rolls_back_members_and_links_when_marker_write_fails() {
+    let (_guard, home, state) = setup();
+    let db = &*state.db;
+    write_catalog(
+        &home,
+        &"3".repeat(40),
+        &[("one", true, "first"), ("two", true, "second")],
+    );
+    let names = ["one".to_string(), "two".to_string()];
+    skills_core::open(db, &["cursor".into()], &names).unwrap();
+    let marker = marker_path(&home);
+    fs::rename(&marker, home.join("old-marker")).unwrap();
+    fs::create_dir(&marker).unwrap();
+    assert!(skills_core::uninstall(db, &names).is_err());
+    let report = skills_core::doctor(db).unwrap();
+    for name in &names {
+        assert!(report.library.iter().any(|entry| entry.name == *name));
+        let dir = library_dir().join(name);
+        assert_eq!(
+            fs::read(dir.join("SKILL.md")).unwrap(),
+            fs::read(home.join("catalog").join(name).join("SKILL.md")).unwrap()
+        );
+        assert_per_skill_link(&home.join(".cursor/skills").join(name), &dir);
+    }
+}
+
+#[test]
 fn sync_replaces_existing_projection_symlink() {
     // Windows: replacing a directory symlink with remove_file is Access Denied.
     let (_guard, home, state) = setup();
