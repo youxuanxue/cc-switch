@@ -55,6 +55,7 @@ export interface RecordedInvoke {
 }
 
 export interface TauriIpcHarnessOptions {
+  worktrees?: { removable: unknown[]; skipped: unknown[] };
   view?: "sessions" | "settings" | "auth" | "providers";
   piProviders?: Record<string, Provider>;
   piCurrentState?: PiCurrentState;
@@ -108,6 +109,7 @@ export async function installTauriIpcHarness(
 ): Promise<void> {
   const groupMode = resolveGroupMode(options);
   const initialState = {
+    worktrees: options.worktrees ?? { removable: [], skipped: [] },
     view: options.view ?? "sessions",
     groupMode,
     lastApp: options.lastApp ?? "claude",
@@ -331,6 +333,16 @@ export async function installTauriIpcHarness(
           return { action: "launched" };
         case "spawn_session_pty":
           return { action: "launched", ptyId: "e2e-session-pty" };
+        case "classify_stale_registered_wts_worktrees":
+          return fixture.worktrees;
+        case "remove_stale_registered_wts_worktrees": {
+          const removed = (rawPayload.targets as unknown[]).length;
+          return {
+            removed,
+            branchesRemoved: rawPayload.deleteBranches ? removed : 0,
+            failed: [],
+          };
+        }
         case "classify_session_live_states":
           if (fixture.liveProbeError) throw new Error(fixture.liveProbeError);
           return (

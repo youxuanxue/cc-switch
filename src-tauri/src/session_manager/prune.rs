@@ -6,9 +6,8 @@ use serde::Serialize;
 use crate::config::get_home_dir;
 
 use super::codeg::{self, CodegPruneResult};
-use super::providers::utils::remove_dir_if_present;
+use super::providers::utils::remove_empty_dir;
 use super::providers::{claude, codex, cursor, gemini, grokbuild};
-use super::wts::{self, WtsWorktreePruneResult};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -20,7 +19,6 @@ pub struct SessionStoragePruneResult {
     pub grok_partitions_removed: u32,
     pub cursor_desktop_workspaces_removed: u32,
     pub cursor_desktop_workspaces_retained: u32,
-    pub wts_worktrees: WtsWorktreePruneResult,
     pub codeg: CodegPruneResult,
 }
 
@@ -32,7 +30,6 @@ impl SessionStoragePruneResult {
             + self.gemini_partitions_removed
             + self.grok_partitions_removed
             + self.cursor_desktop_workspaces_removed
-            + self.wts_worktrees.total_removed()
             + self.codeg.total_removed()
     }
 }
@@ -45,8 +42,7 @@ pub struct CursorDesktopWorkspacePruneResult {
 
 pub fn prune_session_storage() -> Result<SessionStoragePruneResult, String> {
     let desktop = prune_orphan_cursor_desktop_workspaces()?;
-    let wts = wts::prune_stale_wts_worktrees_in(&wts::default_codes_dir())?;
-    let codeg = codeg::prune_non_sidebar_codeg_state().unwrap_or_default();
+    let codeg = codeg::prune_non_sidebar_codeg_state()?;
     Ok(SessionStoragePruneResult {
         cursor: cursor::prune_empty_agent_cli_buckets()?,
         claude_partitions_removed: claude::prune_empty_partitions()?,
@@ -55,7 +51,6 @@ pub fn prune_session_storage() -> Result<SessionStoragePruneResult, String> {
         grok_partitions_removed: grokbuild::prune_empty_partitions()?,
         cursor_desktop_workspaces_removed: desktop.removed,
         cursor_desktop_workspaces_retained: desktop.retained,
-        wts_worktrees: wts,
         codeg,
     })
 }
@@ -97,8 +92,10 @@ fn prune_orphan_cursor_desktop_workspaces_in(
         match decode_cursor_desktop_workspace_path(home, encoded) {
             Some(path) if path.is_dir() => result.retained += 1,
             _ => {
-                if remove_dir_if_present(&workspace_dir, "Cursor Desktop workspace metadata")? {
+                if remove_empty_dir(&workspace_dir, "Cursor Desktop workspace metadata")? {
                     result.removed += 1;
+                } else {
+                    result.retained += 1;
                 }
             }
         }

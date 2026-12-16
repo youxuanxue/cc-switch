@@ -307,12 +307,6 @@ export const handlers = [
       grokPartitionsRemoved: 0,
       cursorDesktopWorkspacesRemoved: 0,
       cursorDesktopWorkspacesRetained: 0,
-      wtsWorktrees: {
-        removed: 0,
-        gitRemoved: 0,
-        retained: 0,
-        skippedDirty: 0,
-      },
     }),
   ),
 

@@ -67,13 +67,6 @@ export interface CursorPruneResult {
   scannableChatsRetained: number;
 }
 
-export interface WtsWorktreePruneResult {
-  removed: number;
-  gitRemoved: number;
-  retained: number;
-  skippedDirty: number;
-}
-
 export interface CodegPruneResult {
   conversationsRemoved: number;
   foldersRemoved: number;
@@ -87,11 +80,11 @@ export interface SessionStoragePruneResult {
   grokPartitionsRemoved: number;
   cursorDesktopWorkspacesRemoved: number;
   cursorDesktopWorkspacesRetained: number;
-  wtsWorktrees: WtsWorktreePruneResult;
   codeg?: CodegPruneResult;
 }
 
 export interface WtsRegisteredWorktreeAssessment {
+  head: string;
   path: string;
   repoPath: string;
   slug: string;
@@ -110,6 +103,7 @@ export interface ClassifyStaleRegisteredWtsResult {
 
 export interface RemoveStaleRegisteredWtsResult {
   removed: number;
+  branchesRemoved: number;
   failed: Array<{ path: string; error: string }>;
 }
 
@@ -210,9 +204,23 @@ export const sessionsApi = {
   },
 
   async removeStaleRegisteredWtsWorktrees(
-    paths: string[],
+    items: WtsRegisteredWorktreeAssessment[],
+    deleteBranches: boolean,
+    onProgress: (done: number) => void,
   ): Promise<RemoveStaleRegisteredWtsResult> {
-    return await invoke("remove_stale_registered_wts_worktrees", { paths });
+    const progress = new Channel<number>();
+    progress.onmessage = onProgress;
+    const targets = items.map(({ path, repoPath, branch, head }) => ({
+      path,
+      repoPath,
+      branch,
+      head,
+    }));
+    return await invoke("remove_stale_registered_wts_worktrees", {
+      targets,
+      deleteBranches,
+      progress,
+    });
   },
 
   /**

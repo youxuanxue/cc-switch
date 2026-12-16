@@ -414,24 +414,6 @@ pub fn path_basename(value: &str) -> Option<String> {
     Some(last.to_string())
 }
 
-pub fn is_not_found(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound
-}
-
-pub fn remove_dir_if_present(path: &Path, label: &str) -> Result<bool, String> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(true),
-        Err(error) if is_not_found(&error) => Ok(false),
-        Err(error) => Err(format!(
-            "Failed to remove {label} {}: {error}",
-            path.display()
-        )),
-    }
-}
-
 /// Remove empty directories under `root`, deepest first. Never removes `root` itself.
 pub fn remove_empty_dirs_under(root: &Path, label: &str) -> Result<u32, String> {
     if !root.is_dir() {
@@ -450,16 +432,36 @@ pub fn remove_empty_dirs_under(root: &Path, label: &str) -> Result<u32, String> 
         if !dir.is_dir() {
             continue;
         }
-        if fs::read_dir(&dir)
-            .map_err(|error| format!("Failed to read {}: {error}", dir.display()))?
-            .next()
-            .is_none()
-            && remove_dir_if_present(&dir, label)?
-        {
+        if remove_empty_dir(&dir, label)? {
             removed += 1;
         }
     }
     Ok(removed)
+}
+
+pub fn remove_empty_dir(path: &Path, label: &str) -> Result<bool, String> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(format!("Failed to remove {label} {}: {e}", path.display())),
+    }
+}
+
+#[test]
+fn empty_cleanup_preserves_unknown_files() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("project");
+    fs::create_dir_all(folder.join("empty")).unwrap();
+    fs::write(folder.join("notes.md"), "keep").unwrap();
+    assert_eq!(remove_empty_dirs_under(root.path(), "test").unwrap(), 1);
+    assert_eq!(fs::read_to_string(folder.join("notes.md")).unwrap(), "keep");
 }
 
 fn collect_dirs(path: &Path, dirs: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -491,33 +493,6 @@ fn collect_dirs(path: &Path, dirs: &mut Vec<PathBuf>) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-pub fn dir_has_files_with_extension(path: &Path, extension: &str) -> Result<bool, String> {
-    if !path.is_dir() {
-        return Ok(false);
-    }
-    for entry in fs::read_dir(path)
-        .map_err(|error| format!("Failed to read directory {}: {error}", path.display()))?
-    {
-        let entry = entry.map_err(|error| {
-            format!(
-                "Failed to read directory entry under {}: {error}",
-                path.display()
-            )
-        })?;
-        let entry_path = entry.path();
-        if entry_path.is_dir() {
-            if dir_has_files_with_extension(&entry_path, extension)? {
-                return Ok(true);
-            }
-            continue;
-        }
-        if entry_path.extension().and_then(|value| value.to_str()) == Some(extension) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(test)]

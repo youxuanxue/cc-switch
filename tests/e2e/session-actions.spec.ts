@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { readdirSync } from "node:fs";
 import { getRecordedInvokes, installTauriIpcHarness } from "./tauriIpcHarness";
 
 const cleanupSessions = ["Idle", "Live"].map((title) => ({
@@ -9,6 +11,143 @@ const cleanupSessions = ["Idle", "Live"].map((title) => ({
   sourcePath: `/tmp/${title}.jsonl`,
   lastActiveAt: Date.now(),
 }));
+
+test("cleanup scopes the whole batch to the selected Git repository", async ({
+  page,
+}) => {
+  const repoPath = "/work/sub2api";
+  const worktrees = {
+    removable: ["-wt-a", "-task-21", "-main-a"].map((suffix) => ({
+      path: repoPath + suffix,
+      repoPath,
+      head: "abc",
+      branch: `chore/${suffix}`,
+    })),
+    skipped: [
+      {
+        path: "/work/other-wt-a",
+        repoPath: "/work/other",
+        skipReason: "dirty",
+      },
+    ],
+  };
+  await installTauriIpcHarness(page, {
+    lastApp: "codex",
+    sessions: [{ ...cleanupSessions[0], projectDir: "/work/sub2api-task-21" }],
+    worktrees,
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "清理", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("combobox")).toHaveValue(repoPath);
+  await expect(dialog).toContainText("已合并的工作目录 3");
+  await expect(dialog).not.toContainText("有本地改动");
+  await dialog.getByRole("button", { name: "确认清理" }).click();
+  await expect(dialog).toContainText("3 个工作目录、3 个本地分支");
+  const calls = await getRecordedInvokes(page);
+  const batches = calls.filter(
+    (c) => c.command === "remove_stale_registered_wts_worktrees",
+  );
+  expect(batches).toHaveLength(1);
+  expect(batches[0].payload.targets).toEqual(worktrees.removable);
+  expect(calls.some((c) => c.command === "prune_session_storage")).toBe(false);
+});
+
+test("cleanup requires an explicit scope when multiple repositories are visible", async ({
+  page,
+}) => {
+  await installTauriIpcHarness(page, {
+    sessions: [],
+    worktrees: {
+      skipped: [],
+      removable: ["one", "two"].map((name) => ({
+        path: `/work/${name}-wt-a`,
+        repoPath: `/work/${name}`,
+        head: "abc",
+        branch: "chore/a",
+      })),
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "清理", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("combobox")).toHaveValue("?");
+  await expect(dialog.getByRole("button", { name: "确认清理" })).toBeDisabled();
+  await dialog.getByRole("combobox").selectOption("/work/two");
+  await dialog.getByRole("checkbox", { name: /对应的本地分支/ }).uncheck();
+  await dialog.getByRole("button", { name: "确认清理" }).click();
+  await expect(dialog).toContainText("1 个工作目录、0 个本地分支");
+  const batch = (await getRecordedInvokes(page)).find(
+    (c) => c.command === "remove_stale_registered_wts_worktrees",
+  );
+  expect(batch?.payload.targets).toEqual([
+    {
+      path: "/work/two-wt-a",
+      repoPath: "/work/two",
+      head: "abc",
+      branch: "chore/a",
+    },
+  ]);
+});
+
+test("local sub2api cleanup preview matches Finder", async ({ page }) => {
+  test.skip(
+    !process.env.CC_SWITCH_SUB2API_PREVIEW,
+    "Requires local sub2api worktrees",
+  );
+  test.setTimeout(180000);
+  const stdout = execFileSync(
+    "cargo",
+    [
+      "test",
+      "--manifest-path",
+      "src-tauri/Cargo.toml",
+      "--lib",
+      "preview_local_worktrees",
+      "--",
+      "--ignored",
+      "--nocapture",
+    ],
+    { encoding: "utf8" },
+  );
+  const worktrees = JSON.parse(stdout.split("PREVIEW ")[1].split("\n")[0]);
+  const repoPath = `${process.env.HOME}/Codes/sub2api`;
+  const finder = readdirSync(`${process.env.HOME}/Codes`, {
+    withFileTypes: true,
+  })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith("sub2api-"))
+    .map((entry) => `${process.env.HOME}/Codes/${entry.name}`)
+    .sort();
+  const listed = [...worktrees.skipped, ...worktrees.removable].filter(
+    (i) => i.repoPath === repoPath,
+  );
+  expect(listed.map((i) => i.path).sort()).toEqual(finder);
+  const rows = worktrees.skipped.filter(
+    (i: { repoPath: string }) => i.repoPath === repoPath,
+  );
+  const count = (reason: string) =>
+    rows.filter((i: { skipReason: string }) => i.skipReason === reason).length;
+  await installTauriIpcHarness(page, { sessions: [], worktrees });
+  await page.goto("/");
+  await page.getByRole("button", { name: "清理", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("combobox").selectOption(repoPath);
+  await expect(dialog).toContainText(`保留 ${rows.length} 个工作目录`);
+  await expect(dialog).toContainText(`有本地改动 · ${count("dirty")}`);
+  await expect(dialog).toContainText(
+    `在 Codeg 侧栏打开 · ${count("in_sidebar")}`,
+  );
+  await dialog.getByText(/有本地改动/).click();
+  const firstDirty = rows.find(
+    (item: { skipReason: string }) => item.skipReason === "dirty",
+  );
+  await expect(
+    dialog
+      .getByText(firstDirty.path.split("/").pop(), { exact: false })
+      .first(),
+  ).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "确认清理" })).toBeDisabled();
+});
 
 test(
   "Codex provider override reaches every resume action unchanged",
@@ -115,23 +254,20 @@ test(
     await page.goto("/");
     await page.getByRole("button", { name: /^应用：/ }).click();
     await page.getByRole("menuitemradio", { name: /^全部应用/ }).click();
-    await page.getByRole("button", { name: "清理会话", exact: true }).click();
-    const cleanup = page.getByRole("dialog", { name: "清理会话" });
+    await page.getByRole("button", { name: "清理", exact: true }).click();
+    const cleanup = page.getByRole("dialog", { name: "清理" });
     await cleanup.getByRole("tab", { name: "全部未活跃" }).click();
-    await expect(cleanup).toContainText(
-      "将删除 1 个未活跃会话，跳过 1 个不可删，1 个仍活跃。",
-    );
-    await cleanup.getByRole("button", { name: "继续删除" }).click();
-    const confirmation = page.getByRole("alertdialog");
-    await expect(confirmation).toContainText("Idle");
-    await expect(confirmation).not.toContainText("Live");
+    await expect(cleanup).toContainText("保留 1 个活跃会话、1 个不可删会话");
     expect(
       (await getRecordedInvokes(page)).filter((call) =>
         call.command.startsWith("delete_session"),
       ),
     ).toEqual([]);
-    await confirmation
-      .getByRole("button", { name: "删除会话", exact: true })
+    await cleanup.getByRole("button", { name: "确认清理" }).click();
+    await expect(cleanup).toContainText("已删除 1 个会话");
+    await cleanup
+      .getByRole("button", { name: "关闭", exact: true })
+      .last()
       .click();
     const list = page.getByRole("region", { name: "会话列表" });
     await expect(
@@ -146,9 +282,11 @@ test(
     expect(
       deleted.map((call) => ({
         command: call.command,
-        sessionId: call.payload.sessionId,
+        sessionId: (call.payload.items as Array<{ sessionId: string }>).map(
+          (item) => item.sessionId,
+        ),
       })),
-    ).toEqual([{ command: "delete_session", sessionId: "Idle" }]);
+    ).toEqual([{ command: "delete_sessions", sessionId: ["Idle"] }]);
   },
 );
 
@@ -162,12 +300,12 @@ test(
       liveProbeError: "Live status unavailable",
     });
     await page.goto("/");
-    await page.getByRole("button", { name: "清理会话", exact: true }).click();
-    const cleanup = page.getByRole("dialog", { name: "清理会话" });
+    await page.getByRole("button", { name: "清理", exact: true }).click();
+    const cleanup = page.getByRole("dialog", { name: "清理" });
     await cleanup.getByRole("tab", { name: "全部未活跃" }).click();
     await expect(cleanup).toContainText("Live status unavailable");
     await expect(
-      cleanup.getByRole("button", { name: "继续删除" }),
+      cleanup.getByRole("button", { name: "确认清理" }),
     ).toBeDisabled();
     await cleanup.getByRole("button", { name: "取消", exact: true }).click();
     expect(
@@ -280,13 +418,13 @@ test(
   async ({ page }) => {
     await installTauriIpcHarness(page, { sessions: [] });
     await page.goto("/");
-    await page.getByRole("button", { name: "清理会话", exact: true }).click();
-    const cleanup = page.getByRole("dialog", { name: "清理会话" });
+    await page.getByRole("button", { name: "清理", exact: true }).click();
+    const cleanup = page.getByRole("dialog", { name: "清理" });
     await expect(
-      cleanup.getByRole("button", { name: "清理空会话目录" }),
+      cleanup.getByRole("checkbox", { name: "空目录和失效缓存" }),
     ).toBeEnabled();
     await expect(
-      cleanup.getByRole("button", { name: "清理旧 worktree" }),
+      cleanup.getByRole("button", { name: "确认清理" }),
     ).toBeEnabled();
     await cleanup.getByRole("button", { name: "取消", exact: true }).click();
     expect(
