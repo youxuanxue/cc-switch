@@ -1,75 +1,45 @@
 ---
 name: clash-overlay
 description: >-
-  Use when editing ClashX overlay rules, Cursor/GFW-Gate/Edge proxy groups,
-  subscription merge drift, Clash system-proxy routing, or installing
-  clash-overlay on a new Mac.
+  Use when merging a local Clash/ClashX subscription with custom proxy/rule
+  overlays, checking overlay merge drift, or verifying Clash local proxy routing.
 ---
 
-# Clash overlay
+# Clash Overlay
 
-ClashX 订阅与本机 overlay 的合并 owner。改分流只编辑 `custom/overlay.yaml`，再用
-`scripts/merge_clash_config.py` 写回 merged 配置。不要手改 `~/.config/clash/shadowsocks_*.yaml`。
+将 Clash / ClashX 订阅配置与本机自定义分流规则（`custom/overlay.yaml`）做确定性合并，避免手工修改生成后的订阅配置。
 
-独立仓 `youxuanxue/clash-overlay` 已退役；本目录是唯一源。
-
-## 运行时布局
+## 目录约定（本机运行时）
 
 ```text
-clash-overlay/                 ← 本 skill（git SSOT）
-├── custom/overlay.yaml
-└── scripts/merge_clash_config.py
-
 ~/.config/clash/
-├── custom/  → 本目录 custom/
-├── scripts/ → 本目录 scripts/
-├── subscription/raw.yaml      ← 本机订阅快照，不入库
-└── shadowsocks_*.yaml         ← merge 产物，不入库
+├── custom/overlay.yaml         ← 本机自定义分流与代理组 overlay（不提交私有节点/口令）
+├── subscription/raw.yaml       ← 原始订阅快照（含订阅凭证，严禁入库）
+└── <merged>.yaml               ← merge_clash_config.py 生成产物（不要手改）
 ```
 
-新机器：
+## 常用操作
+
+### 1. 修改分流后重新合并并重载
 
 ```bash
-bash clash-overlay/bootstrap.sh
+python3 <clash-overlay-skill-dir>/scripts/merge_clash_config.py --reload
+python3 <clash-overlay-skill-dir>/scripts/merge_clash_config.py --check
 ```
 
-它会把 `~/.config/clash/{custom,scripts}` 链到本 skill，并安装自动 merge / Edge 健康检查 LaunchAgent。
+脚本默认读取 `CLASH_DIR`（默认 `~/.config/clash`），通过 `--print-output` 可打印合并输出文件名。
 
-## 代理组
-
-| 组 | 用途 |
-|---|---|
-| **Edge-Fingerprint** | TokenKey / Anthropic / OpenAI → Hetzner edge Trojan `:8443`（uk1/uk2/us4/us5）；不稳时可手动切 **Airport** 兜底。口令在本机 `custom/edge-trojan.local.yaml`（gitignore），见 `.example` |
-| **Cursor** | 手动 `select`：默认 DIRECT，可切 GFW-Gate / Edge / Airport |
-| **GFW-Gate** | `Airport → Edge` fallback |
-| **Airport** | 机场入口；流量用尽时切 **REJECT** |
-| **Final** | 手动兜底：Edge / DIRECT / Airport |
-| **Proxy** | 机场节点列表（订阅自带，勿删） |
-
-`cursor.sh` / `cursor.com` 走 **Cursor** 组。默认 DIRECT，菜单里可手动改通道并保持。
-
-## 改规则
-
-只改 `custom/overlay.yaml`，然后：
+### 2. 订阅更新后重新同步并合并
 
 ```bash
-python3 clash-overlay/scripts/merge_clash_config.py --reload
-python3 clash-overlay/scripts/merge_clash_config.py --check
+bash <clash-overlay-skill-dir>/scripts/post-subscription-update.sh
 ```
 
-脚本解析 `CLASH_DIR`（默认 `~/.config/clash`）。若 `custom` / `scripts` 已是指向本 skill 的 symlink，也可跑 `~/.config/clash/scripts/merge_clash_config.py`。
+脚本会定位 `~/.config/clash/` 下最新更新的原始订阅 YAML，复制到 `subscription/raw.yaml` 并调用 `merge_clash_config.py --reload`。
 
-ClashX 更新订阅后：
+### 3. 验证本地代理路由
 
-```bash
-bash clash-overlay/scripts/post-subscription-update.sh
-```
-
-`check-and-merge` LaunchAgent 会在约 5 分钟内自动补 merge。日志：`/tmp/clash-merge-overlay.log`。
-
-## 验证路由
-
-ClashX **未开系统代理**时，多数 App 不走这些规则。验证请显式走本地端口：
+ClashX 未开启系统代理时，多数命令行工具默认不走代理；验证请显式指定本地端口：
 
 ```bash
 curl -x http://127.0.0.1:7890 -o /dev/null -w '%{http_code}\n' https://github.com
@@ -77,13 +47,5 @@ curl -x http://127.0.0.1:7890 -o /dev/null -w '%{http_code}\n' https://github.co
 
 ## 禁止事项
 
-- 不要手改 merge 产物或把 `subscription/raw.yaml` 提交进 git（含机场密码）。
-- 不要再克隆或更新 `~/Codes/clash-overlay`。
-- OpenAI / Anthropic 域名已在 overlay 里指向 **Edge-Fingerprint**；不要再用 `chatgpt0-clash-openai-rules` 另打一条平行规则，除非在查历史残留。
-
-## 相关 skill
-
-- [lightsail-fingerprint-proxy](../lightsail-fingerprint-proxy/SKILL.md) — Edge SOCKS 隧道与出口 IP
-- [chatgpt0-launcher](../chatgpt0-launcher/SKILL.md) — ChatGPT Desktop 走同一条 Edge 链
-
-细节与组说明见 [custom/README.md](custom/README.md)。行为以 `custom/overlay.yaml` 与 `scripts/` 为准。
+- 严禁把 `subscription/raw.yaml`、私人代理节点口令或真实私有 IP 提交进任何 Git 仓库。
+- 严禁手工编辑合并产物；所有自定义分流改动都写入本机 `custom/overlay.yaml` 后重新 merge。

@@ -1,32 +1,43 @@
 ---
 name: host-clean
 description: >-
-  Manage macOS disk boundaries for Go and Cargo build caches (DevCache sparse bundle, Cargo target GC, Go cache boundary). Use when checking disk bounds, diagnosing Go or Cargo cache escapes, or reclaiming Rust/Go build artifacts.
+  Use when isolating Go/Cargo build caches onto a dedicated cache root
+  (e.g. /Volumes/DevCache), checking cache disk usage, or reclaiming stale
+  Go/Cargo build artifacts without touching source repositories.
 ---
 
-# host-clean
+# Host Clean（Go / Cargo 缓存边界）
 
-Keeps Go and Cargo build/module caches inside bounded macOS DevCache storage so heavy Rust/Go workspaces do not fill the root disk.
+将 Go 与 Cargo 的构建缓存统一收口到一个独立缓存根目录（默认优先 `/Volumes/DevCache`，不存在时回退 `~/.cache/dev-boundary`，也可通过 `HOST_CLEAN_CACHE_ROOT` 或 `--root` 指定），并按过期天数安全回收构建产物。
 
-> Note: AI CLI session cleanup is now built directly into CC Switch (`sessions` module) and is no longer part of `host-clean`.
+## 常用命令
 
-## Components
+### 1. 初始化目录并注入环境变量
 
-- **Cargo boundary** (`scripts/cargo-entry.py`, `scripts/cargo_boundary/`): routes `CARGO_TARGET_DIR` / Cargo caches into the bounded DevCache volume, checks admission and layout health, and runs target GC (`gc.py`).
-- **Go boundary** (`scripts/go-shim`, `scripts/go_boundary/`): keeps `GOPATH` / `GOCACHE` / `GOMODCACHE` on the mounted DevCache volume and verifies mount/PATH invariants (`check.py`, `mount.py`, `probe.py`).
-
-## Quick checks
-
-```sh
-# Check Cargo boundary status & disk usage
-python3 scripts/cargo-entry.py --help
-
-# Check Go boundary status
-python3 -m go_boundary.cli check
+```bash
+eval "$(python3 <host-clean-skill-dir>/scripts/host_clean.py env --init)"
 ```
 
-## Safety rules
+导出的环境变量：
+- `GOCACHE` / `GOMODCACHE` / `GOTMPDIR`
+- `GOLANGCI_LINT_CACHE`
+- `CARGO_TARGET_DIR`
 
-- Never delete user source code or uncommitted git worktrees.
-- Read-only status/doctor checks run without modifying host mounts or LaunchAgents.
-- Destructive cache GC or repair actions require explicit confirmation.
+### 2. 查看缓存占用与环境对齐状态
+
+```bash
+python3 <host-clean-skill-dir>/scripts/host_clean.py status --json
+```
+
+### 3. 安全回收过期构建缓存（先 dry-run 再执行）
+
+```bash
+python3 <host-clean-skill-dir>/scripts/host_clean.py clean --days 14 --dry-run
+python3 <host-clean-skill-dir>/scripts/host_clean.py clean --days 14
+```
+
+默认仅清理 `go/build`、`go/tmp`、`golangci-lint`、`cargo/target` 下超过 `--days` 未修改的条目，不动 `GOMODCACHE`（需显式加 `--include-go-mod`），也不触碰任何源码仓库。
+
+## 边界
+
+- 只管理 Go / Cargo 缓存目录，不做后台 LaunchAgent、不做聊天会话清理、不做 Git worktree 自动删除。

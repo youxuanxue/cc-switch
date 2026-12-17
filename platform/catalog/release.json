@@ -11,9 +11,9 @@
         "path": "catalog/clash-overlay",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "9a4d816e7da31fd9968dea2ec1a272b071c55b72eefb477572d25c99b37419b2",
-          "file_count": 7,
-          "size": 25964
+          "digest": "070f47c3d3db6b6c3f635d9e60e647ef87a2cfd403ffda00bc2f1b0655ee2259",
+          "file_count": 4,
+          "size": 17740
         }
       },
       {
@@ -41,9 +41,9 @@
         "path": "catalog/host-clean",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "ad1b583382deb7a56932b8d89541bcb4b2e2ca62fde8e5e1755ce05f3a35f1d6",
-          "file_count": 37,
-          "size": 285231
+          "digest": "9a630ea221091e95b7c2bae813993b89daf322a9bbaa6109443723b2726314d0",
+          "file_count": 2,
+          "size": 9438
         }
       },
       {
@@ -61,9 +61,9 @@
         "path": "catalog/secrets-bundle",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "f9ba91775fde87d140ab3bdb10034518e31045922d6d386e1178c47a832089af",
+          "digest": "3c36c42ce01f69edc1fa0b2a26023203e282deed8345b206503394899b0b7907",
           "file_count": 4,
-          "size": 47217
+          "size": 25250
         }
       },
       {
@@ -91,9 +91,9 @@
         "path": "catalog/xj-review",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "45f1c1fc6bfe49d13ac35e0661951ea981b5b503bcb49f05aa0af22fbf4c976e",
-          "file_count": 6,
-          "size": 91812
+          "digest": "9e2b1889764ab90656fa2c4530d0bdc3b63b01c59352739dc1800ccb60345ab3",
+          "file_count": 2,
+          "size": 10530
         }
       }
     ],
@@ -101,7 +101,7 @@
     "size": 942,
     "skill_count": 9
   },
-  "digest": "9f333fcc53cb07d29686b9f8d67e2248a092b08247af26de6fcd1a387469685e",
+  "digest": "79e56856e1b9087ac34f6c4a77bdbf7d1b4ae0a8725bcfbca2c99d1e52ad88b3",
   "digest_algorithm": "sha256-tree-v1",
   "exclusions": "catalog/exclusions.json",
   "execution_enabled": false,
@@ -111,21 +111,21 @@
     "path": "governance",
     "proof": {
       "algorithm": "sha256-tree-v1",
-      "digest": "35849691ddc91860a95631fc0909d7aaffb5cd48d0a50a06ea4e1212d106efba",
-      "file_count": 15,
-      "size": 77295
+      "digest": "e509fe8f1c721761585341d0cfbff9ed0bbf070e6df82c0eae35425198fe018f",
+      "file_count": 14,
+      "size": 73928
     },
     "version": "2026-12-17-production.2"
   },
   "infra_source_snapshots": [],
-  "proof_file_count": 99,
+  "proof_file_count": 56,
   "proof_scope": {
     "exclude": [
       "catalog/release.json"
     ],
     "root": "platform"
   },
-  "proof_size": 698046,
+  "proof_size": 285292,
   "provenance": "catalog/provenance.json",
   "schema": "platform-release-envelope-v1",
   "version": "2026-12-17-production.2"

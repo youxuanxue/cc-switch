@@ -1719,14 +1719,14 @@ mod tests {
         assert_eq!(report.version, "2026-12-17-production.2");
         assert_eq!(
             report.digest,
-            "9f333fcc53cb07d29686b9f8d67e2248a092b08247af26de6fcd1a387469685e"
+            "79e56856e1b9087ac34f6c4a77bdbf7d1b4ae0a8725bcfbca2c99d1e52ad88b3"
         );
         assert_eq!(report.self_packages, 9);
         assert_eq!(report.git_packages, 0);
         assert_eq!(report.not_offline_verified, 0);
         assert_eq!(report.external_packages_not_read, 0);
         assert_eq!(report.infra_source_snapshots, 0);
-        assert_eq!(report.provenance_files_checked, 93);
+        assert_eq!(report.provenance_files_checked, 50);
         assert!(!report.git_packages_verified);
         assert_eq!(report.license_conclusion, "NOASSERTION");
         assert_eq!(report.distribution_clearance, "not_granted");
@@ -1811,7 +1811,7 @@ mod tests {
     #[test]
     fn deleted_include_and_provenance_resealed_fail_closed() {
         let fixture = RealFixture::new();
-        let destination = "governance/docs/agent-guides/story-design.md";
+        let destination = "governance/docs/agent-guides/high-risk-development.md";
         fs::remove_file(fixture.root.join(destination)).unwrap();
         let path = fixture.root.join(PROVENANCE_PATH);
         let mut provenance: Provenance = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1960,7 +1960,7 @@ mod tests {
             ("--Users-alice-Codes--", "private_home_path_present"),
             ("alice@corp.com", "private_email_present"),
         ];
-        let target_rel = "catalog/host-clean/scripts/cargo-entry.py";
+        let target_rel = "catalog/host-clean/scripts/host_clean.py";
         for (payload, expected_code) in cases {
             let fixture = RealFixture::new();
             let target_path = fixture.root.join(target_rel);

@@ -25,7 +25,6 @@
         "catalog/upstream-merge",
         "catalog/xj-review",
         "governance/docs/agent-guides/high-risk-development.md",
-        "governance/docs/agent-guides/story-design.md",
         "governance/global/CLAUDE.md",
         "governance/rules/product-dev.mdc",
         "governance/rules/test-philosophy.mdc",
@@ -39,7 +38,7 @@
         "governance/scripts/preflight_common.py"
       ],
       "repository": "cc-switch",
-      "revision": "5899f52f567dac438f3308c6bfba50b4ebaa0144"
+      "revision": "88f052ddce90242471d5f3a22d25f649cde8d012"
     }
   ]
 }
