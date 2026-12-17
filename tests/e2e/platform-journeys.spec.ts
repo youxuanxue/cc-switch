@@ -351,7 +351,19 @@ test("project_apply requires no profile and sends no target override", async ({
 }) => {
   const projectPlan: PlatformPlan = {
     ...planA,
+    action: "project.apply",
     plan_digest: "plan-project",
+    governance: {
+      version: "3.0.0",
+      digest: "governance-a",
+      generator_contract: "platform-generator-v1",
+      legacy_gitlink: "a".repeat(40),
+      path: paths.governance,
+    },
+    project: {
+      id: "project-a",
+      path: paths.project,
+    },
     profile: null,
     targets: [],
     target_refs: [],
