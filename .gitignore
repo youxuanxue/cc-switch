@@ -8,6 +8,7 @@ release/
 *.tsbuildinfo
 .npmrc
 CLAUDE.md
+!platform/governance/global/CLAUDE.md
 AGENTS.md
 GEMINI.md
 /.claude
@@ -32,3 +33,5 @@ copilot-api
 .history
 CODEBUDDY.md
 mainWindow.js
+__pycache__/
+*.pyc

@@ -39,9 +39,15 @@ SKILL_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 GIT_REPOSITORY = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$")
 MAX_FILES = 65536
 MAX_TOTAL_BYTES = 4 * 1024**3
-PRIVATE_REDACTION = "redact-private-network-identifiers"
+PRIVATE_REDACTION = "redact-private-identifiers"
 IPV4_PATTERN = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\.?\d)")
 HOME_PATTERN = re.compile(r"/Users/(?!example\b|Shared\b)[A-Za-z0-9._-]+")
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
+EXAMPLE_EMAIL_DOMAINS = re.compile(
+    r"^(?:.+\.)?(?:example\.(?:com|org|net|invalid)|users\.noreply\.github\.com)$|\.(?:example|invalid|test)$")
+LEGACY_GENERATOR_TRANSFORMATIONS = [
+    "remove-legacy-sync-attribution", "remove-legacy-sync-remediation",
+]
 DOCUMENTATION_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
     "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
 
@@ -67,6 +73,9 @@ def check_private_identifiers(root: Path, files: dict[str, dict[str, object]]) -
             require(is_public_safe_ipv4(match.group(0)),
                     f"private network address present: {rel}")
         require(not HOME_PATTERN.search(text), f"personal home path present: {rel}")
+        for match in EMAIL_PATTERN.finditer(text):
+            require(bool(EXAMPLE_EMAIL_DOMAINS.search(match.group(1).lower())),
+                    f"non-example e-mail address present: {rel}")
 
 
 def require(condition: bool, message: str) -> None:
@@ -416,10 +425,10 @@ def verify_provenance(root: Path, files: dict[str, dict[str, object]], provenanc
             git_blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
             require(blob == git_blob, f"provenance Git blob mismatch: {dest}")
         else:
-            require((dest == "governance/scripts/gen_codex_agents.py" and transformations == [
-                "remove-legacy-sync-attribution", "remove-legacy-sync-remediation",
-            ]) or (entry["repository"] == "infra-skills" and
-                   transformations == [PRIVATE_REDACTION]),
+            require(transformations == [PRIVATE_REDACTION] or (
+                dest == "governance/scripts/gen_codex_agents.py" and transformations in (
+                    LEGACY_GENERATOR_TRANSFORMATIONS,
+                    [*LEGACY_GENERATOR_TRANSFORMATIONS, PRIVATE_REDACTION])),
                 f"unapproved provenance transformation: {dest}")
     for (repository, revision), allowed in sources.items():
         for include in allowed["include"]:

@@ -59,13 +59,17 @@ INFRA_EXCLUSIONS = {
     "host-clean/scripts/test_host.py": "legacy-launchagent-writer-tests",
     "clash-overlay/custom/overlay.yaml": "private-network-config",
 }
-# Infra snapshots are published with the public repository.  Private network
-# identifiers (real host addresses and personal home paths) are rewritten to
-# documentation values; the provenance record keeps the original Git blob and
-# declares this single approved transformation.
-PRIVATE_REDACTION = "redact-private-network-identifiers"
+# platform/ is published with the public repository.  Private identifiers (real
+# host addresses, personal home paths, non-example e-mail addresses and the
+# organisation names derived from their domains) are rewritten to documentation
+# values; the provenance record keeps the original Git blob and declares this
+# single approved transformation.
+PRIVATE_REDACTION = "redact-private-identifiers"
 IPV4_PATTERN = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\.?\d)")
 HOME_PATTERN = re.compile(r"/Users/(?!example\b|Shared\b)[A-Za-z0-9._-]+")
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
+EXAMPLE_EMAIL_DOMAINS = re.compile(
+    r"^(?:.+\.)?(?:example\.(?:com|org|net|invalid)|users\.noreply\.github\.com)$|\.(?:example|invalid|test)$")
 DOCUMENTATION_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
     "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
 GOVERNANCE_FILES = (
@@ -449,7 +453,7 @@ def documentation_ipv4(text: str) -> str:
     return f"198.51.100.{octet}"
 
 
-def redact_private_infra(path: str, data: bytes) -> tuple[bytes, list[str]]:
+def redact_private(path: str, data: bytes) -> tuple[bytes, list[str]]:
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -458,9 +462,22 @@ def redact_private_infra(path: str, data: bytes) -> tuple[bytes, list[str]]:
         lambda m: m.group(0) if is_public_safe_ipv4(m.group(0)) else documentation_ipv4(m.group(0)),
         text)
     redacted = HOME_PATTERN.sub("/Users/example", redacted)
+    private_labels = {m.group(1).lower().split(".")[-2] for m in EMAIL_PATTERN.finditer(redacted)
+                      if not EXAMPLE_EMAIL_DOMAINS.search(m.group(1).lower())}
+    redacted = EMAIL_PATTERN.sub(
+        lambda m: m.group(0) if EXAMPLE_EMAIL_DOMAINS.search(m.group(1).lower())
+        else "owner@example.com", redacted)
+    for label in sorted(private_labels):
+        redacted = re.sub(rf"(?i)\b{re.escape(label)}\b", "example", redacted)
     if redacted == text:
         return data, []
     return redacted.encode("utf-8"), [PRIVATE_REDACTION]
+
+
+def transform_governance_public(path: str, data: bytes) -> tuple[bytes, list[str]]:
+    data, legacy = transform_governance(path, data)
+    data, private = redact_private(path, data)
+    return data, legacy + private
 
 
 def prepare_output(output: Path) -> Path:
@@ -553,7 +570,7 @@ def build(skills_path: Path, rules_path: Path, infra_path: Path, output: Path) -
 
         copied, _ = copy_selection(
             skills, "agent-skills", ("skills.yaml", "schemas/skills.schema.json", *SELF_PACKAGES),
-            staging, "catalog/")
+            staging, "catalog/", transform=redact_private)
         records.extend(copied)
         catalog_data = (catalog / "skills.yaml").read_bytes()
         parsed = parse_catalog(catalog_data)
@@ -567,7 +584,7 @@ def build(skills_path: Path, rules_path: Path, infra_path: Path, output: Path) -
             copied, excluded = copy_selection(
                 repo, "infra-skills", packages, staging,
                 f"catalog/source-snapshots/infra-skills/{revision}/", INFRA_EXCLUSIONS,
-                transform=redact_private_infra,
+                transform=redact_private,
             )
             records.extend(copied)
             for item in excluded:
@@ -585,7 +602,7 @@ def build(skills_path: Path, rules_path: Path, infra_path: Path, output: Path) -
                 })
 
         copied, _ = copy_selection(rules, "dev-rules", GOVERNANCE_FILES, staging, "governance/",
-                                   transform=transform_governance)
+                                   transform=transform_governance_public)
         records.extend(copied)
         write_bytes(governance, "templates/preflight.sh", MINIMAL_PREFLIGHT.encode(), 0o755)
         governance_contract = {

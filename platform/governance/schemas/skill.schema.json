@@ -110,7 +110,7 @@
       "required": ["org"],
       "additionalProperties": false,
       "properties": {
-        "org": { "type": "string", "description": "Organization that owns the Skill (e.g. `inspur-cloud`, `external-vendor:foo`)." },
+        "org": { "type": "string", "description": "Organization that owns the Skill (e.g. `example-cloud`, `external-vendor:foo`)." },
         "contact": { "type": "string", "description": "Email / IM contact for Skill ownership questions." }
       }
     },
@@ -162,7 +162,7 @@
       "side_effects": [],
       "audit_required": true,
       "permissions": ["data.search.execute"],
-      "author": { "org": "inspur-cloud", "contact": "zw-brain@inspur.com" },
+      "author": { "org": "example-cloud", "contact": "owner@example.com" },
       "registry_source": "internal",
       "tags": ["data-search", "core"]
     }

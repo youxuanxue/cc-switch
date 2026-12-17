@@ -87,4 +87,4 @@ python3 -I scripts/rehearse-platform.py --skills /path/to/agent-skills --rules /
 
 迁入内容必须由固定 Git 对象和 allowlist 构建，保留 provenance、执行位、NOTICE/许可证结论和多版本来源。未跟踪业务目录、`secrets-bundle`、`gemini0-launcher`、旧同步器、LaunchAgent、token launcher、auto-merge、skill-reflect、设备登记和持久调度不得进入运行时首包。首片测试不得读取或修改真实 HOME、真实项目或真实 LaunchAgent。
 
-`platform/` 随公开仓库发布，不得包含私密数据：个人网络配置（`clash-overlay/custom/overlay.yaml`）按 `private-network-config` 排除；infra 快照中的真实主机地址改写为 RFC 5737 文档地址、个人 HOME 路径改写为 `/Users/example`，provenance 保留原始 Git blob 并只允许声明 `redact-private-network-identifiers` 这一种变换。`check-platform-content.py` 机械拒绝平台内容中出现非文档 IPv4 或个人 HOME 路径。
+`platform/` 随公开仓库发布，不得包含私密数据：个人网络配置（`clash-overlay/custom/overlay.yaml`）按 `private-network-config` 排除；所有来源中的真实主机地址改写为 RFC 5737 文档地址、个人 HOME 路径改写为 `/Users/example`、非示例邮箱改写为 `owner@example.com` 并把其域名派生的组织名改写为 `example`。provenance 保留原始 Git blob，只允许声明 `redact-private-identifiers` 这一种脱敏变换。`check-platform-content.py` 与 Rust 校验机械拒绝非文档 IPv4、个人 HOME 路径和非示例邮箱。

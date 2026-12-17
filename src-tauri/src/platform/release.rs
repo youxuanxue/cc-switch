@@ -51,7 +51,29 @@ const REQUIRED_EXCLUSIONS: [&str; 12] = [
     "legacy-sync-writer",
     "private-network-config",
 ];
-const PRIVATE_REDACTION: &str = "redact-private-network-identifiers";
+const PRIVATE_REDACTION: &str = "redact-private-identifiers";
+const LEGACY_GENERATOR_TRANSFORMATIONS: [&str; 2] = [
+    "remove-legacy-sync-attribution",
+    "remove-legacy-sync-remediation",
+];
+
+/// Only two transformations are approved: private-identifier redaction (any
+/// source; platform/ ships in a public repository) and the legacy generator
+/// rewrite, optionally followed by redaction.
+fn approved_transformation(destination: &str, transformations: &[String]) -> bool {
+    let names: Vec<&str> = transformations.iter().map(String::as_str).collect();
+    if names == [PRIVATE_REDACTION] {
+        return true;
+    }
+    destination == "governance/scripts/gen_codex_agents.py"
+        && (names == LEGACY_GENERATOR_TRANSFORMATIONS
+            || names
+                == [
+                    LEGACY_GENERATOR_TRANSFORMATIONS[0],
+                    LEGACY_GENERATOR_TRANSFORMATIONS[1],
+                    PRIVATE_REDACTION,
+                ])
+}
 const FORBIDDEN_NAMES: &[&str] = &[
     "secrets-bundle",
     "gemini0-launcher",
@@ -812,16 +834,7 @@ fn verify_provenance(
                     ));
                 }
             }
-            Some(transformations)
-                if record.destination == "governance/scripts/gen_codex_agents.py"
-                    && transformations
-                        == &[
-                            "remove-legacy-sync-attribution".to_string(),
-                            "remove-legacy-sync-remediation".to_string(),
-                        ] => {}
-            Some(transformations)
-                if record.repository == "infra-skills"
-                    && transformations == &[PRIVATE_REDACTION.to_string()] => {}
+            Some(transformations) if approved_transformation(&record.destination, transformations) => {}
             Some(_) => {
                 return Err(error(
                     ReleaseErrorKind::Identity,
@@ -1612,7 +1625,7 @@ mod tests {
         assert_eq!(report.version, "2026-12-16-production.1");
         assert_eq!(
             report.digest,
-            "78779645adedbd99272fcf250ded3bdc9b3e00f70c9dbb7afddabe1895daf539"
+            "1524f907bd8d29a2cd4d69abc2c17b41e966c9cb0c243a62c5de2a772898661f"
         );
         assert_eq!(report.self_packages, 4);
         assert_eq!(report.git_packages, 36);

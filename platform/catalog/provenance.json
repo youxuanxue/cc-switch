@@ -85,7 +85,7 @@
       "source_mode": "100644",
       "source_path": "antigravity0-launcher/SKILL.md",
       "transformations": [
-        "redact-private-network-identifiers"
+        "redact-private-identifiers"
       ]
     },
     {
@@ -100,7 +100,7 @@
       "source_mode": "100755",
       "source_path": "antigravity0-launcher/scripts/agy0",
       "transformations": [
-        "redact-private-network-identifiers"
+        "redact-private-identifiers"
       ]
     },
     {
@@ -175,7 +175,7 @@
       "source_mode": "100644",
       "source_path": "cc0-claude0-launcher/SKILL.md",
       "transformations": [
-        "redact-private-network-identifiers"
+        "redact-private-identifiers"
       ]
     },
     {
@@ -310,7 +310,7 @@
       "source_mode": "100644",
       "source_path": "chatgpt0-launcher/SKILL.md",
       "transformations": [
-        "redact-private-network-identifiers"
+        "redact-private-identifiers"
       ]
     },
     {
@@ -493,7 +493,7 @@
       "source_mode": "100644",
       "source_path": "lightsail-fingerprint-proxy/SKILL.md",
       "transformations": [
-        "redact-private-network-identifiers"
+        "redact-private-identifiers"
       ]
     },
     {
@@ -508,7 +508,7 @@
       "source_mode": "100755",
       "source_path": "lightsail-fingerprint-proxy/scripts/lightsail-oh1-socks",
       "transformations": [
-        "redact-private-network-identifiers"
+        "redact-private-identifiers"
       ]
     },
     {
@@ -523,7 +523,7 @@
       "source_mode": "100755",
       "source_path": "lightsail-fingerprint-proxy/scripts/lightsail-oh3-socks",
       "transformations": [
-        "redact-private-network-identifiers"
+        "redact-private-identifiers"
       ]
     },
     {
@@ -538,7 +538,7 @@
       "source_mode": "100755",
       "source_path": "lightsail-fingerprint-proxy/scripts/lightsail-or1-socks",
       "transformations": [
-        "redact-private-network-identifiers"
+        "redact-private-identifiers"
       ]
     },
     {
@@ -553,7 +553,7 @@
       "source_mode": "100755",
       "source_path": "lightsail-fingerprint-proxy/scripts/lightsail-or2-socks",
       "transformations": [
-        "redact-private-network-identifiers"
+        "redact-private-identifiers"
       ]
     },
     {
@@ -1180,7 +1180,7 @@
       "source_mode": "100755",
       "source_path": "host-clean/scripts/session_cleanup.py",
       "transformations": [
-        "redact-private-network-identifiers"
+        "redact-private-identifiers"
       ]
     },
     {
@@ -1766,10 +1766,13 @@
       "license": "NOASSERTION",
       "repository": "dev-rules",
       "revision": "2a653460a02c23a3be652c9418db1cd5a3bb0e50",
-      "sha256": "0f695575f5ec361e85923baccf9af5ea48f3d2e80f138d5988ae4c0882e75aa9",
+      "sha256": "6d2c0786aec10019248e147dbf8abc7a309e932a696e7fd0c7eb3e19807755af",
       "size": 7222,
       "source_mode": "100644",
-      "source_path": "schemas/skill.schema.json"
+      "source_path": "schemas/skill.schema.json",
+      "transformations": [
+        "redact-private-identifiers"
+      ]
     },
     {
       "destination": "governance/scripts/_schema_lite.py",
