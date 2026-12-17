@@ -10,16 +10,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::device::{
-    create_private_dir_all, random_token, sha256_hex, write_private_atomic, DeviceError,
-};
+#[cfg(any(test, feature = "test-hooks"))]
+use super::device::{create_private_dir_all, write_private_atomic};
+use super::device::{random_token, sha256_hex, DeviceError};
 use super::transaction::LockSet;
 
 pub const DEV_RULES_HOME_WRITER: &str = "dev-rules-home-skills";
@@ -39,9 +39,31 @@ pub const FIXED_WRITER_IDS: [&str; 6] = [
 
 const LAUNCH_AGENT_LABEL: &str = "local.dev-rules.sync";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const VERIFY_STOPPED_TIMEOUT: Duration = Duration::from_secs(2);
+const VERIFY_STOPPED_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_CHALLENGE_AGE: Duration = Duration::from_secs(300);
 const MAX_COMMAND_OUTPUT: usize = 4 * 1024 * 1024;
 const SKILL_REFLECT_HOOKS: [&str; 2] = ["skill-reflect.sh", "skill-reflect-worker.sh"];
+
+/// Scopes legacy writer discovery and quiescence to the resources touched by an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyScope {
+    /// All 6 legacy writers (doctor / full host check).
+    All,
+    /// Writers that touch HOME skills, agent projections, or the CC Switch DB.
+    ProfileRestore,
+    /// Writers that can write into a project directory.
+    ProjectApply,
+}
+
+impl LegacyScope {
+    fn writer_ids(self) -> &'static [&'static str] {
+        match self {
+            Self::All | Self::ProfileRestore => &FIXED_WRITER_IDS,
+            Self::ProjectApply => &[DEV_RULES_HOME_WRITER],
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriterInstance {
@@ -121,11 +143,12 @@ pub enum LegacyCommand {
     LaunchctlBootout,
     ProcessList,
     TerminateProcess { pid: u32 },
+    TerminateProcessGroup { pgid: u32 },
 }
 
 impl LegacyCommand {
     /// Exact argv used by [`SystemRunner`]. The only dynamic value is a numeric
-    /// PID from an already validated process identity; no shell is involved.
+    /// PID/PGID from an already validated process identity; no shell is involved.
     pub fn argv(&self) -> Result<Vec<String>, LegacyError> {
         match self {
             Self::LaunchctlPrint | Self::LaunchctlBootout => {
@@ -150,7 +173,7 @@ impl LegacyCommand {
                     Ok(vec![
                         "/bin/ps".into(),
                         "-axo".into(),
-                        "pid=,lstart=,args=".into(),
+                        "pid=,ppid=,pgid=,stat=,lstart=,args=".into(),
                     ])
                 }
                 #[cfg(not(unix))]
@@ -165,6 +188,19 @@ impl LegacyCommand {
                         return Err(LegacyError::UnknownWriter);
                     }
                     Ok(vec!["/bin/kill".into(), "-TERM".into(), pid.to_string()])
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(LegacyError::UnsupportedPlatform)
+                }
+            }
+            Self::TerminateProcessGroup { pgid } => {
+                #[cfg(unix)]
+                {
+                    if *pgid <= 1 {
+                        return Err(LegacyError::UnknownWriter);
+                    }
+                    Ok(vec!["/bin/kill".into(), "-TERM".into(), format!("-{pgid}")])
                 }
                 #[cfg(not(unix))]
                 {
@@ -346,6 +382,12 @@ pub trait LegacyWriterAdapter: Send + Sync {
 
     fn discover(&self, device_root: &Path) -> Result<Vec<WriterInstance>, LegacyError>;
 
+    /// Read-only check run before consuming a grant or opening an operation.
+    /// Adapters with no reviewed quiesce contract return `AdapterBlocked` here.
+    fn preflight_quiesce(&self, _instance: &WriterInstance) -> Result<(), LegacyError> {
+        Ok(())
+    }
+
     fn quiesce(
         &self,
         device_root: &Path,
@@ -464,21 +506,21 @@ impl LegacyWriterRegistry {
         app_config: &Path,
         runner: Arc<dyn LegacyCommandRunner>,
     ) -> Self {
-        let dev_rules = home.join("Codes/dev-rules");
         let lock_path = device_root.join("locks/platform.lock");
         let mut adapters: BTreeMap<&'static str, Box<dyn LegacyWriterAdapter>> = BTreeMap::new();
         adapters.insert(
             DEV_RULES_HOME_WRITER,
             Box::new(DevRulesProcessAdapter {
-                dev_rules: dev_rules.clone(),
+                home: home.to_path_buf(),
                 runner: Arc::clone(&runner),
+                verify_timeout: VERIFY_STOPPED_TIMEOUT,
+                quiesced: Mutex::new(BTreeMap::new()),
             }),
         );
         adapters.insert(
             DEV_RULES_LAUNCH_AGENT_WRITER,
             Box::new(DevRulesLaunchAgentAdapter {
                 home: home.to_path_buf(),
-                dev_rules,
                 runner: Arc::clone(&runner),
             }),
         );
@@ -486,7 +528,6 @@ impl LegacyWriterRegistry {
             CLAUDE_HOOKS_WRITER,
             Box::new(ClaudeHooksAdapter {
                 home: home.to_path_buf(),
-                dev_rules: home.join("Codes/dev-rules"),
                 runner: Arc::clone(&runner),
             }),
         );
@@ -518,8 +559,9 @@ impl LegacyWriterRegistry {
         }
     }
 
-    /// Explicit isolated controller fixture. It never discovers host processes,
-    /// reads HOME, or touches a real LaunchAgent.
+    /// Explicit isolated controller fixture. Only compiled for tests and the
+    /// `test-hooks` feature so production binaries cannot use `auto-ack`.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn fixture(device_root: &Path) -> Self {
         let mut adapters: BTreeMap<&'static str, Box<dyn LegacyWriterAdapter>> = BTreeMap::new();
         for writer_id in FIXED_WRITER_IDS {
@@ -532,27 +574,20 @@ impl LegacyWriterRegistry {
     }
 
     pub fn discover(&self) -> Result<Vec<WriterInstance>, LegacyError> {
+        self.discover_for(LegacyScope::All)
+    }
+
+    pub fn discover_for(&self, scope: LegacyScope) -> Result<Vec<WriterInstance>, LegacyError> {
         self.validate_registry()?;
-        let fixture_index = self.device_root.join("writers.json");
-        if fixture_index.exists() {
-            let bytes = fs::read(&fixture_index)?;
-            let ids: Vec<String> =
-                serde_json::from_slice(&bytes).map_err(|_| LegacyError::InvalidFixture)?;
-            for id in ids {
-                if !FIXED_WRITER_IDS.contains(&id.as_str()) {
-                    return Err(LegacyError::UnknownWriter);
-                }
-            }
-        }
         let mut discovered = Vec::new();
         let mut instances = BTreeSet::new();
-        for writer_id in FIXED_WRITER_IDS {
+        for writer_id in scope.writer_ids() {
             let adapter = self
                 .adapters
                 .get(writer_id)
                 .ok_or(LegacyError::InvalidRegistry)?;
             for instance in adapter.discover(&self.device_root)? {
-                if instance.writer_id != writer_id
+                if instance.writer_id != *writer_id
                     || instance.instance_id.is_empty()
                     || !instances.insert((instance.writer_id.clone(), instance.instance_id.clone()))
                 {
@@ -564,11 +599,33 @@ impl LegacyWriterRegistry {
         Ok(discovered)
     }
 
+    /// Read-only preflight scoped to the resources touched by an action.
+    /// Fails closed before consuming a grant or opening an operation if any
+    /// relevant discovered writer has no reviewed quiesce contract.
+    pub fn preflight(&self, scope: LegacyScope) -> Result<Vec<WriterInstance>, LegacyError> {
+        let discovered = self.discover_for(scope)?;
+        for instance in &discovered {
+            self.adapters
+                .get(instance.writer_id.as_str())
+                .ok_or(LegacyError::UnknownWriter)?
+                .preflight_quiesce(instance)?;
+        }
+        Ok(discovered)
+    }
+
     /// Discover every writer first, request quiescence for every instance, then
     /// require fresh stopped evidence for every challenge. Partial success is
     /// never returned as proof and this type has no automatic resume operation.
     pub fn discover_quiesce_verify(&self, locks: &LockSet) -> Result<QuiescedWriters, LegacyError> {
-        let discovered = self.discover()?;
+        self.discover_quiesce_verify_for(LegacyScope::All, locks)
+    }
+
+    pub fn discover_quiesce_verify_for(
+        &self,
+        scope: LegacyScope,
+        locks: &LockSet,
+    ) -> Result<QuiescedWriters, LegacyError> {
+        let discovered = self.preflight(scope)?;
         let challenges: Vec<_> = discovered.iter().map(QuiesceChallenge::new).collect();
         for (instance, challenge) in discovered.iter().zip(&challenges) {
             self.adapters
@@ -618,44 +675,212 @@ fn validate_instance(
     challenge.validate(instance)
 }
 
-#[derive(Debug, Clone)]
-struct ProcessRecord {
-    pid: u32,
-    instance_id: String,
+fn validate_dev_rules_candidate(path: &Path) -> Result<PathBuf, LegacyError> {
+    if !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || path.parent().is_none()
+    {
+        return Err(LegacyError::UnknownWriter);
+    }
+    Ok(path.to_path_buf())
 }
 
-fn run_process_list(runner: &dyn LegacyCommandRunner) -> Result<String, LegacyError> {
-    let output = runner.run(&RunnerRequest::new(LegacyCommand::ProcessList))?;
-    output.require_success()?;
-    String::from_utf8(output.stdout).map_err(|_| LegacyError::InvalidFixture)
+fn launch_agent_plist_path(home: &Path) -> PathBuf {
+    home.join("Library/LaunchAgents")
+        .join(format!("{LAUNCH_AGENT_LABEL}.plist"))
 }
 
-fn dev_rules_sync_processes(
-    runner: &dyn LegacyCommandRunner,
-    dev_rules: &Path,
-) -> Result<Vec<ProcessRecord>, LegacyError> {
-    let listing = run_process_list(runner)?;
-    let script = dev_rules
+/// Parse and validate `local.dev-rules.sync.plist`, returning the verified
+/// `DEV_RULES_HOME` checkout path recorded by the LaunchAgent itself.
+fn dev_rules_from_launch_agent(home: &Path) -> Result<Option<PathBuf>, LegacyError> {
+    let path = launch_agent_plist_path(home);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    validate_owned_file(&path)?;
+    let value = plist::Value::from_reader_xml(io::Cursor::new(fs::read(path)?))
+        .map_err(|_| LegacyError::InvalidFixture)?;
+    let dictionary = value.as_dictionary().ok_or(LegacyError::InvalidFixture)?;
+    if dictionary.get("Label").and_then(plist::Value::as_string) != Some(LAUNCH_AGENT_LABEL) {
+        return Err(LegacyError::UnknownWriter);
+    }
+    let arguments = dictionary
+        .get("ProgramArguments")
+        .and_then(plist::Value::as_array)
+        .ok_or(LegacyError::InvalidFixture)?
+        .iter()
+        .map(|value| {
+            value
+                .as_string()
+                .map(str::to_owned)
+                .ok_or(LegacyError::InvalidFixture)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let environment = dictionary
+        .get("EnvironmentVariables")
+        .and_then(plist::Value::as_dictionary)
+        .ok_or(LegacyError::InvalidFixture)?;
+    let home_str = home.to_str().ok_or(LegacyError::InvalidFixture)?;
+    if environment.get("HOME").and_then(plist::Value::as_string) != Some(home_str) {
+        return Err(LegacyError::UnknownWriter);
+    }
+    let dev_rules_str = environment
+        .get("DEV_RULES_HOME")
+        .and_then(plist::Value::as_string)
+        .ok_or(LegacyError::UnknownWriter)?;
+    let dev_rules = validate_dev_rules_candidate(Path::new(dev_rules_str))?;
+    let expected_script = dev_rules
         .join("sync.sh")
         .to_str()
         .ok_or(LegacyError::InvalidFixture)?
         .to_owned();
-    let mut records = Vec::new();
+    if arguments
+        != vec![
+            "/bin/bash".to_owned(),
+            "-lc".to_owned(),
+            format!("{expected_script} --pull"),
+        ]
+    {
+        return Err(LegacyError::UnknownWriter);
+    }
+    Ok(Some(dev_rules))
+}
+
+/// Extract the dev-rules checkout path from `~/.claude/hooks/skill-reflect*.sh`
+/// symlink targets (`<dev_rules>/global/hooks/<name>`).
+fn dev_rules_from_hook_links(home: &Path) -> Result<Option<PathBuf>, LegacyError> {
+    let mut discovered: Option<PathBuf> = None;
+    for name in SKILL_REFLECT_HOOKS {
+        let path = home.join(".claude/hooks").join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = fs::read_link(&path)?;
+                let suffix = Path::new("global/hooks").join(name);
+                if !target.is_absolute()
+                    || target
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir))
+                    || !target.ends_with(&suffix)
+                {
+                    return Err(LegacyError::ThirdPartyWriter);
+                }
+                let root = target
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .ok_or(LegacyError::ThirdPartyWriter)?;
+                let candidate = validate_dev_rules_candidate(root)?;
+                if let Some(existing) = &discovered {
+                    if existing != &candidate {
+                        return Err(LegacyError::ThirdPartyWriter);
+                    }
+                } else {
+                    discovered = Some(candidate);
+                }
+            }
+            Ok(_) => return Err(LegacyError::ThirdPartyWriter),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(discovered)
+}
+
+/// Discover the dev-rules checkout path from the evidence recorded by the legacy
+/// writers themselves (LaunchAgent plist and Claude hook symlinks), with no
+/// hard-coded `$HOME/Codes/dev-rules` assumption.
+fn discover_dev_rules_root(home: &Path) -> Result<Option<PathBuf>, LegacyError> {
+    let from_plist = dev_rules_from_launch_agent(home)?;
+    let from_hooks = dev_rules_from_hook_links(home)?;
+    match (from_plist, from_hooks) {
+        (Some(a), Some(b)) if a != b => Err(LegacyError::ThirdPartyWriter),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProcessEntry {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    start: String,
+    command: String,
+}
+
+#[derive(Debug, Clone)]
+struct ProcessRecord {
+    pid: u32,
+    pgid: u32,
+    start: String,
+    instance_id: String,
+}
+
+#[derive(Debug, Clone)]
+enum QuiescedProcessTarget {
+    ProcessGroup(u32),
+    Pids(Vec<(u32, String)>),
+}
+
+fn run_process_list(runner: &dyn LegacyCommandRunner) -> Result<Vec<ProcessEntry>, LegacyError> {
+    let output = runner.run(&RunnerRequest::new(LegacyCommand::ProcessList))?;
+    output.require_success()?;
+    let listing = String::from_utf8(output.stdout).map_err(|_| LegacyError::InvalidFixture)?;
+    let mut entries = Vec::new();
     for line in listing.lines().filter(|line| !line.trim().is_empty()) {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() < 7 {
+        if fields.len() < 10 {
             return Err(LegacyError::InvalidFixture);
         }
         let pid: u32 = fields[0].parse().map_err(|_| LegacyError::InvalidFixture)?;
-        if pid <= 1 {
+        let ppid: u32 = fields[1].parse().map_err(|_| LegacyError::InvalidFixture)?;
+        let pgid: u32 = fields[2].parse().map_err(|_| LegacyError::InvalidFixture)?;
+        let stat = fields[3];
+        if pid == 0 {
             return Err(LegacyError::InvalidFixture);
         }
-        let start = fields[1..6].join(" ");
-        let command = fields[6..].join(" ");
-        if !command.contains("sync.sh") {
+        // Zombie processes have already exited and cannot execute or write.
+        if stat.starts_with('Z') {
             continue;
         }
-        let args: Vec<&str> = command.split_whitespace().collect();
+        let start = fields[4..9].join(" ");
+        let command = fields[9..].join(" ");
+        entries.push(ProcessEntry {
+            pid,
+            ppid,
+            pgid,
+            start,
+            command,
+        });
+    }
+    Ok(entries)
+}
+
+fn filter_dev_rules_sync_processes(
+    entries: &[ProcessEntry],
+    dev_rules: Option<&Path>,
+) -> Result<Vec<ProcessRecord>, LegacyError> {
+    let script = match dev_rules {
+        Some(path) => Some(
+            path.join("sync.sh")
+                .to_str()
+                .ok_or(LegacyError::InvalidFixture)?
+                .to_owned(),
+        ),
+        None => None,
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        if entry.pid <= 1 {
+            continue;
+        }
+        if !entry.command.contains("sync.sh") {
+            continue;
+        }
+        let args: Vec<&str> = entry.command.split_whitespace().collect();
         if args.iter().any(|arg| {
             matches!(
                 *arg,
@@ -664,17 +889,20 @@ fn dev_rules_sync_processes(
         }) {
             continue;
         }
-        let known_script = args.iter().any(|arg| *arg == script);
+        let Some(script) = script.as_deref() else {
+            return Err(LegacyError::ThirdPartyWriter);
+        };
+        let known_script = args.contains(&script);
         if !known_script {
             return Err(LegacyError::ThirdPartyWriter);
         }
-        let direct = args.first() == Some(&script.as_str());
+        let direct = args.first() == Some(&script);
         let bash = matches!(args.first(), Some(&"/bin/bash") | Some(&"/usr/bin/bash"));
         let writer_args = if direct {
             &args[1..]
-        } else if bash && args.get(1) == Some(&script.as_str()) {
+        } else if bash && args.get(1) == Some(&script) {
             &args[2..]
-        } else if bash && args.get(1) == Some(&"-lc") && args.get(2) == Some(&script.as_str()) {
+        } else if bash && args.get(1) == Some(&"-lc") && args.get(2) == Some(&script) {
             &args[3..]
         } else {
             return Err(LegacyError::UnknownWriter);
@@ -687,24 +915,57 @@ fn dev_rules_sync_processes(
             _ => false,
         };
         if !valid_writer_args
-            || command
+            || entry
+                .command
                 .split_whitespace()
                 .any(|part| matches!(part, ";" | "&&" | "||" | "|" | "`"))
         {
             return Err(LegacyError::UnknownWriter);
         }
-        let identity = format!("{start}\0{command}");
+        let identity = format!("{}\0{}", entry.start, entry.command);
         records.push(ProcessRecord {
-            pid,
-            instance_id: format!("pid-{pid}-{}", &sha256_hex(identity.as_bytes())[..16]),
+            pid: entry.pid,
+            pgid: entry.pgid,
+            start: entry.start.clone(),
+            instance_id: format!(
+                "pid-{}-{}",
+                entry.pid,
+                &sha256_hex(identity.as_bytes())[..16]
+            ),
         });
     }
     Ok(records)
 }
 
+fn dev_rules_sync_processes(
+    runner: &dyn LegacyCommandRunner,
+    dev_rules: Option<&Path>,
+) -> Result<Vec<ProcessRecord>, LegacyError> {
+    let entries = run_process_list(runner)?;
+    filter_dev_rules_sync_processes(&entries, dev_rules)
+}
+
+fn collect_descendants(entries: &[ProcessEntry], root_pid: u32) -> BTreeSet<u32> {
+    let mut subtree = BTreeSet::from([root_pid]);
+    loop {
+        let mut added = false;
+        for entry in entries {
+            if subtree.contains(&entry.ppid) && subtree.insert(entry.pid) {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    subtree
+}
+
 struct DevRulesProcessAdapter {
-    dev_rules: PathBuf,
+    home: PathBuf,
     runner: Arc<dyn LegacyCommandRunner>,
+    verify_timeout: Duration,
+    quiesced: Mutex<BTreeMap<String, QuiescedProcessTarget>>,
 }
 
 impl DevRulesProcessAdapter {
@@ -722,10 +983,11 @@ impl LegacyWriterAdapter for DevRulesProcessAdapter {
     }
 
     fn discover(&self, _device_root: &Path) -> Result<Vec<WriterInstance>, LegacyError> {
+        let dev_rules = discover_dev_rules_root(&self.home)?;
         #[cfg(unix)]
         {
             Ok(
-                dev_rules_sync_processes(self.runner.as_ref(), &self.dev_rules)?
+                dev_rules_sync_processes(self.runner.as_ref(), dev_rules.as_deref())?
                     .iter()
                     .map(Self::instance)
                     .collect(),
@@ -733,7 +995,10 @@ impl LegacyWriterAdapter for DevRulesProcessAdapter {
         }
         #[cfg(not(unix))]
         {
-            if self.dev_rules.join("sync.sh").exists() {
+            if dev_rules
+                .as_ref()
+                .is_some_and(|dir| dir.join("sync.sh").exists())
+            {
                 Err(LegacyError::UnsupportedPlatform)
             } else {
                 Ok(Vec::new())
@@ -749,20 +1014,58 @@ impl LegacyWriterAdapter for DevRulesProcessAdapter {
         _locks: &LockSet,
     ) -> Result<(), LegacyError> {
         validate_instance(self.writer_id(), instance, challenge)?;
-        let current = dev_rules_sync_processes(self.runner.as_ref(), &self.dev_rules)?;
-        if current
+        let dev_rules = discover_dev_rules_root(&self.home)?;
+        let entries = run_process_list(self.runner.as_ref())?;
+        let current = filter_dev_rules_sync_processes(&entries, dev_rules.as_deref())?;
+        if let Some(record) = current
             .iter()
-            .any(|record| record.instance_id == instance.instance_id)
+            .find(|record| record.instance_id == instance.instance_id)
         {
-            let record = current
-                .iter()
-                .find(|record| record.instance_id == instance.instance_id)
-                .ok_or(LegacyError::NotStopped)?;
-            self.runner
-                .run(&RunnerRequest::new(LegacyCommand::TerminateProcess {
-                    pid: record.pid,
-                }))?
-                .require_success()?;
+            let subtree = collect_descendants(&entries, record.pid);
+            let self_pid = std::process::id();
+            let group_owned_by_instance = record.pgid == record.pid
+                && record.pgid > 1
+                && record.pgid != self_pid
+                && entries
+                    .iter()
+                    .filter(|entry| entry.pgid == record.pgid)
+                    .all(|entry| subtree.contains(&entry.pid) && entry.pid != self_pid);
+            if group_owned_by_instance {
+                self.quiesced
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        instance.instance_id.clone(),
+                        QuiescedProcessTarget::ProcessGroup(record.pgid),
+                    );
+                self.runner
+                    .run(&RunnerRequest::new(LegacyCommand::TerminateProcessGroup {
+                        pgid: record.pgid,
+                    }))?
+                    .require_success()?;
+            } else {
+                let mut targets = Vec::new();
+                for entry in &entries {
+                    if subtree.contains(&entry.pid) && entry.pid > 1 && entry.pid != self_pid {
+                        targets.push((entry.pid, entry.start.clone()));
+                    }
+                }
+                if targets.is_empty() {
+                    targets.push((record.pid, record.start.clone()));
+                }
+                self.quiesced
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        instance.instance_id.clone(),
+                        QuiescedProcessTarget::Pids(targets.clone()),
+                    );
+                for (pid, _) in targets {
+                    self.runner
+                        .run(&RunnerRequest::new(LegacyCommand::TerminateProcess { pid }))?
+                        .require_success()?;
+                }
+            }
         } else if current.iter().any(|record| {
             record
                 .instance_id
@@ -783,26 +1086,47 @@ impl LegacyWriterAdapter for DevRulesProcessAdapter {
         _locks: &LockSet,
     ) -> Result<StoppedEvidence, LegacyError> {
         validate_instance(self.writer_id(), instance, challenge)?;
-        let current = dev_rules_sync_processes(self.runner.as_ref(), &self.dev_rules)?;
-        if current.is_empty() {
-            Ok(StoppedEvidence::new(challenge))
-        } else {
-            Err(LegacyError::NotStopped)
+        let dev_rules = discover_dev_rules_root(&self.home)?;
+        let target = self
+            .quiesced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&instance.instance_id)
+            .cloned();
+        let deadline = Instant::now() + self.verify_timeout;
+        loop {
+            let entries = run_process_list(self.runner.as_ref())?;
+            let sync_alive =
+                !filter_dev_rules_sync_processes(&entries, dev_rules.as_deref())?.is_empty();
+            let target_alive = match &target {
+                Some(QuiescedProcessTarget::ProcessGroup(pgid)) => {
+                    entries.iter().any(|entry| entry.pgid == *pgid)
+                }
+                Some(QuiescedProcessTarget::Pids(pids)) => entries.iter().any(|entry| {
+                    pids.iter()
+                        .any(|(pid, start)| entry.pid == *pid && entry.start == *start)
+                }),
+                None => false,
+            };
+            if !sync_alive && !target_alive {
+                return Ok(StoppedEvidence::new(challenge));
+            }
+            if Instant::now() >= deadline {
+                return Err(LegacyError::NotStopped);
+            }
+            std::thread::sleep(VERIFY_STOPPED_POLL_INTERVAL);
         }
     }
 }
 
 struct DevRulesLaunchAgentAdapter {
     home: PathBuf,
-    dev_rules: PathBuf,
     runner: Arc<dyn LegacyCommandRunner>,
 }
 
 impl DevRulesLaunchAgentAdapter {
     fn plist_path(&self) -> PathBuf {
-        self.home
-            .join("Library/LaunchAgents")
-            .join(format!("{LAUNCH_AGENT_LABEL}.plist"))
+        launch_agent_plist_path(&self.home)
     }
 
     fn instance(&self) -> WriterInstance {
@@ -812,57 +1136,8 @@ impl DevRulesLaunchAgentAdapter {
         }
     }
 
-    fn validate_plist(&self) -> Result<(), LegacyError> {
-        let path = self.plist_path();
-        validate_owned_file(&path)?;
-        let value = plist::Value::from_reader_xml(io::Cursor::new(fs::read(path)?))
-            .map_err(|_| LegacyError::InvalidFixture)?;
-        let dictionary = value.as_dictionary().ok_or(LegacyError::InvalidFixture)?;
-        if dictionary.get("Label").and_then(plist::Value::as_string) != Some(LAUNCH_AGENT_LABEL) {
-            return Err(LegacyError::UnknownWriter);
-        }
-        let arguments = dictionary
-            .get("ProgramArguments")
-            .and_then(plist::Value::as_array)
-            .ok_or(LegacyError::InvalidFixture)?
-            .iter()
-            .map(|value| {
-                value
-                    .as_string()
-                    .map(str::to_owned)
-                    .ok_or(LegacyError::InvalidFixture)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let expected_script = self
-            .dev_rules
-            .join("sync.sh")
-            .to_str()
-            .ok_or(LegacyError::InvalidFixture)?
-            .to_owned();
-        if arguments
-            != vec![
-                "/bin/bash".to_owned(),
-                "-lc".to_owned(),
-                format!("{expected_script} --pull"),
-            ]
-        {
-            return Err(LegacyError::UnknownWriter);
-        }
-        let environment = dictionary
-            .get("EnvironmentVariables")
-            .and_then(plist::Value::as_dictionary)
-            .ok_or(LegacyError::InvalidFixture)?;
-        let home = self.home.to_str().ok_or(LegacyError::InvalidFixture)?;
-        let dev_rules = self.dev_rules.to_str().ok_or(LegacyError::InvalidFixture)?;
-        if environment.get("HOME").and_then(plist::Value::as_string) != Some(home)
-            || environment
-                .get("DEV_RULES_HOME")
-                .and_then(plist::Value::as_string)
-                != Some(dev_rules)
-        {
-            return Err(LegacyError::UnknownWriter);
-        }
-        Ok(())
+    fn validate_plist(&self) -> Result<PathBuf, LegacyError> {
+        dev_rules_from_launch_agent(&self.home)?.ok_or(LegacyError::InvalidFixture)
     }
 
     fn print(&self) -> Result<bool, LegacyError> {
@@ -929,14 +1204,14 @@ impl LegacyWriterAdapter for DevRulesLaunchAgentAdapter {
         _locks: &LockSet,
     ) -> Result<StoppedEvidence, LegacyError> {
         validate_instance(self.writer_id(), instance, challenge)?;
-        self.validate_plist()?;
+        let dev_rules = self.validate_plist()?;
         // Fresh launchctl state is independent of the marker and bootout result.
         if self.print()? {
             return Err(LegacyError::NotStopped);
         }
         // launchd can report removal before a child has exited; require a fresh
         // exact process observation too, not a same-name count.
-        if !dev_rules_sync_processes(self.runner.as_ref(), &self.dev_rules)?.is_empty() {
+        if !dev_rules_sync_processes(self.runner.as_ref(), Some(&dev_rules))?.is_empty() {
             return Err(LegacyError::NotStopped);
         }
         Ok(StoppedEvidence::new(challenge))
@@ -952,7 +1227,6 @@ fn launchctl_service_absent(output: &CommandOutput) -> bool {
 
 struct ClaudeHooksAdapter {
     home: PathBuf,
-    dev_rules: PathBuf,
     runner: Arc<dyn LegacyCommandRunner>,
 }
 
@@ -964,17 +1238,20 @@ impl ClaudeHooksAdapter {
         }
     }
 
-    fn hook_is_known(&self, command: &str) -> Result<bool, LegacyError> {
+    fn hook_is_known(&self, dev_rules: Option<&Path>, command: &str) -> Result<bool, LegacyError> {
         if !command.contains("skill-reflect") {
             return Ok(false);
         }
         for name in SKILL_REFLECT_HOOKS {
             let local = self.home.join(".claude/hooks").join(name);
-            let canonical = self.dev_rules.join("global/hooks").join(name);
-            if command.contains(local.to_str().ok_or(LegacyError::InvalidFixture)?)
-                || command.contains(canonical.to_str().ok_or(LegacyError::InvalidFixture)?)
-            {
+            if command.contains(local.to_str().ok_or(LegacyError::InvalidFixture)?) {
                 return Ok(true);
+            }
+            if let Some(dev_rules) = dev_rules {
+                let canonical = dev_rules.join("global/hooks").join(name);
+                if command.contains(canonical.to_str().ok_or(LegacyError::InvalidFixture)?) {
+                    return Ok(true);
+                }
             }
         }
         Err(LegacyError::ThirdPartyWriter)
@@ -987,28 +1264,14 @@ impl LegacyWriterAdapter for ClaudeHooksAdapter {
     }
 
     fn discover(&self, _device_root: &Path) -> Result<Vec<WriterInstance>, LegacyError> {
-        let mut found = false;
-        for name in SKILL_REFLECT_HOOKS {
-            let path = self.home.join(".claude/hooks").join(name);
-            let expected = self.dev_rules.join("global/hooks").join(name);
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    if fs::read_link(&path)? != expected {
-                        return Err(LegacyError::ThirdPartyWriter);
-                    }
-                    found = true;
-                }
-                Ok(_) => return Err(LegacyError::ThirdPartyWriter),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        let dev_rules = discover_dev_rules_root(&self.home)?;
+        let mut found = dev_rules_from_hook_links(&self.home)?.is_some();
         let settings = self.home.join(".claude/settings.json");
         match fs::read(&settings) {
             Ok(bytes) => {
                 validate_owned_file(&settings)?;
                 let text = String::from_utf8(bytes).map_err(|_| LegacyError::InvalidFixture)?;
-                if self.hook_is_known(&text)? {
+                if self.hook_is_known(dev_rules.as_deref(), &text)? {
                     found = true;
                 }
             }
@@ -1017,13 +1280,8 @@ impl LegacyWriterAdapter for ClaudeHooksAdapter {
         }
         #[cfg(unix)]
         {
-            for line in run_process_list(self.runner.as_ref())?.lines() {
-                let command = line
-                    .split_whitespace()
-                    .skip(6)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if self.hook_is_known(&command)? {
+            for entry in run_process_list(self.runner.as_ref())? {
+                if self.hook_is_known(dev_rules.as_deref(), &entry.command)? {
                     found = true;
                 }
             }
@@ -1033,6 +1291,12 @@ impl LegacyWriterAdapter for ClaudeHooksAdapter {
         } else {
             Vec::new()
         })
+    }
+
+    fn preflight_quiesce(&self, _instance: &WriterInstance) -> Result<(), LegacyError> {
+        Err(LegacyError::AdapterBlocked(
+            "Claude skill-reflect hooks have no native pause and independent stopped-check contract",
+        ))
     }
 
     fn quiesce(
@@ -1118,6 +1382,12 @@ impl LegacyWriterAdapter for TwinAdapter {
         } else {
             Vec::new()
         })
+    }
+
+    fn preflight_quiesce(&self, _instance: &WriterInstance) -> Result<(), LegacyError> {
+        Err(LegacyError::AdapterBlocked(
+            "Twin setup/runtime has no reviewed native quiesce and stopped-check operation",
+        ))
     }
 
     fn quiesce(
@@ -1266,6 +1536,7 @@ fn validate_owned_file(path: &Path) -> Result<(), LegacyError> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Debug, Serialize, Deserialize)]
 struct FixtureWriter {
     writer_id: String,
@@ -1276,6 +1547,7 @@ struct FixtureWriter {
     acknowledged_challenge: Option<String>,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Debug, Serialize, Deserialize)]
 struct QuiesceRequest {
     writer_id: String,
@@ -1283,10 +1555,12 @@ struct QuiesceRequest {
     challenge: String,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 struct FixtureAdapter {
     writer_id: &'static str,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl FixtureAdapter {
     fn state_path(root: &Path, writer_id: &str) -> PathBuf {
         root.join(format!("{writer_id}.json"))
@@ -1313,6 +1587,7 @@ impl FixtureAdapter {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl LegacyWriterAdapter for FixtureAdapter {
     fn writer_id(&self) -> &'static str {
         self.writer_id
@@ -1454,6 +1729,17 @@ mod tests {
                     }
                     Ok(CommandOutput::success(Vec::new()))
                 }
+                LegacyCommand::TerminateProcessGroup { pgid } => {
+                    if state.terminate_stops {
+                        state.processes.retain(|line| {
+                            line.split_whitespace()
+                                .nth(2)
+                                .and_then(|value| value.parse::<u32>().ok())
+                                != Some(pgid)
+                        });
+                    }
+                    Ok(CommandOutput::success(Vec::new()))
+                }
             }
         }
     }
@@ -1474,10 +1760,10 @@ mod tests {
         QuiesceChallenge::new(instance)
     }
 
-    fn write_plist(home: &Path) {
+    fn write_plist_at(home: &Path, dev_rules: &Path) {
         let path = home.join("Library/LaunchAgents/local.dev-rules.sync.plist");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let script = home.join("Codes/dev-rules/sync.sh");
+        let script = dev_rules.join("sync.sh");
         let body = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -1487,16 +1773,24 @@ mod tests {
 </dict></plist>"#,
             script.display(),
             home.display(),
-            home.join("Codes/dev-rules").display()
+            dev_rules.display()
         );
         fs::write(path, body).unwrap();
     }
 
-    fn process_line(home: &Path, pid: u32) -> String {
+    fn write_plist(home: &Path) {
+        write_plist_at(home, &home.join("Codes/dev-rules"));
+    }
+
+    fn process_line_at(dev_rules: &Path, pid: u32) -> String {
         format!(
-            "{pid} Tue Dec 16 10:00:00 2026 /bin/bash -lc {}/Codes/dev-rules/sync.sh --pull",
-            home.display()
+            "{pid} 1 {pid} S Tue Dec 16 10:00:00 2026 /bin/bash -lc {}/sync.sh --pull",
+            dev_rules.display()
         )
+    }
+
+    fn process_line(home: &Path, pid: u32) -> String {
+        process_line_at(&home.join("Codes/dev-rules"), pid)
     }
 
     fn write_fixture(
@@ -1618,28 +1912,36 @@ mod tests {
     fn exact_sync_process_is_term_terminated_and_rechecked() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
+        let custom_dev_rules = home.join("workspace/custom-dev-rules");
+        write_plist_at(&home, &custom_dev_rules);
         let runner = Arc::new(MockRunner::default());
         {
             let mut state = runner.state.lock().unwrap();
-            state.processes = vec![process_line(&home, 4242)];
+            state.processes = vec![process_line_at(&custom_dev_rules, 4242)];
             state.terminate_stops = true;
         }
         let registry = registry(root.path(), &home, Arc::clone(&runner));
         let evidence = registry
-            .discover_quiesce_verify(&locks(root.path()))
+            .discover_quiesce_verify_for(LegacyScope::ProjectApply, &locks(root.path()))
             .unwrap()
             .evidence;
         assert_eq!(evidence.len(), 1);
         assert!(runner
             .calls()
-            .contains(&LegacyCommand::TerminateProcess { pid: 4242 }));
+            .contains(&LegacyCommand::TerminateProcessGroup { pgid: 4242 }));
         assert_eq!(
             LegacyCommand::ProcessList.argv().unwrap(),
             vec![
                 "/bin/ps".to_owned(),
                 "-axo".into(),
-                "pid=,lstart=,args=".into()
+                "pid=,ppid=,pgid=,stat=,lstart=,args=".into()
             ]
+        );
+        assert_eq!(
+            LegacyCommand::TerminateProcessGroup { pgid: 4242 }
+                .argv()
+                .unwrap(),
+            vec!["/bin/kill".to_owned(), "-TERM".into(), "-4242".into()]
         );
         assert_eq!(
             LegacyCommand::TerminateProcess { pid: 4242 }
@@ -1661,20 +1963,27 @@ mod tests {
         ));
 
         let runner = Arc::new(MockRunner::default());
-        runner.state.lock().unwrap().processes =
-            vec!["4242 Tue Dec 16 10:00:00 2026 /bin/bash /tmp/other/sync.sh --pull".to_owned()];
+        runner.state.lock().unwrap().processes = vec![
+            "4242 1 4242 S Tue Dec 16 10:00:00 2026 /bin/bash /tmp/other/sync.sh --pull".to_owned(),
+        ];
         assert!(matches!(
             registry(root.path(), &home, runner).discover(),
             Err(LegacyError::ThirdPartyWriter)
         ));
 
+        write_plist(&home);
         let runner = Arc::new(MockRunner::default());
         runner.state.lock().unwrap().processes = vec![process_line(&home, 4242)];
         let registry = registry(root.path(), &home, runner);
-        let instance = registry.discover().unwrap().remove(0);
+        let instance = registry
+            .discover_for(LegacyScope::ProjectApply)
+            .unwrap()
+            .remove(0);
         let adapter = DevRulesProcessAdapter {
-            dev_rules: home.join("Codes/dev-rules"),
+            home: home.clone(),
             runner: Arc::new(MockRunner::default()),
+            verify_timeout: Duration::from_millis(50),
+            quiesced: Mutex::new(BTreeMap::new()),
         };
         let mut stale = challenge(&instance);
         stale.issued_at = SystemTime::now() - MAX_CHALLENGE_AGE - Duration::from_secs(1);
@@ -1847,14 +2156,131 @@ mod tests {
             Err(LegacyError::QuiesceNotAcknowledged)
         ));
 
+        // Production discovery must not read or fail on a stray writers.json file.
         fs::write(
             root.path().join("writers.json"),
             serde_json::to_vec(&vec!["unknown-writer"]).unwrap(),
         )
         .unwrap();
+        let home = root.path().join("home");
+        let prod = registry(root.path(), &home, Arc::new(MockRunner::default()));
+        assert_eq!(prod.discover().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn scoped_preflight_blocks_hooks_for_profile_but_allows_project_apply() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let custom_dev_rules = home.join("alt-location/dev-rules");
+        write_plist_at(&home, &custom_dev_rules);
+        let hook = home.join(".claude/hooks/skill-reflect.sh");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let target = custom_dev_rules.join("global/hooks/skill-reflect.sh");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"fixture").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &hook).unwrap();
+
+        let runner = Arc::new(MockRunner::with_agent());
+        let reg = registry(root.path(), &home, Arc::clone(&runner));
+        // ProfileRestore preflight must fail closed on Claude hooks without issuing bootout.
         assert!(matches!(
-            LegacyWriterRegistry::fixture(root.path()).discover(),
-            Err(LegacyError::UnknownWriter)
+            reg.preflight(LegacyScope::ProfileRestore),
+            Err(LegacyError::AdapterBlocked(_))
         ));
+        assert!(!runner.calls().contains(&LegacyCommand::LaunchctlBootout));
+        // ProjectApply ignores HOME LaunchAgent, Claude hooks, Twin, and cloud snapshots.
+        assert!(reg.preflight(LegacyScope::ProjectApply).unwrap().is_empty());
+        assert!(reg
+            .discover_quiesce_verify_for(LegacyScope::ProjectApply, &locks(root.path()))
+            .unwrap()
+            .evidence
+            .is_empty());
+        assert!(!runner.calls().contains(&LegacyCommand::LaunchctlBootout));
+
+        // Conflicting dev-rules checkout between plist and hook symlink fails closed.
+        #[cfg(unix)]
+        {
+            fs::remove_file(&hook).unwrap();
+            let other_target = home.join("other-checkout/dev-rules/global/hooks/skill-reflect.sh");
+            fs::create_dir_all(other_target.parent().unwrap()).unwrap();
+            fs::write(&other_target, b"other").unwrap();
+            std::os::unix::fs::symlink(&other_target, &hook).unwrap();
+            assert!(matches!(reg.discover(), Err(LegacyError::ThirdPartyWriter)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_sync_process_group_and_writing_child_are_stopped_together() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let dev_rules = home.join("my-checkouts/dev-rules");
+        fs::create_dir_all(&dev_rules).unwrap();
+        write_plist_at(&home, &dev_rules);
+
+        let marker = root.path().join("child-writes.log");
+        let ready = root.path().join("child-ready");
+        let sync_script = dev_rules.join("sync.sh");
+        fs::write(
+            &sync_script,
+            format!(
+                "#!/bin/bash\n\
+                 /bin/sh -c 'touch \"{ready}\"; while true; do echo tick >> \"{marker}\"; sleep 0.05; done' &\n\
+                 wait\n",
+                ready = ready.display(),
+                marker = marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&sync_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = Command::new("/bin/bash");
+        child
+            .arg(&sync_script)
+            .arg("--pull")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            child.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = child.spawn().unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "sync.sh child writer failed to start");
+
+        let runner: Arc<dyn LegacyCommandRunner> = Arc::new(SystemRunner::new(&home));
+        let reg = LegacyWriterRegistry::production_at(
+            root.path(),
+            &home,
+            &home.join(".cc-switch"),
+            runner,
+        );
+        let result =
+            reg.discover_quiesce_verify_for(LegacyScope::ProjectApply, &locks(root.path()));
+        let _ = child.wait();
+        let quiesced = result.unwrap();
+        assert_eq!(quiesced.evidence.len(), 1);
+        assert_eq!(quiesced.evidence[0].writer_id, DEV_RULES_HOME_WRITER);
+
+        // Verify the child writer is truly dead and no longer appending to marker.
+        let size_after_stop = fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(200));
+        let size_later = fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            size_after_stop, size_later,
+            "child writer must not continue writing after process-group stop"
+        );
     }
 }

@@ -14,7 +14,6 @@ export interface PlatformGovernanceRef extends PlatformReleaseRef {
 
 export interface PlatformProjectRef {
   id: string;
-  lock_digest: string;
   path: string;
 }
 
@@ -38,8 +37,8 @@ export type PlatformPlanAction = "profile_restore" | "project_apply";
 
 export interface PlatformPlanRequest {
   release: PlatformReleaseRef;
-  governance: PlatformGovernanceRef;
-  project: PlatformProjectRef;
+  governance: PlatformGovernanceRef | null;
+  project: PlatformProjectRef | null;
   profile: PlatformProfileRef | null;
   targets: string[];
   /** Optional adapter assertions; the normal UI leaves destination resolution to Core. */
@@ -50,12 +49,6 @@ export interface PlatformPlanRequest {
 export interface PlatformTargetRef {
   agent: string;
   path: string;
-}
-
-export interface PlatformConflict {
-  path: string;
-  reason: string;
-  kind?: string;
 }
 
 export interface PlatformWriterEvidence {
@@ -71,7 +64,6 @@ export interface PlatformPlanStep {
   target: string;
   description: string;
   risk: string;
-  reversible: boolean;
 }
 
 export type PlatformRecoveryDirection = "rollback" | "rollforward";
@@ -83,19 +75,18 @@ export interface PlatformRecoveryRef {
 
 export interface PlatformPlan {
   schema: number;
-  action: "cutover" | "recover" | string;
+  action: "profile.restore" | "project.apply" | "recover" | string;
   plan_digest: string;
   device: string;
   prestate_digest: string;
   implementation_digest: string;
   release: PlatformReleaseRef;
-  governance: PlatformGovernanceRef;
-  project: PlatformProjectRef;
+  governance?: PlatformGovernanceRef | null;
+  project?: PlatformProjectRef | null;
+  project_lock_digest?: string | null;
   profile: PlatformProfileRef | null;
   targets: string[];
   target_refs: PlatformTargetRef[];
-  conflicts: PlatformConflict[];
-  writer_evidence: PlatformWriterEvidence[];
   risk_level: string;
   risk_summary: string;
   steps: PlatformPlanStep[];

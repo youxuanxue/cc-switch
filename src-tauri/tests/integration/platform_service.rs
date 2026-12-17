@@ -70,10 +70,8 @@ fn use_home(path: &Path) {
     );
 }
 
-fn make_service(db: &Arc<Database>, home: &Path, mode: LegacyMode) -> PlatformService {
-    let device_root = home.join("platform-device");
-    let device = DeviceIdentity::load_or_create(&device_root).unwrap();
-    PlatformService::new(Arc::clone(db), device_root, device).with_legacy_mode(mode)
+fn make_service(db: &Arc<Database>, home: &Path, _mode: LegacyMode) -> PlatformService {
+    make_production_service(db, home, Arc::new(FixedCommandRunner::new(false, true)))
 }
 
 fn make_production_service(
@@ -139,7 +137,8 @@ impl LegacyCommandRunner for FixedCommandRunner {
                 Ok(CommandOutput::success(Vec::new()))
             }
             LegacyCommand::ProcessList => Ok(CommandOutput::success(Vec::new())),
-            LegacyCommand::TerminateProcess { .. } => Ok(CommandOutput::success(Vec::new())),
+            LegacyCommand::TerminateProcess { .. }
+            | LegacyCommand::TerminateProcessGroup { .. } => Ok(CommandOutput::success(Vec::new())),
         }
     }
 }
@@ -166,7 +165,7 @@ fn production_profile(root: &Path) -> PortableProfile {
     skills_core::open(&db, &["codex".into()], &[]).unwrap();
     skills_core::install(&db, &["spec-pack".into()]).unwrap();
     release_compatible_profile(
-        make_service(&db, &source, LegacyMode::IsolatedFixture)
+        make_service(&db, &source, LegacyMode::Production)
             .export_profile(None)
             .unwrap(),
     )
@@ -204,7 +203,7 @@ fn real_self_profile_a_to_b_and_operation_guards() {
     let db_a = Arc::new(Database::memory().unwrap());
     skills_core::open(&db_a, &["codex".into()], &[]).unwrap();
     skills_core::install(&db_a, &["spec-pack".into()]).unwrap();
-    let service_a = make_service(&db_a, &home_a, LegacyMode::IsolatedFixture);
+    let service_a = make_service(&db_a, &home_a, LegacyMode::Production);
     let profile = release_compatible_profile(service_a.export_profile(None).unwrap());
     assert_eq!(profile.members.len(), 1);
     assert_eq!(profile.members[0].name, "spec-pack");
@@ -222,7 +221,7 @@ fn real_self_profile_a_to_b_and_operation_guards() {
     let home_git = root.join("git-request");
     use_home(&home_git);
     let db_git = Arc::new(Database::memory().unwrap());
-    let service_git = make_service(&db_git, &home_git, LegacyMode::IsolatedFixture);
+    let service_git = make_service(&db_git, &home_git, LegacyMode::Production);
     assert!(matches!(
         service_git.plan(request(&git_profile)),
         Err(ServiceError::PackageUnavailable(name)) if name == "spec-pack"
@@ -255,7 +254,7 @@ fn real_self_profile_a_to_b_and_operation_guards() {
     fs::create_dir_all(foreign.parent().unwrap()).unwrap();
     fs::write(&foreign, b"foreign survivor\n").unwrap();
     let db_b = Arc::new(Database::memory().unwrap());
-    let service_b = make_service(&db_b, &home_b, LegacyMode::IsolatedFixture);
+    let service_b = make_service(&db_b, &home_b, LegacyMode::Production);
     let plan = service_b.plan(request(&profile)).unwrap();
     let device_b = home_b.join("platform-device");
     assert!(!device_b.join("grants").exists());
@@ -321,7 +320,7 @@ fn real_self_profile_a_to_b_and_operation_guards() {
     let home_conflict = root.join("conflict");
     use_home(&home_conflict);
     let db_conflict = Arc::new(Database::memory().unwrap());
-    let conflict_service = make_service(&db_conflict, &home_conflict, LegacyMode::IsolatedFixture);
+    let conflict_service = make_service(&db_conflict, &home_conflict, LegacyMode::Production);
     let occupied = home_conflict.join(".codex/skills/spec-pack/SKILL.md");
     fs::create_dir_all(occupied.parent().unwrap()).unwrap();
     fs::write(&occupied, b"do not overwrite\n").unwrap();
@@ -336,7 +335,7 @@ fn real_self_profile_a_to_b_and_operation_guards() {
     let home_pending = root.join("pending");
     use_home(&home_pending);
     let db_pending = Arc::new(Database::memory().unwrap());
-    let pending_service = make_service(&db_pending, &home_pending, LegacyMode::IsolatedFixture);
+    let pending_service = make_service(&db_pending, &home_pending, LegacyMode::Production);
     let pending_plan = pending_service.plan(request(&profile)).unwrap();
     let blocked_grant = pending_service.approve(&pending_plan).unwrap();
     let pending_device_root = home_pending.join("platform-device");
@@ -486,7 +485,7 @@ fn profile_restore_merges_mixed_workset_and_rolls_back_as_one_batch() {
     let source_db = Arc::new(Database::memory().unwrap());
     skills_core::open(&source_db, &["codex".into()], &[]).unwrap();
     skills_core::install(&source_db, &["spec-pack".into(), "upstream-merge".into()]).unwrap();
-    let source_service = make_service(&source_db, &source_home, LegacyMode::IsolatedFixture);
+    let source_service = make_service(&source_db, &source_home, LegacyMode::Production);
     let profile = release_compatible_profile(source_service.export_profile(None).unwrap());
 
     let home = root.join("target");
@@ -527,7 +526,7 @@ fn profile_restore_merges_mixed_workset_and_rolls_back_as_one_batch() {
     )
     .unwrap();
 
-    let service = make_service(&db, &home, LegacyMode::IsolatedFixture);
+    let service = make_service(&db, &home, LegacyMode::Production);
     let plan = service.plan(request(&profile)).unwrap();
     let grant = service.approve(&plan).unwrap();
     assert_eq!(
@@ -580,7 +579,7 @@ fn profile_restore_merges_mixed_workset_and_rolls_back_as_one_batch() {
     skills_core::open(&rollback_db, &["codex".into()], &[]).unwrap();
     skills_core::install(&rollback_db, &["xj-review".into()]).unwrap();
     import_draft(&rollback_db, &rollback_home, "local-note", "keep draft");
-    let rollback_service = make_service(&rollback_db, &rollback_home, LegacyMode::IsolatedFixture);
+    let rollback_service = make_service(&rollback_db, &rollback_home, LegacyMode::Production);
     let rollback_plan = rollback_service.plan(request(&profile)).unwrap();
     let rollback_grant = rollback_service.approve(&rollback_plan).unwrap();
     let before = machine::capture(&rollback_db, &extract_local_plan(&rollback_plan)).unwrap();
@@ -616,7 +615,7 @@ fn profile_restore_rejects_same_name_identity_dirty_and_foreign_conflicts() {
     skills_core::open(&source_db, &["codex".into()], &[]).unwrap();
     skills_core::install(&source_db, &["spec-pack".into()]).unwrap();
     let profile = release_compatible_profile(
-        make_service(&source_db, &source_home, LegacyMode::IsolatedFixture)
+        make_service(&source_db, &source_home, LegacyMode::Production)
             .export_profile(None)
             .unwrap(),
     );
@@ -644,7 +643,7 @@ fn profile_restore_rejects_same_name_identity_dirty_and_foreign_conflicts() {
             db.set_setting("skills_core_v1", &state.to_string())
                 .unwrap();
         }
-        let service = make_service(&db, &home, LegacyMode::IsolatedFixture);
+        let service = make_service(&db, &home, LegacyMode::Production);
         assert!(matches!(
             service.plan(request(&profile)),
             Err(ServiceError::Core(_))
@@ -666,7 +665,7 @@ fn profile_restore_rejects_same_name_identity_dirty_and_foreign_conflicts() {
     let foreign = home.join(".claude/skills/spec-pack/SKILL.md");
     fs::create_dir_all(foreign.parent().unwrap()).unwrap();
     fs::write(&foreign, b"do not adopt").unwrap();
-    let service = make_service(&db, &home, LegacyMode::IsolatedFixture);
+    let service = make_service(&db, &home, LegacyMode::Production);
     assert!(matches!(
         service.plan(request(&profile)),
         Err(ServiceError::Core(_))
@@ -720,7 +719,7 @@ fn mixed_revision_legacy_ledger_exports_through_frozen_catalog_inputs() {
         catalog("upstream-merge", &second_revision),
         catalog("spec-pack", &first_revision),
     ];
-    let service = make_service(&db, &home, LegacyMode::IsolatedFixture);
+    let service = make_service(&db, &home, LegacyMode::Production);
     let output = root.join("mixed-profile.json");
     let profile = service.export_profile_to(&catalogs, &output).unwrap();
     let written = PortableProfile::from_json(&fs::read_to_string(output).unwrap()).unwrap();
@@ -814,7 +813,7 @@ fn project_apply_rejects_valid_release_swap_with_identical_inventory() {
     copy_tree(&release_root(), &platform);
     let package = platform.join("governance");
     let db = Arc::new(Database::memory().unwrap());
-    let service = make_service(&db, &home, LegacyMode::IsolatedFixture);
+    let service = make_service(&db, &home, LegacyMode::Production);
     let plan = service
         .plan(PlanRequest::ProjectApply {
             project_root: project.clone(),
@@ -898,7 +897,7 @@ fn project_apply_rejects_package_content_changed_after_plan() {
     copy_tree(&release_root(), &platform);
     let package = platform.join("governance");
     let db = Arc::new(Database::memory().unwrap());
-    let service = make_service(&db, &home, LegacyMode::IsolatedFixture);
+    let service = make_service(&db, &home, LegacyMode::Production);
     let plan = service
         .plan(PlanRequest::ProjectApply {
             project_root: project.clone(),
@@ -942,7 +941,7 @@ fn project_apply_binds_relative_approved_root_across_changed_cwd() {
     copy_tree(&release_root(), &root.join("platform"));
     copy_tree(&release_root(), &other.join("platform"));
     let db = Arc::new(Database::memory().unwrap());
-    let service = make_service(&db, &home, LegacyMode::IsolatedFixture);
+    let service = make_service(&db, &home, LegacyMode::Production);
     std::env::set_current_dir(&root).unwrap();
     let plan = service
         .plan(PlanRequest::ProjectApply {
@@ -985,7 +984,7 @@ fn project_noop_apply_rejects_managed_parent_symlink() {
     use_home(&home);
     let (project, package) = project_fixture(&root);
     let db = Arc::new(Database::memory().unwrap());
-    let service = make_service(&db, &home, LegacyMode::IsolatedFixture);
+    let service = make_service(&db, &home, LegacyMode::Production);
     let initial = service
         .plan(PlanRequest::ProjectApply {
             project_root: project.clone(),
@@ -1025,7 +1024,7 @@ fn project_apply_uses_real_generator_noop_doctor_and_verified_rollback() {
     use_home(&home);
     let (project, package) = project_fixture(&root);
     let db = Arc::new(Database::memory().unwrap());
-    let service = make_service(&db, &home, LegacyMode::IsolatedFixture);
+    let service = make_service(&db, &home, LegacyMode::Production);
     let plan = service
         .plan(PlanRequest::ProjectApply {
             project_root: project.clone(),
@@ -1221,7 +1220,7 @@ fn skills_ordinary_rollback_preserves_a_new_directory_third_state() {
     let home = root.join("target");
     use_home(&home);
     let db = Arc::new(Database::memory().unwrap());
-    let service = make_service(&db, &home, LegacyMode::IsolatedFixture);
+    let service = make_service(&db, &home, LegacyMode::Production);
     let plan = service.plan(request(&profile)).unwrap();
     let grant = service.approve(&plan).unwrap();
     let ready = root.join("ready");
@@ -1237,7 +1236,7 @@ fn skills_ordinary_rollback_preserves_a_new_directory_third_state() {
     let worker_db = Arc::clone(&db);
     let worker_home = home.clone();
     let worker = std::thread::spawn(move || {
-        make_service(&worker_db, &worker_home, LegacyMode::IsolatedFixture)
+        make_service(&worker_db, &worker_home, LegacyMode::Production)
             .apply(&plan, &grant)
             .map_err(Box::new)
     });

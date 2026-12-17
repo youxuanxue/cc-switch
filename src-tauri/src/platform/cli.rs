@@ -17,14 +17,15 @@ use serde_json::{json, Value};
 use crate::config::get_app_config_dir;
 use crate::database::Database;
 
-use super::approval::Grant;
+use super::approval::{ApprovalError, Grant, GrantStore};
 use super::device::DeviceIdentity;
 use super::governance::{GovernanceErrorKind, VerifiedGovernance};
 use super::operations::{PROFILE_RESTORE, PROJECT_APPLY};
-use super::profile::{FrozenCatalog, PortableProfile};
+use super::profile::FrozenCatalog;
 use super::release::ReleaseErrorKind;
 use super::service::{
-    LegacyMode, PlanParams, PlanRequest, PlatformService, ServiceError, ServicePlan,
+    ApplyOutcome, LegacyMode, OrchestratePlanError, OrchestratedPlanInput, PlatformService,
+    ServiceError, ServicePlan,
 };
 use super::transaction::RecoveryDirection;
 
@@ -191,12 +192,9 @@ fn run_release(args: &[String]) -> CliResult<Value> {
     if args.first().map(String::as_str) != Some("verify") {
         return Err(CliError::arguments("missing_verify_command"));
     }
-    let options = parse_options(&args[1..], &["release", "envelope"], &["json"])?;
+    let options = parse_options(&args[1..], &["release"], &["json"])?;
     let root = PathBuf::from(options.required("release")?);
-    let envelope = options
-        .one("envelope")?
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("catalog/release.json"));
+    let envelope = root.join("catalog/release.json");
     let report = PlatformService::verify_release(&root, &envelope).map_err(release_error)?;
     Ok(json!({"status": "ok", "scope": "release", "report": report}))
 }
@@ -229,6 +227,7 @@ fn run_governance(args: &[String]) -> CliResult<Value> {
 struct Runtime {
     service: PlatformService,
     device_root: PathBuf,
+    device: DeviceIdentity,
 }
 
 fn runtime(mode: LegacyMode) -> CliResult<Runtime> {
@@ -239,8 +238,10 @@ fn runtime(mode: LegacyMode) -> CliResult<Runtime> {
     let device =
         DeviceIdentity::load_or_create(&device_root).map_err(|error| device_error(&error))?;
     Ok(Runtime {
-        service: PlatformService::new(db, device_root.clone(), device).with_legacy_mode(mode),
+        service: PlatformService::new(db, device_root.clone(), device.clone())
+            .with_legacy_mode(mode),
         device_root,
+        device,
     })
 }
 
@@ -282,6 +283,20 @@ fn paths_identical(left: &Path, right: &Path) -> bool {
         }
 }
 
+fn orchestrate_error(error: OrchestratePlanError) -> CliError {
+    match error {
+        OrchestratePlanError::ReleaseRefMismatch => CliError::blocked("release_ref_mismatch"),
+        OrchestratePlanError::GovernanceRefMismatch => CliError::blocked("governance_ref_mismatch"),
+        OrchestratePlanError::ProfileUnavailable => CliError::arguments("input_unavailable"),
+        OrchestratePlanError::InvalidProfile => CliError::arguments("invalid_json"),
+        OrchestratePlanError::ProfileRefMismatch => CliError::blocked("profile_ref_mismatch"),
+        OrchestratePlanError::TargetPathNotAdapterOwned => {
+            CliError::blocked("target_path_not_adapter_owned")
+        }
+        OrchestratePlanError::Service(error) => service_error(*error),
+    }
+}
+
 fn run_plan(args: &[String], mode: LegacyMode) -> CliResult<Value> {
     let options = parse_options(
         args,
@@ -298,35 +313,32 @@ fn run_plan(args: &[String], mode: LegacyMode) -> CliResult<Value> {
         &["json"],
     )?;
     let release_root = PathBuf::from(options.required("release")?);
-    let governance_root = PathBuf::from(options.required("governance")?);
-    let project_root = PathBuf::from(options.required("project")?);
     let plan_path = PathBuf::from(options.required("plan")?);
     let action = options.one("action")?.unwrap_or(PROFILE_RESTORE);
 
-    // Both offline inputs are verified explicitly for either action. No author
-    // repository, checkout resolver, default catalog or network lookup exists.
-    let release =
-        PlatformService::verify_release(&release_root, &release_root.join("catalog/release.json"))
-            .map_err(release_error)?;
-    let governance = PlatformService::verify_governance(&project_root, &governance_root)
-        .map_err(governance_error)?;
-
-    let request = match action {
+    let input = match action {
         PROFILE_RESTORE => {
+            if options.one("governance")?.is_some() || options.one("project")?.is_some() {
+                return Err(CliError::arguments(
+                    "unexpected_governance_or_project_argument",
+                ));
+            }
             let profile_path = PathBuf::from(options.required("profile")?);
-            let profile: PortableProfile = read_json(&profile_path)?;
-            let targets = parse_targets(&options)?;
-            let agents = targets
+            let expected_target_paths = parse_targets(&options)?;
+            let agents = expected_target_paths
                 .keys()
                 .cloned()
                 .chain(options.many("agent").iter().cloned())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            PlanRequest::ProfileRestore {
+            OrchestratedPlanInput::ProfileRestore {
                 release_root,
-                profile,
+                expected_release: None,
+                profile_path,
+                expected_profile_digest: None,
                 agents,
+                expected_target_paths,
             }
         }
         PROJECT_APPLY => {
@@ -336,39 +348,39 @@ fn run_plan(args: &[String], mode: LegacyMode) -> CliResult<Value> {
             {
                 return Err(CliError::arguments("unexpected_project_profile_argument"));
             }
-            PlanRequest::ProjectApply {
+            let governance_root = PathBuf::from(options.required("governance")?);
+            let project_root = PathBuf::from(options.required("project")?);
+            OrchestratedPlanInput::ProjectApply {
+                release_root,
+                expected_release: None,
+                governance_root,
+                expected_governance: None,
                 project_root,
-                package_root: governance_root,
             }
         }
         _ => return Err(CliError::arguments("unknown_action")),
     };
+    let prepared = PlatformService::prepare_orchestrated_plan(input).map_err(orchestrate_error)?;
     let runtime = runtime(mode)?;
-    let plan = runtime.service.plan(request).map_err(service_error)?;
-    if let PlanParams::ProfileRestore { local_plan, .. } = &plan.params {
-        let expected = parse_targets(&options)?;
-        let actual: BTreeMap<_, _> = local_plan
-            .targets
-            .iter()
-            .map(|target| (target.agent.clone(), PathBuf::from(&target.path)))
-            .collect();
-        if !expected
-            .iter()
-            .all(|(agent, path)| actual.get(agent) == Some(path))
-        {
-            return Err(CliError::blocked("target_path_not_adapter_owned"));
-        }
-    }
-    let digest = plan.digest().map_err(service_error)?;
-    write_plan(&plan_path, &plan)?;
-    Ok(json!({
+    let orchestrated = runtime
+        .service
+        .execute_prepared_plan(prepared)
+        .map_err(orchestrate_error)?;
+    write_plan(&plan_path, &orchestrated.plan)?;
+    let mut output = json!({
         "status": "planned",
-        "plan_digest": digest,
+        "plan_digest": orchestrated.plan_digest,
         "plan_path": plan_path,
-        "plan": plan,
-        "release": release,
-        "governance": governance_json(&governance),
-    }))
+        "plan": orchestrated.plan,
+        "release": orchestrated.release,
+    });
+    if let Some(governance) = &orchestrated.governance {
+        output["governance"] = governance_json(governance);
+    }
+    if let Some(lock_digest) = &orchestrated.project_lock_digest {
+        output["project_lock_digest"] = json!(lock_digest);
+    }
+    Ok(output)
 }
 
 fn parse_targets(options: &Options) -> CliResult<BTreeMap<String, PathBuf>> {
@@ -430,29 +442,31 @@ fn approval_json(plan_digest: String, grant: &Grant) -> Value {
     })
 }
 
-fn load_grant(runtime: &Runtime, id: &str) -> CliResult<Grant> {
-    if uuid::Uuid::parse_str(id).is_err() {
-        return Err(CliError::arguments("invalid_grant_id"));
+fn load_grant(runtime: &Runtime, arg: &str) -> CliResult<Grant> {
+    if uuid::Uuid::parse_str(arg).is_ok() {
+        let store = GrantStore::new(&runtime.device_root, &runtime.device)
+            .map_err(|error| service_error(ServiceError::Approval(error)))?;
+        return store.load(arg).map_err(|error| match error {
+            ApprovalError::NotFound => CliError::blocked("grant_not_found"),
+            ApprovalError::InvalidGrant | ApprovalError::InvalidRecord => {
+                CliError::arguments("invalid_grant_record")
+            }
+            other => service_error(ServiceError::Approval(other)),
+        });
     }
-    let path = runtime
-        .device_root
-        .join("grants")
-        .join(format!("{id}.json"));
-    let value: Value = read_json(&path)?;
-    let grant = value
-        .get("grant")
-        .cloned()
-        .ok_or(CliError::arguments("invalid_grant_record"))?;
-    serde_json::from_value(grant).map_err(|_| CliError::arguments("invalid_grant_record"))
+    // Also accept a path to a presented Grant JSON file so `presented != stored`
+    // verification in GrantStore::consume is genuinely exercised on the CLI path.
+    let path = Path::new(arg);
+    if path.is_file() {
+        return read_json(path);
+    }
+    Err(CliError::arguments("invalid_grant_id"))
 }
 
 fn run_apply(args: &[String], mode: LegacyMode) -> CliResult<Value> {
     let options = parse_options(args, &["plan", "grant"], &["json"])?;
     let plan_path = options.required("plan")?;
     let grant_id = options.required("grant")?;
-    if options.one("plan")?.is_none() || options.one("grant")?.is_none() {
-        return Err(CliError::arguments("duplicate_argument"));
-    }
     let plan: ServicePlan = read_json(Path::new(plan_path))?;
     let runtime = runtime(mode)?;
     let grant = load_grant(&runtime, grant_id)?;
@@ -460,7 +474,11 @@ fn run_apply(args: &[String], mode: LegacyMode) -> CliResult<Value> {
         .service
         .apply(&plan, &grant)
         .map_err(service_error)?;
-    Ok(json!({"status": "applied", "report": report}))
+    let status = match report.outcome {
+        ApplyOutcome::Applied => "applied",
+        ApplyOutcome::NoOp => "noop",
+    };
+    Ok(json!({"status": status, "report": report}))
 }
 
 fn run_recover(args: &[String], mode: LegacyMode) -> CliResult<Value> {
@@ -676,8 +694,11 @@ mod tests {
         builtin_generator_contract, LegacyGitlink, ProjectLock, PROJECT_LOCK_PATH,
     };
     use crate::platform::machine;
-    use crate::platform::profile::{CatalogRef, FrozenCatalogSkill, FrozenSource, SourceKind};
+    use crate::platform::profile::{
+        CatalogRef, FrozenCatalogSkill, FrozenSource, PortableProfile, SourceKind,
+    };
     use crate::platform::release::ReleaseEnvelope;
+    use crate::platform::service::PlanParams;
     use crate::platform::transaction::{
         Artifact, ArtifactManifest, LockRole, LockSet, OperationSpec, OperationStore, ProcessLock,
     };
@@ -939,7 +960,7 @@ mod tests {
         output
     }
 
-    fn plan_args(home: &Path, project: &Path, profile: &Path, plan: &Path) -> Vec<String> {
+    fn plan_args(home: &Path, _project: &Path, profile: &Path, plan: &Path) -> Vec<String> {
         let release = release_root();
         let target = home.join(".codex/skills");
         args(&[
@@ -947,10 +968,6 @@ mod tests {
             "plan",
             "--release",
             release.to_str().unwrap(),
-            "--governance",
-            release.join("governance").to_str().unwrap(),
-            "--project",
-            project.to_str().unwrap(),
             "--profile",
             profile.to_str().unwrap(),
             "--agent",
@@ -1283,5 +1300,115 @@ mod tests {
             .unwrap()
             .pending_operations
             .is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cli_rejects_envelope_flag_tampered_grant_file_and_reports_noop_status() {
+        let release = release_root();
+        let (code, rejected, _) = invoke(
+            args(&[
+                "platform",
+                "release",
+                "verify",
+                "--release",
+                release.to_str().unwrap(),
+                "--envelope",
+                release.join("catalog/release.json").to_str().unwrap(),
+            ]),
+            LegacyMode::IsolatedFixture,
+        );
+        assert_eq!(code, 2, "{rejected}");
+        assert_eq!(rejected["reason"], "unknown_argument");
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let _env = EnvVars::new()
+            .set("PATH", root.join("empty-path"))
+            .set("USERPROFILE", root);
+        let profile = export_machine_a_profile(root);
+        let home = root.join("machine-c");
+        set_machine_home(&home);
+        let plan_path = root.join("plan-c.json");
+        let (code, planned, _) = invoke(
+            plan_args(&home, &root.join("unused"), &profile, &plan_path),
+            LegacyMode::IsolatedFixture,
+        );
+        assert_eq!(code, 0, "{planned}");
+        let (code, approval, _) = invoke(
+            args(&["platform", "approve", "--plan", plan_path.to_str().unwrap()]),
+            LegacyMode::IsolatedFixture,
+        );
+        assert_eq!(code, 0, "{approval}");
+
+        // F17: tampering with a presented grant file is caught by GrantStore's presented != stored check.
+        let mut presented = approval["grant"].clone();
+        presented.as_object_mut().unwrap().remove("id");
+        presented["expires_at_unix_ms"] =
+            json!(presented["expires_at_unix_ms"].as_u64().unwrap() + 1);
+        let tampered_path = root.join("tampered-grant.json");
+        fs::write(&tampered_path, serde_json::to_vec(&presented).unwrap()).unwrap();
+        let (code, tampered_out, _) = invoke(
+            args(&[
+                "platform",
+                "apply",
+                "--plan",
+                plan_path.to_str().unwrap(),
+                "--grant",
+                tampered_path.to_str().unwrap(),
+            ]),
+            LegacyMode::IsolatedFixture,
+        );
+        assert_eq!(code, 1, "{tampered_out}");
+        assert_eq!(tampered_out["reason"], "invalid_grant");
+
+        // Apply once -> status == "applied"
+        let grant_id = approval["grant"]["id"].as_str().unwrap();
+        let (code, applied, _) = invoke(
+            args(&[
+                "platform",
+                "apply",
+                "--plan",
+                plan_path.to_str().unwrap(),
+                "--grant",
+                grant_id,
+            ]),
+            LegacyMode::IsolatedFixture,
+        );
+        assert_eq!(code, 0, "{applied}");
+        assert_eq!(applied["status"], "applied");
+
+        // Re-plan + re-approve + apply -> status == "noop" (F18)
+        let plan2_path = root.join("plan-c2.json");
+        let (code, _, _) = invoke(
+            plan_args(&home, &root.join("unused"), &profile, &plan2_path),
+            LegacyMode::IsolatedFixture,
+        );
+        assert_eq!(code, 0);
+        let (code, approval2, _) = invoke(
+            args(&[
+                "platform",
+                "approve",
+                "--plan",
+                plan2_path.to_str().unwrap(),
+            ]),
+            LegacyMode::IsolatedFixture,
+        );
+        assert_eq!(code, 0, "{approval2}");
+        let grant2_id = approval2["grant"]["id"].as_str().unwrap();
+        let (code, noop, _) = invoke(
+            args(&[
+                "platform",
+                "apply",
+                "--plan",
+                plan2_path.to_str().unwrap(),
+                "--grant",
+                grant2_id,
+            ]),
+            LegacyMode::IsolatedFixture,
+        );
+        assert_eq!(code, 0, "{noop}");
+        assert_eq!(noop["status"], "noop");
+        assert_eq!(noop["report"]["outcome"], "no_op");
     }
 }

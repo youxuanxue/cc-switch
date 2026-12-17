@@ -15,11 +15,7 @@ use super::release::{self, ReleaseError, ReleaseErrorKind};
 
 pub const PROJECT_LOCK_PATH: &str = ".cc-switch/governance.lock.json";
 pub const ALTERNATE_PROJECT_LOCK_PATH: &str = ".cc-switch.governance.lock.json";
-pub const GOVERNANCE_MANIFEST: &str = "governance.json";
-/// Retained as a wire constant for the pre-production project projection. Real
-/// governance verification returns the package root, not a synthetic `payload`.
-pub const GOVERNANCE_PAYLOAD: &str = "payload";
-pub const RELEASE_GENERATOR_CONTRACT: &str = "platform-generator-v1";
+pub use super::release::GENERATOR_CONTRACT as RELEASE_GENERATOR_CONTRACT;
 
 pub const GENERATOR_ID: &str = "platform-generator";
 pub const GENERATOR_VERSION: &str = "1";
@@ -87,16 +83,6 @@ pub struct ProjectLock {
     pub digest: String,
     pub generator_contract: GeneratorContract,
     pub legacy_gitlink: LegacyGitlink,
-}
-
-/// Kept source-compatible for the separate project-projection module. It is not
-/// accepted as an alternative real governance manifest by this consumer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GovernanceManifest {
-    pub version: String,
-    pub digest: String,
-    pub generator_contract: GeneratorContract,
 }
 
 /// A governance tree verified through the real release envelope and project lock.

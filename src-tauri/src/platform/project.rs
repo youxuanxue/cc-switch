@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::device::{canonical_json, sha256_hex};
+use super::device::{canonical_json, create_private_dir_all, sha256_hex, write_private_atomic};
 use super::governance::{
     self, GeneratorContract, GovernanceError, GovernanceErrorKind, LegacyGitlink,
 };
@@ -20,6 +20,8 @@ use super::release::ReleaseEnvelope;
 
 pub const MANAGED_START: &str = "<!-- cc-switch-platform:managed:start -->";
 pub const MANAGED_END: &str = "<!-- cc-switch-platform:managed:end -->";
+/// Legacy in-repo state path (no longer written; kept only for regression checks).
+#[cfg(test)]
 pub const PROJECT_STATE_PATH: &str = ".cc-switch/project-state.json";
 
 const RULES_OUTPUT: &str = ".cursor/rules";
@@ -127,6 +129,13 @@ struct Plan {
     report: ProjectReport,
     operations: Vec<Operation>,
     legacy_gitlink: LegacyGitlink,
+    expected_state: ProjectState,
+    state_changed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProjectRestoreOutcome {
+    pub preserved_directories: Vec<String>,
 }
 
 /// Operation-pinned before/after images for the exact generator outputs. The
@@ -145,6 +154,10 @@ pub(crate) struct ProjectPrestate {
     legacy_gitlink: LegacyGitlink,
     entries: Vec<ProjectEntryPrestate>,
     absent_directories: Vec<String>,
+    #[serde(default)]
+    device_state_before: Option<ProjectState>,
+    #[serde(default)]
+    device_state_after: Option<ProjectState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,25 +223,49 @@ impl ProjectPrestate {
             }
         }
         for directory in &self.absent_directories {
-            if path_exists(&project_root.join(directory))? {
-                return Ok(false);
+            let dir_path = project_root.join(directory);
+            if path_exists(&dir_path)? {
+                let meta = fs::symlink_metadata(&dir_path)
+                    .map_err(|_| error(ProjectErrorKind::Unavailable, "output_unavailable"))?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Ok(false);
+                }
+                // Rollback preserves directories that now contain foreign files
+                // (e.g. IDE metadata written after a crash); an empty directory
+                // that should have been removed still fails verification.
+                let has_foreign = fs::read_dir(&dir_path)
+                    .map_err(|_| error(ProjectErrorKind::Unavailable, "output_unavailable"))?
+                    .next()
+                    .is_some();
+                if !has_foreign {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
     }
 
-    #[allow(dead_code)] // PlatformService recovery wiring is intentionally separate.
+    #[cfg(test)]
     pub(crate) fn matches_after(
         &self,
         project_root: &Path,
         package_root: &Path,
+    ) -> Result<bool, ProjectError> {
+        self.matches_after_with_device(project_root, package_root, None)
+    }
+
+    pub(crate) fn matches_after_with_device(
+        &self,
+        project_root: &Path,
+        package_root: &Path,
+        device_root: Option<&Path>,
     ) -> Result<bool, ProjectError> {
         let (project_root, package_root) = canonical_roots(project_root, package_root)?;
         self.validate(&project_root)?;
         if self.package_root != package_root {
             return Ok(false);
         }
-        let planned = plan_canonical(&project_root, &package_root)?;
+        let planned = plan_canonical(&project_root, &package_root, device_root, false)?;
         Ok(planned.operations.is_empty()
             && planned.report.version == self.version
             && planned.report.digest == self.digest
@@ -281,19 +318,30 @@ impl ProjectPrestate {
 
 /// Capture all outputs the real generator intends to change. This is read-only
 /// and uses the same verified package/plan as `check` and `apply`.
+#[cfg(test)]
 pub(crate) fn capture_prestate(
     project_root: &Path,
     package_root: &Path,
 ) -> Result<ProjectPrestate, ProjectError> {
+    capture_prestate_with_device(project_root, package_root, None)
+}
+
+pub(crate) fn capture_prestate_with_device(
+    project_root: &Path,
+    package_root: &Path,
+    device_root: Option<&Path>,
+) -> Result<ProjectPrestate, ProjectError> {
     let (project_root, package_root) = canonical_roots(project_root, package_root)?;
-    let planned = plan_canonical(&project_root, &package_root)?;
-    prestate_from_plan(&project_root, &package_root, &planned)
+    let previous = read_device_state(device_root, &project_root)?;
+    let planned = plan_canonical(&project_root, &package_root, device_root, false)?;
+    prestate_from_plan(&project_root, &package_root, &planned, previous)
 }
 
 fn prestate_from_plan(
     project_root: &Path,
     package_root: &Path,
     planned: &Plan,
+    device_state_before: Option<ProjectState>,
 ) -> Result<ProjectPrestate, ProjectError> {
     let mut entries = Vec::with_capacity(planned.operations.len());
     let mut absent = HashSet::new();
@@ -352,6 +400,8 @@ fn prestate_from_plan(
         legacy_gitlink: planned.legacy_gitlink.clone(),
         entries,
         absent_directories,
+        device_state_before,
+        device_state_after: Some(planned.expected_state.clone()),
     };
     snapshot.validate(project_root)?;
     Ok(snapshot)
@@ -359,10 +409,21 @@ fn prestate_from_plan(
 
 /// Restore an exact project prestate. Every current output must still equal its
 /// approved before or after image; an external third state is never overwritten.
+/// Directories created by apply that now contain foreign files are preserved
+/// and reported rather than blocking rollback.
+#[cfg(test)]
 pub(crate) fn restore_prestate(
     project_root: &Path,
     snapshot: &ProjectPrestate,
-) -> Result<(), ProjectError> {
+) -> Result<ProjectRestoreOutcome, ProjectError> {
+    restore_prestate_with_device(project_root, snapshot, None)
+}
+
+pub(crate) fn restore_prestate_with_device(
+    project_root: &Path,
+    snapshot: &ProjectPrestate,
+    device_root: Option<&Path>,
+) -> Result<ProjectRestoreOutcome, ProjectError> {
     let project_root = canonical_existing_root(project_root, "project_unavailable")?;
     snapshot.validate(&project_root)?;
     for entry in &snapshot.entries {
@@ -391,13 +452,26 @@ pub(crate) fn restore_prestate(
         }
         let mut directories = snapshot.absent_directories.clone();
         directories.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+        let mut preserved_directories = Vec::new();
         for directory in directories {
-            transaction.remove_directory(Path::new(&directory))?;
+            if !transaction.remove_directory(Path::new(&directory))? {
+                preserved_directories.push(directory);
+            }
         }
-        Ok(())
+        if let Some(device_root) = device_root {
+            match &snapshot.device_state_before {
+                Some(state) => write_device_state(device_root, &project_root, state)?,
+                None => remove_device_state(device_root, &project_root)?,
+            }
+        }
+        preserved_directories.sort();
+        Ok(ProjectRestoreOutcome {
+            preserved_directories,
+        })
     }
     #[cfg(not(unix))]
     {
+        let _ = device_root;
         Err(error(
             ProjectErrorKind::Unsafe,
             "secure_projection_requires_dir_handles",
@@ -412,30 +486,30 @@ pub(crate) fn committed_output_paths(
 ) -> Result<Vec<PathBuf>, ProjectError> {
     let (project_root, package_root) = canonical_roots(project_root, package_root)?;
     check(&project_root, &package_root)?;
-    let state = read_state(&project_root)?
-        .ok_or_else(|| error(ProjectErrorKind::Drift, "project_state_missing"))?;
-    let mut paths = vec![
-        project_root.join("AGENTS.md"),
-        project_root.join(PROJECT_STATE_PATH),
-    ];
+    let verified = governance::verify(&project_root, &package_root)?;
+    let platform_root = package_root
+        .parent()
+        .ok_or_else(|| error(ProjectErrorKind::Format, "invalid_governance_contract"))?;
+    let desired_rules = collect_rules(verified.payload())?;
+    let desired_support = collect_support(verified.payload())?;
+    let desired_skills = collect_skills(platform_root)?;
+    let mut paths = vec![project_root.join("AGENTS.md")];
     paths.extend(
-        state
-            .rules
+        desired_rules
             .iter()
-            .map(|rule| project_root.join(RULES_OUTPUT).join(&rule.path)),
+            .map(|rule| project_root.join(RULES_OUTPUT).join(&rule.managed.path)),
     );
-    paths.extend(
-        state
-            .support
-            .iter()
-            .map(|file| project_root.join(GOVERNANCE_OUTPUT).join(&file.path)),
-    );
-    paths.extend(
-        state
-            .skills
-            .iter()
-            .map(|skill| project_root.join(SKILLS_OUTPUT).join(&skill.name)),
-    );
+    paths.extend(desired_support.iter().map(|file| {
+        project_root
+            .join(GOVERNANCE_OUTPUT)
+            .join(&file.managed.path)
+    }));
+    for skill in &desired_skills {
+        let link_path = project_root.join(SKILLS_OUTPUT).join(&skill.managed.name);
+        if path_exists(&link_path)? {
+            paths.push(link_path);
+        }
+    }
     // All generator writes are complete, while the service has not yet run its
     // final project::check and verified/cleaned the journal. The debug executor
     // uses this exact boundary for a real SIGKILL recovery test.
@@ -479,23 +553,45 @@ enum Operation {
 /// Check the exact projection without creating directories, temporary files or
 /// state. Any missing or different managed output is a drift error.
 pub fn check(project_root: &Path, package_root: &Path) -> Result<ProjectReport, ProjectError> {
+    check_with_device(project_root, package_root, None)
+}
+
+pub(crate) fn check_with_device(
+    project_root: &Path,
+    package_root: &Path,
+    device_root: Option<&Path>,
+) -> Result<ProjectReport, ProjectError> {
     let (project_root, package_root) = canonical_roots(project_root, package_root)?;
-    let plan = plan_canonical(&project_root, &package_root)?;
+    let plan = plan_canonical(&project_root, &package_root, device_root, true)?;
     if !plan.operations.is_empty() {
         return Err(error(ProjectErrorKind::Drift, "projection_differs"));
     }
     Ok(plan.report)
 }
 
-/// Apply the fixed generator transactionally. Replaying an applied lock is a
-/// no-op; user AGENTS text and all unmanaged files remain untouched.
-pub fn apply(project_root: &Path, package_root: &Path) -> Result<ProjectReport, ProjectError> {
+/// Test-only unapproved apply helper. Production code must go through
+/// `PlatformService` and `apply_approved`.
+#[cfg(test)]
+fn apply(project_root: &Path, package_root: &Path) -> Result<ProjectReport, ProjectError> {
+    apply_with_device(project_root, package_root, None)
+}
+
+#[cfg(test)]
+fn apply_with_device(
+    project_root: &Path,
+    package_root: &Path,
+    device_root: Option<&Path>,
+) -> Result<ProjectReport, ProjectError> {
     let (project_root, package_root) = canonical_roots(project_root, package_root)?;
-    let plan = plan_canonical(&project_root, &package_root)?;
-    if plan.operations.is_empty() {
-        return Ok(plan.report);
+    let plan = plan_canonical(&project_root, &package_root, device_root, false)?;
+    if !plan.operations.is_empty() {
+        apply_operations(&project_root, &plan.operations)?;
     }
-    apply_operations(&project_root, &plan.operations)?;
+    if let Some(device_root) = device_root {
+        if plan.state_changed {
+            write_device_state(device_root, &project_root, &plan.expected_state)?;
+        }
+    }
     Ok(plan.report)
 }
 
@@ -503,29 +599,48 @@ pub fn apply(project_root: &Path, package_root: &Path) -> Result<ProjectReport, 
 /// plan and its before/after snapshot are compared before any write, and the
 /// same in-memory plan is then executed; a release swap between validation and
 /// generation therefore cannot substitute different bytes under the same paths.
-#[allow(dead_code)] // PlatformService must pass its persisted approved snapshot.
+#[cfg(test)]
 pub(crate) fn apply_approved(
     project_root: &Path,
     package_root: &Path,
     approved: &ProjectPrestate,
 ) -> Result<ProjectReport, ProjectError> {
+    apply_approved_with_device(project_root, package_root, approved, None)
+}
+
+pub(crate) fn apply_approved_with_device(
+    project_root: &Path,
+    package_root: &Path,
+    approved: &ProjectPrestate,
+    device_root: Option<&Path>,
+) -> Result<ProjectReport, ProjectError> {
     let (project_root, package_root) = canonical_roots(project_root, package_root)?;
-    let plan = plan_canonical(&project_root, &package_root)?;
-    let current = prestate_from_plan(&project_root, &package_root, &plan)?;
+    let previous = read_device_state(device_root, &project_root)?;
+    let plan = plan_canonical(&project_root, &package_root, device_root, false)?;
+    let current = prestate_from_plan(&project_root, &package_root, &plan, previous)?;
     if current.digest()? != approved.digest()? || current != *approved {
         return Err(error(
             ProjectErrorKind::Conflict,
             "approved_projection_changed",
         ));
     }
-    if plan.operations.is_empty() {
-        return Ok(plan.report);
+    if !plan.operations.is_empty() {
+        apply_operations(&project_root, &plan.operations)?;
     }
-    apply_operations(&project_root, &plan.operations)?;
+    if let Some(device_root) = device_root {
+        if plan.state_changed {
+            write_device_state(device_root, &project_root, &plan.expected_state)?;
+        }
+    }
     Ok(plan.report)
 }
 
-fn plan_canonical(project_root: &Path, package_root: &Path) -> Result<Plan, ProjectError> {
+fn plan_canonical(
+    project_root: &Path,
+    package_root: &Path,
+    device_root: Option<&Path>,
+    check_only: bool,
+) -> Result<Plan, ProjectError> {
     // This must remain the first package-facing operation. Nothing in the
     // package is executed or used to generate output before this succeeds.
     let verified = governance::verify(project_root, package_root)?;
@@ -539,17 +654,12 @@ fn plan_canonical(project_root: &Path, package_root: &Path) -> Result<Plan, Proj
     let desired_skills = collect_skills(platform_root)?;
     let agents_body = read_agents_body(verified.payload())?;
     let new_block = managed_block(&agents_body)?;
-    let previous = read_state(project_root)?;
+    let previous = read_device_state(device_root, project_root)?;
 
     // Validate every existing managed ancestor before any managed output is
     // read, including a converged/no-op plan. A symlinked parent must never be
     // used to turn a check, apply, or recovery into an out-of-project access.
-    for path in [
-        project_root.join("AGENTS.md"),
-        project_root.join(PROJECT_STATE_PATH),
-    ] {
-        validate_output_parent(project_root, &path)?;
-    }
+    validate_output_parent(project_root, &project_root.join("AGENTS.md"))?;
     for rule in &desired_rules {
         validate_output_parent(
             project_root,
@@ -673,10 +783,13 @@ fn plan_canonical(project_root: &Path, package_root: &Path) -> Result<Plan, Proj
     let mut operations = Vec::new();
     for rule in &desired_rules {
         let output = project_root.join(RULES_OUTPUT).join(&rule.managed.path);
-        if !previous_rules.contains_key(rule.managed.path.as_str()) && path_exists(&output)? {
+        let matches_desired = file_matches(&output, &rule.bytes, rule.managed.executable)?;
+        if !previous_rules.contains_key(rule.managed.path.as_str())
+            && matches_desired == Some(false)
+        {
             return Err(error(ProjectErrorKind::Conflict, "foreign_rule_output"));
         }
-        if file_matches(&output, &rule.bytes, rule.managed.executable)? != Some(true) {
+        if matches_desired != Some(true) {
             operations.push(Operation::Write {
                 path: output,
                 bytes: rule.bytes.clone(),
@@ -698,13 +811,16 @@ fn plan_canonical(project_root: &Path, package_root: &Path) -> Result<Plan, Proj
         let output = project_root
             .join(GOVERNANCE_OUTPUT)
             .join(&file.managed.path);
-        if !previous_support.contains_key(file.managed.path.as_str()) && path_exists(&output)? {
+        let matches_desired = file_matches(&output, &file.bytes, file.managed.executable)?;
+        if !previous_support.contains_key(file.managed.path.as_str())
+            && matches_desired == Some(false)
+        {
             return Err(error(
                 ProjectErrorKind::Conflict,
                 "foreign_governance_output",
             ));
         }
-        if file_matches(&output, &file.bytes, file.managed.executable)? != Some(true) {
+        if matches_desired != Some(true) {
             operations.push(Operation::Write {
                 path: output,
                 bytes: file.bytes.clone(),
@@ -724,13 +840,24 @@ fn plan_canonical(project_root: &Path, package_root: &Path) -> Result<Plan, Proj
 
     for skill in &desired_skills {
         let output = project_root.join(SKILLS_OUTPUT).join(&skill.managed.name);
-        if !previous_skills.contains_key(skill.managed.name.as_str()) && path_exists(&output)? {
-            return Err(error(ProjectErrorKind::Conflict, "foreign_skill_output"));
+        let desired_target = PathBuf::from(&skill.managed.target);
+        let current_target = read_link_target(&output)?;
+        if !previous_skills.contains_key(skill.managed.name.as_str()) {
+            match &current_target {
+                Some(target) if target == &desired_target => {}
+                Some(_) => return Err(error(ProjectErrorKind::Conflict, "foreign_skill_output")),
+                None if check_only && previous.is_none() => {
+                    // Fresh clone / worktree without local machine state: skill
+                    // symlinks are machine-derived and not committed to the repo.
+                    continue;
+                }
+                None => {}
+            }
         }
-        if read_link_target(&output)? != Some(PathBuf::from(&skill.managed.target)) {
+        if current_target != Some(desired_target.clone()) {
             operations.push(Operation::Link {
                 path: output,
-                target: PathBuf::from(&skill.managed.target),
+                target: desired_target,
             });
         }
     }
@@ -752,21 +879,15 @@ fn plan_canonical(project_root: &Path, package_root: &Path) -> Result<Plan, Proj
             executable: false,
         });
     }
-    if previous.as_ref() != Some(&expected_state) {
-        let bytes = serde_json::to_vec_pretty(&expected_state)
-            .map_err(|_| error(ProjectErrorKind::Format, "state_encoding_failed"))?;
-        operations.push(Operation::Write {
-            path: project_root.join(PROJECT_STATE_PATH),
-            bytes,
-            executable: false,
-        });
-    }
+    let state_changed = previous.as_ref() != Some(&expected_state);
 
     let changed = !operations.is_empty();
     Ok(Plan {
         report: ProjectReport { changed, ..report },
         operations,
         legacy_gitlink: verified.legacy_gitlink().clone(),
+        expected_state,
+        state_changed,
     })
 }
 
@@ -1103,9 +1224,26 @@ fn replace_managed_block(
             ProjectErrorKind::Drift,
             "agents_managed_block_missing",
         )),
-        (Some(_), Some(_), None) => {
-            Err(error(ProjectErrorKind::Conflict, "unowned_agents_markers"))
+        (Some(start), Some(end), None) if start.0 < end.0 => {
+            let block_end = end.0 + MANAGED_END.len();
+            let block_end = if current[block_end..].starts_with("\r\n") {
+                block_end + 2
+            } else if current[block_end..].starts_with('\n') {
+                block_end + 1
+            } else {
+                block_end
+            };
+            let existing_block = &current[start.0..block_end];
+            if existing_block == block {
+                Ok(current.to_string())
+            } else {
+                Err(error(ProjectErrorKind::Conflict, "unowned_agents_markers"))
+            }
         }
+        (Some(_), Some(_), None) => Err(error(
+            ProjectErrorKind::Conflict,
+            "invalid_agents_marker_order",
+        )),
         (Some(_), Some(_), Some(_)) => Err(error(
             ProjectErrorKind::Conflict,
             "invalid_agents_marker_order",
@@ -1113,8 +1251,21 @@ fn replace_managed_block(
     }
 }
 
-fn read_state(project_root: &Path) -> Result<Option<ProjectState>, ProjectError> {
-    let path = project_root.join(PROJECT_STATE_PATH);
+fn device_state_path(device_root: &Path, canonical_project_root: &Path) -> PathBuf {
+    let key = sha256(canonical_project_root.to_string_lossy().as_bytes());
+    device_root
+        .join("project-states")
+        .join(format!("{key}.json"))
+}
+
+fn read_device_state(
+    device_root: Option<&Path>,
+    project_root: &Path,
+) -> Result<Option<ProjectState>, ProjectError> {
+    let Some(device_root) = device_root else {
+        return Ok(None);
+    };
+    let path = device_state_path(device_root, project_root);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1132,6 +1283,32 @@ fn read_state(project_root: &Path) -> Result<Option<ProjectState>, ProjectError>
         .map_err(|_| error(ProjectErrorKind::Format, "invalid_project_state"))?;
     validate_state(&state)?;
     Ok(Some(state))
+}
+
+fn write_device_state(
+    device_root: &Path,
+    project_root: &Path,
+    state: &ProjectState,
+) -> Result<(), ProjectError> {
+    let path = device_state_path(device_root, project_root);
+    let parent = path
+        .parent()
+        .ok_or_else(|| error(ProjectErrorKind::Unavailable, "state_unavailable"))?;
+    create_private_dir_all(parent)
+        .map_err(|_| error(ProjectErrorKind::Unavailable, "state_unavailable"))?;
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|_| error(ProjectErrorKind::Format, "state_encoding_failed"))?;
+    write_private_atomic(&path, &bytes)
+        .map_err(|_| error(ProjectErrorKind::Unavailable, "state_unavailable"))
+}
+
+fn remove_device_state(device_root: &Path, project_root: &Path) -> Result<(), ProjectError> {
+    let path = device_state_path(device_root, project_root);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(error(ProjectErrorKind::Unavailable, "state_unavailable")),
+    }
 }
 
 fn validate_state(state: &ProjectState) -> Result<(), ProjectError> {
@@ -1852,7 +2029,9 @@ mod secure {
             parent.remove()
         }
 
-        pub fn remove_directory(&mut self, path: &Path) -> Result<(), ProjectError> {
+        /// Returns `Ok(true)` if the directory was removed (or already absent),
+        /// and `Ok(false)` if it was preserved because it contains foreign files.
+        pub fn remove_directory(&mut self, path: &Path) -> Result<bool, ProjectError> {
             let parent = self.parent(path, false)?;
             parent.revalidate(&self.root)?;
             let name = c_string(&parent.name)?;
@@ -1863,14 +2042,23 @@ mod secure {
                     libc::AT_REMOVEDIR,
                 )
             } != 0
-                && io::Error::last_os_error().kind() != io::ErrorKind::NotFound
             {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Ok(true);
+                }
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
+                ) {
+                    return Ok(false);
+                }
                 return Err(error(
                     ProjectErrorKind::Conflict,
                     "project_directory_changed",
                 ));
             }
-            Ok(())
+            Ok(true)
         }
 
         pub fn rollback(&mut self) -> Result<(), ProjectError> {
@@ -2213,18 +2401,22 @@ mod tests {
     #[test]
     fn rejects_external_rule_and_agents_modifications() {
         let fixture = Fixture::new();
-        apply(&fixture.project, &fixture.package).unwrap();
+        let device = fixture._temp.path().join("device");
+        apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
         write(
             &fixture.project.join(".cursor/rules/product-dev.mdc"),
             b"externally changed\n",
         );
         assert_eq!(
-            apply(&fixture.project, &fixture.package).unwrap_err().code,
+            apply_with_device(&fixture.project, &fixture.package, Some(&device))
+                .unwrap_err()
+                .code,
             "managed_rule_modified"
         );
 
         let fixture = Fixture::new();
-        apply(&fixture.project, &fixture.package).unwrap();
+        let device = fixture._temp.path().join("device");
+        apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
         let agents = fs::read_to_string(fixture.project.join("AGENTS.md")).unwrap();
         write(
             &fixture.project.join("AGENTS.md"),
@@ -2233,7 +2425,9 @@ mod tests {
                 .as_bytes(),
         );
         assert_eq!(
-            check(&fixture.project, &fixture.package).unwrap_err().code,
+            check_with_device(&fixture.project, &fixture.package, Some(&device))
+                .unwrap_err()
+                .code,
             "agents_managed_block_modified"
         );
     }
@@ -2241,7 +2435,8 @@ mod tests {
     #[test]
     fn rejects_external_governance_modification() {
         let fixture = Fixture::new();
-        apply(&fixture.project, &fixture.package).unwrap();
+        let device = fixture._temp.path().join("device");
+        apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
         write(
             &fixture
                 .project
@@ -2250,11 +2445,15 @@ mod tests {
             b"externally changed\n",
         );
         assert_eq!(
-            check(&fixture.project, &fixture.package).unwrap_err().code,
+            check_with_device(&fixture.project, &fixture.package, Some(&device))
+                .unwrap_err()
+                .code,
             "managed_governance_modified"
         );
         assert_eq!(
-            apply(&fixture.project, &fixture.package).unwrap_err().code,
+            apply_with_device(&fixture.project, &fixture.package, Some(&device))
+                .unwrap_err()
+                .code,
             "managed_governance_modified"
         );
     }
@@ -2636,5 +2835,117 @@ mod tests {
         }
         assert!(!outside.join("nested/output.txt").exists());
         assert!(!moved.join("nested/output.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_clone_worktree_passes_check_without_local_state_or_skill_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new();
+        let device_a = temp.path().join("device-a");
+        let report =
+            apply_with_device(&fixture.project, &fixture.package, Some(&device_a)).unwrap();
+        assert!(report.changed);
+        // Machine-derived state must live in device_a, never in the project repo.
+        assert!(!fixture.project.join(PROJECT_STATE_PATH).exists());
+        assert!(device_a.join("project-states").is_dir());
+
+        // Simulate a fresh git clone / worktree containing only committable outputs
+        // (lock, rules, governance support, AGENTS.md) and NO .cursor/skills or local state.
+        let worktree = temp.path().join("worktree");
+        fs::create_dir(&worktree).unwrap();
+        copy_tree(
+            &fixture.project.join(".cc-switch"),
+            &worktree.join(".cc-switch"),
+        );
+        fs::create_dir_all(worktree.join(".cursor")).unwrap();
+        copy_tree(
+            &fixture.project.join(".cursor/rules"),
+            &worktree.join(".cursor/rules"),
+        );
+        fs::copy(
+            fixture.project.join("AGENTS.md"),
+            worktree.join("AGENTS.md"),
+        )
+        .unwrap();
+
+        // Check without local device state must pass on a fresh clone / worktree.
+        let checked = check(&worktree, &fixture.package).unwrap();
+        assert!(!checked.changed);
+
+        // Applying on the fresh worktree materializes local skill symlinks and device state
+        // without altering any committable files.
+        let device_b = temp.path().join("device-b");
+        let applied = apply_with_device(&worktree, &fixture.package, Some(&device_b)).unwrap();
+        assert!(applied.changed);
+        assert!(worktree.join(".cursor/skills/spec-pack").is_symlink());
+        assert!(!worktree.join(PROJECT_STATE_PATH).exists());
+        check_with_device(&worktree, &fixture.package, Some(&device_b)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocated_release_converges_skill_links_without_project_state_in_repo() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new();
+        let device = temp.path().join("device");
+        apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
+        assert!(!fixture.project.join(PROJECT_STATE_PATH).exists());
+
+        // Copy the release tree to a new location (simulating a relocated release checkout).
+        let relocated_platform = temp.path().join("relocated/platform");
+        fs::create_dir_all(relocated_platform.parent().unwrap()).unwrap();
+        copy_tree(fixture.package.parent().unwrap(), &relocated_platform);
+        let relocated_package = relocated_platform.join("governance");
+
+        // Check detects stale skill symlink targets pointing to the old release.
+        assert_eq!(
+            check_with_device(&fixture.project, &relocated_package, Some(&device))
+                .unwrap_err()
+                .code,
+            "projection_differs"
+        );
+
+        // Apply converges skill symlinks to the relocated release without error.
+        let updated =
+            apply_with_device(&fixture.project, &relocated_package, Some(&device)).unwrap();
+        assert!(updated.changed);
+        let target = fs::read_link(fixture.project.join(".cursor/skills/spec-pack")).unwrap();
+        assert!(target.starts_with(fs::canonicalize(&relocated_platform).unwrap()));
+        assert!(!fixture.project.join(PROJECT_STATE_PATH).exists());
+        check_with_device(&fixture.project, &relocated_package, Some(&device)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_tolerates_foreign_files_in_created_directories_and_matches_before() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new();
+        let device = temp.path().join("device");
+        fs::remove_dir_all(fixture.project.join(".cursor")).unwrap();
+        assert!(!fixture.project.join(".cursor").exists());
+
+        let snapshot =
+            capture_prestate_with_device(&fixture.project, &fixture.package, Some(&device))
+                .unwrap();
+        apply_approved_with_device(&fixture.project, &fixture.package, &snapshot, Some(&device))
+            .unwrap();
+
+        // Simulate Cursor IDE writing a foreign file into the newly created .cursor/ dir.
+        let foreign = fixture.project.join(".cursor/ide-cache.json");
+        fs::write(&foreign, br#"{"ide":"cursor"}"#).unwrap();
+
+        let outcome =
+            restore_prestate_with_device(&fixture.project, &snapshot, Some(&device)).unwrap();
+        assert!(
+            outcome.preserved_directories.iter().any(|d| d == ".cursor"),
+            "expected .cursor in preserved_directories, got {:?}",
+            outcome.preserved_directories
+        );
+        // Foreign file is preserved intact; all managed outputs are gone.
+        assert_eq!(fs::read(&foreign).unwrap(), br#"{"ide":"cursor"}"#);
+        assert!(!fixture.project.join(".cursor/rules").exists());
+        assert!(!fixture.project.join(".cursor/skills").exists());
+        assert!(snapshot.matches_before(&fixture.project).unwrap());
     }
 }

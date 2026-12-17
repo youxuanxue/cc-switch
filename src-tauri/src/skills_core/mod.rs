@@ -11,7 +11,9 @@ mod platform_doctor;
 mod state;
 
 pub(crate) use agent::{parse_agents, AgentToken};
+pub(crate) use catalog::{CatalogFile, CatalogSource};
 pub use cli::run_cli;
+pub(crate) use git_source::{validate_package_typed, validate_source, PackageValidationError};
 pub(crate) use ops::migrate_library;
 pub use ops::{
     agents_add, agents_remove, doctor, doctor_json, follow_catalog, import_paths, install, open,

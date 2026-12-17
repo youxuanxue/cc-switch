@@ -8,11 +8,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use sha2::{Digest, Sha256};
+
+use crate::skills_core::{
+    validate_package_typed, validate_source, CatalogFile, CatalogSource, PackageValidationError,
+};
 
 use super::proof::{collect_entries, prove_entries, Entry, ProofError, ALGORITHM};
 
@@ -24,7 +31,7 @@ const ALLOWLIST_PATH: &str = "catalog/allowlist.json";
 const EXCLUSIONS_PATH: &str = "catalog/exclusions.json";
 const OFFLINE_REPORT_PATH: &str = "catalog/offline-report.json";
 const GOVERNANCE_MANIFEST_PATH: &str = "governance/governance.json";
-const GENERATOR_CONTRACT: &str = "platform-generator-v1";
+pub const GENERATOR_CONTRACT: &str = "platform-generator-v1";
 const MAX_ENVELOPE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
@@ -89,51 +96,130 @@ const FORBIDDEN_NAMES: &[&str] = &[
     "install-upstream-merge-notify.sh",
 ];
 
-/// `skills_core` deliberately keeps its legacy loader private. These adapters
-/// reuse its wire type and strict package checker without invoking Git/network.
-#[allow(dead_code)]
-mod legacy {
-    use std::path::Path;
+fn valid_git_pin(repo: &str, revision: &str, path: &str) -> bool {
+    let source = CatalogSource {
+        kind: "git".to_string(),
+        repo: Some(repo.to_string()),
+        revision: Some(revision.to_string()),
+        path: Some(path.to_string()),
+    };
+    validate_source(&source).is_ok()
+}
 
-    pub mod state {
-        pub const DEFAULT_CATALOG_REPO: &str = "https://github.com/youxuanxue/agent-skills.git";
-    }
+fn is_public_safe_ipv4(text: &str) -> bool {
+    let Ok(address) = text.parse::<Ipv4Addr>() else {
+        return true;
+    };
+    let octets = address.octets();
+    address.is_loopback()
+        || address.is_unspecified()
+        || address.is_multicast()
+        || octets[0] == 255
+        || matches!(
+            (octets[0], octets[1], octets[2]),
+            (192, 0, 2) | (198, 51, 100) | (203, 0, 113)
+        )
+}
 
-    pub mod catalog {
-        include!("../skills_core/catalog.rs");
-    }
-    pub mod git_source {
-        include!("../skills_core/git_source.rs");
-    }
+fn is_allowed_home_user(user: &str) -> bool {
+    matches!(user, "example" | "Shared" | "runner")
+}
 
-    pub(super) use catalog::CatalogFile;
+fn is_allowed_email_domain(domain: &str) -> bool {
+    let lower = domain.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "example.com"
+            | "example.org"
+            | "example.net"
+            | "example.invalid"
+            | "users.noreply.github.com"
+    ) || lower.ends_with(".example.com")
+        || lower.ends_with(".example.org")
+        || lower.ends_with(".example.net")
+        || lower.ends_with(".example.invalid")
+        || lower.ends_with(".users.noreply.github.com")
+        || lower.ends_with(".example")
+        || lower.ends_with(".invalid")
+        || lower.ends_with(".test")
+}
 
-    pub(super) enum PackageIssue {
-        Format,
-        Identity,
-        Unsafe,
-        Unavailable,
-    }
+fn scan_private_identifiers_text(text: &str) -> Result<(), ReleaseError> {
+    static IPV4_RE: OnceLock<Regex> = OnceLock::new();
+    static SLASH_HOME_RE: OnceLock<Regex> = OnceLock::new();
+    static ENCODED_USERS_RE: OnceLock<Regex> = OnceLock::new();
+    static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
 
-    pub(super) fn validate_package(path: &Path, name: &str) -> Result<(), PackageIssue> {
-        use git_source::PackageValidationError as Error;
-        git_source::validate_package_typed(path, name, true).map_err(|error| match error {
-            Error::Format(_) => PackageIssue::Format,
-            Error::Identity(_) => PackageIssue::Identity,
-            Error::Unsafe(_) => PackageIssue::Unsafe,
-            Error::Unavailable(_) => PackageIssue::Unavailable,
-        })
-    }
+    let ipv4_re = IPV4_RE.get_or_init(|| Regex::new(r"(?:\d{1,3}\.){3}\d{1,3}").unwrap());
+    let slash_home_re =
+        SLASH_HOME_RE.get_or_init(|| Regex::new(r"/(?:Users|home)/([A-Za-z0-9._-]+)").unwrap());
+    let encoded_users_re =
+        ENCODED_USERS_RE.get_or_init(|| Regex::new(r"[-_]Users[-_]([A-Za-z0-9.]+)").unwrap());
+    let email_re = EMAIL_RE.get_or_init(|| {
+        Regex::new(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})").unwrap()
+    });
 
-    pub(super) fn valid_git_pin(repo: &str, revision: &str, path: &str) -> bool {
-        let source = catalog::CatalogSource {
-            kind: "git".to_string(),
-            repo: Some(repo.to_string()),
-            revision: Some(revision.to_string()),
-            path: Some(path.to_string()),
+    let bytes = text.as_bytes();
+    for m in ipv4_re.find_iter(text) {
+        let prev_bad = m
+            .start()
+            .checked_sub(1)
+            .is_some_and(|i| bytes[i].is_ascii_digit() || bytes[i] == b'.');
+        let next_bad = match bytes.get(m.end()) {
+            Some(b) if b.is_ascii_digit() => true,
+            Some(b'.') => bytes.get(m.end() + 1).is_some_and(u8::is_ascii_digit),
+            _ => false,
         };
-        git_source::validate_source(&source).is_ok()
+        if prev_bad || next_bad {
+            continue;
+        }
+        if !is_public_safe_ipv4(m.as_str()) {
+            return Err(error(
+                ReleaseErrorKind::Unsafe,
+                "private_network_address_present",
+            ));
+        }
     }
+    for cap in slash_home_re.captures_iter(text) {
+        if let Some(user) = cap.get(1) {
+            if !is_allowed_home_user(user.as_str()) {
+                return Err(error(ReleaseErrorKind::Unsafe, "private_home_path_present"));
+            }
+        }
+    }
+    for cap in encoded_users_re.captures_iter(text) {
+        if let Some(user) = cap.get(1) {
+            if !is_allowed_home_user(user.as_str()) {
+                return Err(error(ReleaseErrorKind::Unsafe, "private_home_path_present"));
+            }
+        }
+    }
+    for cap in email_re.captures_iter(text) {
+        if let Some(domain) = cap.get(1) {
+            if !is_allowed_email_domain(domain.as_str()) {
+                return Err(error(ReleaseErrorKind::Unsafe, "private_email_present"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_private_identifiers(
+    root: &Path,
+    actual: &BTreeMap<String, Entry>,
+) -> Result<(), ReleaseError> {
+    for path in actual.keys() {
+        let bytes = read_regular(
+            &secure_join(root, path, false)?,
+            super::proof::MAX_TOTAL_BYTES,
+            "release_path_unavailable",
+        )?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        scan_private_identifiers_text(text)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,9 +585,8 @@ fn verify_content(root: &Path, envelope_path: &Path) -> Result<VerifiedContent, 
         .collect();
     if envelope.catalog.git_packages_verified
         || envelope.catalog.not_offline_verified_count != git_count as u64
-        || git_count != 36
-        || self_skills.len() != 4
         || envelope.catalog.self_packages.len() != self_skills.len()
+        || (git_count + self_skills.len()) != catalog.skills.len()
     {
         return Err(error(ReleaseErrorKind::Identity, "offline_claim_mismatch"));
     }
@@ -527,6 +612,7 @@ fn verify_content(root: &Path, envelope_path: &Path) -> Result<VerifiedContent, 
         verify_offline_report(&offline, &catalog, &envelope, &snapshots, git_count)?;
 
     verify_governance(root, &envelope, &entries, &declared_executables, &sources)?;
+    verify_private_identifiers(root, &actual)?;
 
     Ok(VerifiedContent {
         envelope,
@@ -588,7 +674,7 @@ fn inventory_map(entries: &[Entry]) -> Result<BTreeMap<String, Entry>, ReleaseEr
     Ok(actual)
 }
 
-fn parse_catalog(raw: &str) -> Result<legacy::CatalogFile, ReleaseError> {
+fn parse_catalog(raw: &str) -> Result<CatalogFile, ReleaseError> {
     let document: Value = serde_yaml::from_str(raw)
         .map_err(|_| error(ReleaseErrorKind::Format, "invalid_catalog_yaml"))?;
     fields(&document, &["schema", "skills"])?;
@@ -605,8 +691,8 @@ fn parse_catalog(raw: &str) -> Result<legacy::CatalogFile, ReleaseError> {
     if entries.is_empty() {
         return Err(error(ReleaseErrorKind::Format, "empty_catalog"));
     }
-    let catalog = legacy::CatalogFile::parse(raw)
-        .map_err(|_| error(ReleaseErrorKind::Format, "invalid_catalog"))?;
+    let catalog =
+        CatalogFile::parse(raw).map_err(|_| error(ReleaseErrorKind::Format, "invalid_catalog"))?;
     if catalog.skills.len() != entries.len()
         || catalog
             .skills
@@ -650,7 +736,7 @@ fn parse_catalog(raw: &str) -> Result<legacy::CatalogFile, ReleaseError> {
                 fields(&entry["source"], &["kind", "repo", "revision", "path"])?;
                 let repo = source.repo.as_deref().unwrap_or("");
                 let revision = source.revision.as_deref().unwrap_or("");
-                if !legacy::valid_git_pin(repo, revision, relative)
+                if !valid_git_pin(repo, revision, relative)
                     || revision == "0000000000000000000000000000000000000000"
                     || entry["source"]["repo"].as_str() != Some(repo)
                     || entry["source"]["revision"].as_str() != Some(revision)
@@ -834,7 +920,8 @@ fn verify_provenance(
                     ));
                 }
             }
-            Some(transformations) if approved_transformation(&record.destination, transformations) => {}
+            Some(transformations)
+                if approved_transformation(&record.destination, transformations) => {}
             Some(_) => {
                 return Err(error(
                     ReleaseErrorKind::Identity,
@@ -1156,7 +1243,7 @@ fn verify_snapshots(
 
 fn verify_offline_report(
     actual: &OfflineReport,
-    catalog: &legacy::CatalogFile,
+    catalog: &CatalogFile,
     envelope: &ReleaseEnvelope,
     snapshots: &BTreeMap<(String, String), InfraSourceSnapshot>,
     git_count: usize,
@@ -1197,7 +1284,7 @@ fn verify_offline_report(
         infra_source_snapshots_only_count: envelope.infra_source_snapshots.len(),
         packages,
     };
-    if actual != &expected || not_read != 28 {
+    if actual != &expected {
         return Err(error(ReleaseErrorKind::Identity, "offline_report_mismatch"));
     }
     Ok(not_read)
@@ -1268,11 +1355,13 @@ fn validate_proof_declaration(proof: &PackageProof) -> Result<(), ReleaseError> 
 
 fn validate_package(root: &Path, path: &str, name: &str) -> Result<(), ReleaseError> {
     let directory = secure_join(root, path, true)?;
-    legacy::validate_package(&directory, name).map_err(|issue| match issue {
-        legacy::PackageIssue::Format => error(ReleaseErrorKind::Format, "invalid_package"),
-        legacy::PackageIssue::Identity => error(ReleaseErrorKind::Identity, "package_identity"),
-        legacy::PackageIssue::Unsafe => error(ReleaseErrorKind::Unsafe, "unsafe_package"),
-        legacy::PackageIssue::Unavailable => {
+    validate_package_typed(&directory, name, true).map_err(|issue| match issue {
+        PackageValidationError::Format(_) => error(ReleaseErrorKind::Format, "invalid_package"),
+        PackageValidationError::Identity(_) => {
+            error(ReleaseErrorKind::Identity, "package_identity")
+        }
+        PackageValidationError::Unsafe(_) => error(ReleaseErrorKind::Unsafe, "unsafe_package"),
+        PackageValidationError::Unavailable(_) => {
             error(ReleaseErrorKind::Unavailable, "package_unavailable")
         }
     })
@@ -1795,5 +1884,126 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fixture.verify().unwrap_err().code, "invalid_envelope");
+    }
+
+    #[test]
+    fn private_identifier_scan_rejects_private_ipv4_home_paths_and_emails() {
+        // Allowed values pass
+        scan_private_identifiers_text(
+            "docs: 192.0.2.1 198.51.100.42 203.0.113.9 127.0.0.1 0.0.0.0 255.255.255.0 \
+             /Users/example/work /Users/Shared/bin /home/runner/repo --Users-example-Codes-- \
+             _Users_runner_cache owner@example.com dev@sub.example.org ci@foo.test \
+             bot@users.noreply.github.com version=1.2.3.4.5",
+        )
+        .unwrap();
+
+        // Non-documentation IPv4 rejected
+        assert_eq!(
+            scan_private_identifiers_text("host = 10.0.0.1")
+                .unwrap_err()
+                .code,
+            "private_network_address_present"
+        );
+        assert_eq!(
+            scan_private_identifiers_text("host = 192.168.1.50")
+                .unwrap_err()
+                .code,
+            "private_network_address_present"
+        );
+
+        // Personal home paths rejected (slash and dash/underscore encoded)
+        assert_eq!(
+            scan_private_identifiers_text("path = /Users/alice/project")
+                .unwrap_err()
+                .code,
+            "private_home_path_present"
+        );
+        assert_eq!(
+            scan_private_identifiers_text("path = /home/alice/project")
+                .unwrap_err()
+                .code,
+            "private_home_path_present"
+        );
+        assert_eq!(
+            scan_private_identifiers_text("session = --Users-alice-Codes-unrelated--")
+                .unwrap_err()
+                .code,
+            "private_home_path_present"
+        );
+        assert_eq!(
+            scan_private_identifiers_text("session = _Users_bob_work")
+                .unwrap_err()
+                .code,
+            "private_home_path_present"
+        );
+
+        // Non-example e-mails rejected
+        assert_eq!(
+            scan_private_identifiers_text("contact alice@corp.com")
+                .unwrap_err()
+                .code,
+            "private_email_present"
+        );
+    }
+
+    #[test]
+    fn verify_rejects_private_identifiers_in_release_tree_even_with_redaction_marker() {
+        let cases = [
+            ("10.0.0.1", "private_network_address_present"),
+            ("/Users/alice/repo", "private_home_path_present"),
+            ("/home/alice/repo", "private_home_path_present"),
+            ("--Users-alice-Codes--", "private_home_path_present"),
+            ("alice@corp.com", "private_email_present"),
+        ];
+        let target_rel = "catalog/source-snapshots/infra-skills/83e3275635dfbd80e90b6a5a8be01e91f468c4d2/host-clean/scripts/session_cleanup.py";
+        for (payload, expected_code) in cases {
+            let fixture = RealFixture::new();
+            let target_path = fixture.root.join(target_rel);
+            let mut text = fs::read_to_string(&target_path).unwrap();
+            // Redact the pre-existing F32 occurrence so the only violation is `payload`.
+            text = text.replace(
+                "--Users-feng-Codes-unrelated--",
+                "--Users-example-Codes-unrelated--",
+            );
+            text.push_str(&format!("\n# {payload}\n"));
+            let bytes = text.into_bytes();
+            fs::write(&target_path, &bytes).unwrap();
+
+            // Update provenance sha256/size and mark redact-private-identifiers, then reseal.
+            let prov_path = fixture.root.join(PROVENANCE_PATH);
+            let mut provenance: Provenance =
+                serde_json::from_slice(&fs::read(&prov_path).unwrap()).unwrap();
+            let record = provenance
+                .files
+                .iter_mut()
+                .find(|r| r.destination == target_rel)
+                .unwrap();
+            record.size = bytes.len() as u64;
+            record.sha256 = hex_sha256(&bytes);
+            record.transformations = Some(vec![PRIVATE_REDACTION.to_string()]);
+            fs::write(&prov_path, serde_json::to_vec_pretty(&provenance).unwrap()).unwrap();
+
+            // Update snapshot proof in envelope too.
+            let entries = collect_entries(&fixture.root).unwrap();
+            let mut declared = generated_executables();
+            for r in &provenance.files {
+                declared.insert(r.destination.clone(), r.executable);
+            }
+            let mut envelope = fixture.envelope();
+            for snapshot in &mut envelope.infra_source_snapshots {
+                if target_rel.starts_with(&snapshot.path) {
+                    let p = scoped_proof(&entries, &snapshot.path, &BTreeSet::new(), &declared)
+                        .unwrap();
+                    snapshot.proof.digest = p.digest;
+                    snapshot.proof.size = p.size;
+                    snapshot.proof.file_count = p.file_count;
+                }
+            }
+            fixture.save_envelope(&envelope);
+            fixture.reseal();
+
+            let err = fixture.verify().unwrap_err();
+            assert_eq!(err.code, expected_code, "payload={payload}");
+        }
     }
 }
