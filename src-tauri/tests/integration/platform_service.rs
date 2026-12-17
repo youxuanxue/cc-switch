@@ -1423,3 +1423,86 @@ fn production_apply_lock_competition_has_only_one_applied_winner() {
     );
     assert!(setup.doctor().unwrap().pending_operations.is_empty());
 }
+
+#[test]
+fn fresh_clone_worktree_applies_skill_links_and_device_state_through_service() {
+    let _guard = test_mutex()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset_test_fs();
+    let root = ensure_test_home().join("platform-service-fresh-clone");
+    let _ = fs::remove_dir_all(&root);
+    let home_a = root.join("home-a");
+    use_home(&home_a);
+    let (project_a, package) = project_fixture(&root);
+    let db = Arc::new(Database::memory().unwrap());
+    let service_a = make_service(&db, &home_a, LegacyMode::Production);
+    let plan_a = service_a
+        .plan(PlanRequest::ProjectApply {
+            project_root: project_a.clone(),
+            package_root: package.clone(),
+        })
+        .unwrap();
+    let grant_a = service_a.approve(&plan_a).unwrap();
+    assert_eq!(
+        service_a.apply(&plan_a, &grant_a).unwrap().outcome,
+        ApplyOutcome::Applied
+    );
+
+    // Simulate a fresh clone / worktree on device B: only committable repo
+    // artifacts exist (no .cursor/skills/* symlinks and no device-local state).
+    let worktree_b = root.join("worktree-b");
+    fs::create_dir_all(worktree_b.join(".cursor")).unwrap();
+    copy_tree(
+        &project_a.join(".cc-switch"),
+        &worktree_b.join(".cc-switch"),
+    );
+    copy_tree(
+        &project_a.join(".cursor/rules"),
+        &worktree_b.join(".cursor/rules"),
+    );
+    fs::copy(project_a.join("AGENTS.md"), worktree_b.join("AGENTS.md")).unwrap();
+    assert!(!worktree_b.join(".cursor/skills").exists());
+    assert!(!worktree_b.join(".cc-switch/project-state.json").exists());
+
+    // Read-only CI check passes on the fresh clone without local state.
+    PlatformService::check_project(&worktree_b, &package).unwrap();
+
+    // Production apply through PlatformService must NOT short-circuit to NoOp:
+    // it must create the local skill symlinks and persist device-local state.
+    let home_b = root.join("home-b");
+    use_home(&home_b);
+    let service_b = make_service(&db, &home_b, LegacyMode::Production);
+    let plan_b = service_b
+        .plan(PlanRequest::ProjectApply {
+            project_root: worktree_b.clone(),
+            package_root: package.clone(),
+        })
+        .unwrap();
+    let grant_b = service_b.approve(&plan_b).unwrap();
+    assert_eq!(
+        service_b.apply(&plan_b, &grant_b).unwrap().outcome,
+        ApplyOutcome::Applied
+    );
+    assert!(worktree_b.join(".cursor/skills/spec-pack").is_symlink());
+    assert!(!worktree_b.join(".cc-switch/project-state.json").exists());
+    let states_dir = home_b.join("platform-device/project-states");
+    let state_entries: Vec<_> = fs::read_dir(&states_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(state_entries.len(), 1);
+
+    // A second apply now converges cleanly to NoOp.
+    let plan_b2 = service_b
+        .plan(PlanRequest::ProjectApply {
+            project_root: worktree_b.clone(),
+            package_root: package.clone(),
+        })
+        .unwrap();
+    let grant_b2 = service_b.approve(&plan_b2).unwrap();
+    assert_eq!(
+        service_b.apply(&plan_b2, &grant_b2).unwrap().outcome,
+        ApplyOutcome::NoOp
+    );
+}

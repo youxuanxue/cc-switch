@@ -778,7 +778,14 @@ impl PlatformService {
         operations: &OperationStore,
     ) -> Result<ApplyReport, ServiceError> {
         let grants = GrantStore::new(&self.device_root, &self.device)?;
-        if project::check_with_device(project_root, package_root, Some(&self.device_root)).is_ok() {
+        if matches!(
+            project::is_fully_applied_with_device(
+                project_root,
+                package_root,
+                Some(&self.device_root),
+            ),
+            Ok(true)
+        ) {
             grants.consume(grant, binding, &operation_id)?;
             return Ok(ApplyReport {
                 operation_id,

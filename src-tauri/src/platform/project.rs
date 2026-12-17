@@ -569,6 +569,21 @@ pub(crate) fn check_with_device(
     Ok(plan.report)
 }
 
+/// Strict convergence check for `PlatformService::apply_project`. Unlike
+/// `check_with_device` (which allows a fresh clone/worktree without local skill
+/// symlinks or device state to pass CI check), this requires every local skill
+/// symlink and device-state entry to be present and aligned before returning
+/// `Ok(true)`.
+pub(crate) fn is_fully_applied_with_device(
+    project_root: &Path,
+    package_root: &Path,
+    device_root: Option<&Path>,
+) -> Result<bool, ProjectError> {
+    let (project_root, package_root) = canonical_roots(project_root, package_root)?;
+    let plan = plan_canonical(&project_root, &package_root, device_root, false)?;
+    Ok(plan.operations.is_empty() && !plan.state_changed)
+}
+
 /// Test-only unapproved apply helper. Production code must go through
 /// `PlatformService` and `apply_approved`.
 #[cfg(test)]
