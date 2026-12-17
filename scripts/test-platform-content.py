@@ -436,14 +436,15 @@ def main() -> int:
         def allowlist(root: Path) -> None:
             path = root / "catalog/allowlist.json"
             value = json.loads(path.read_text(encoding="utf-8"))
-            value["sources"][0]["include"].remove("spec-pack")
+            includes = value["sources"][0]["include"]
+            includes.remove("catalog/spec-pack" if "catalog/spec-pack" in includes else "spec-pack")
             write_json(path, value)
             reseal(root)
 
         reject("allowlist-rejected", allowlist, "provenance source not allowlisted")
 
         def deleted_include(root: Path) -> None:
-            destination = "governance/docs/preflight-debt.md"
+            destination = "governance/docs/agent-guides/story-design.md"
             (root / destination).unlink()
             path = root / "catalog/provenance.json"
             value = json.loads(path.read_text(encoding="utf-8"))
@@ -568,23 +569,14 @@ def main() -> int:
         assert untouched_transforms == []
         checks.append("redact-private-unit-tests")
 
-        # The migrated generator retains deterministic behavior but no longer
-        # emits the old sync writer as its producer or remediation command.
-        generator = baseline / "governance/scripts/gen_codex_agents.py"
-        text = generator.read_text(encoding="utf-8")
-        assert "本节由 `dev-rules/sync.sh`" not in text
-        assert '"run: dev-rules/sync.sh --project "' not in text
+        # Legacy dev-rules/sync.sh generator is retired; governance constitution
+        # and contract must not reference legacy sync semantics.
+        assert not (baseline / "governance/scripts/gen_codex_agents.py").exists()
+        constitution = (baseline / "governance/global/CLAUDE.md").read_text(encoding="utf-8")
+        assert "dev-rules/sync.sh" not in constitution
         governance = json.loads((baseline / "governance/governance.json").read_text())
         assert governance["legacy_sync_enabled"] is False
         checks.append("legacy-sync-semantics-disabled")
-
-        result = subprocess.run([
-            sys.executable, "-I", "-B", str(generator), "--self-test",
-        ], cwd=lab, env=dict(env, HOME=str(lab / "builder-home")),
-           capture_output=True, timeout=60, check=False)
-        if result.returncode:
-            raise RuntimeError("generator self-test failed: " + result.stderr.decode(errors="replace"))
-        checks.append("generator-self-test")
 
         notices = [p for p in baseline.rglob("NOTICE") if p.is_file()]
         assert notices == [baseline / "catalog/spec-pack/NOTICE"]

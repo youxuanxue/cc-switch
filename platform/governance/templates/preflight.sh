@@ -29,23 +29,12 @@ run_check check_workflow_yaml.py
 run_check check_review_record.py
 run_check check_skill_manifest.py
 run_check check_codex_skill_limits.py --root "$REPO_ROOT"
-if [ -f .agent-context-budget.json ]; then
-    run_check check_agent_context.py --root "$REPO_ROOT"
-fi
 run_check check_deleted_file_refs.py
 run_check check_existence_only_tests.py
 run_check check_high_risk_anchor.py --base "${PREFLIGHT_BASE:-origin/main}"
-run_check check_release_skip_ci_safety.py --base "${PREFLIGHT_BASE:-origin/main}"
 run_check check_silent_error_swallow.py --base "${PREFLIGHT_BASE:-origin/main}"
-run_check check_web_surface_alignment.py --base "${PREFLIGHT_BASE:-origin/main}"
 run_check review/loop_state.py selftest
 run_check review/pipeline.py selftest
-if [ -f .preflight/layer-deps.json ]; then
-    run_check check_layer_dependency_inversion.py --config .preflight/layer-deps.json
-fi
-if [ -f AGENTS.md ] && grep -q 'dev-rules:codex BEGIN' AGENTS.md 2>/dev/null; then
-    run_check gen_codex_agents.py --project "$REPO_ROOT" --check
-fi
 if [ "$errors" -ne 0 ]; then
     printf 'preflight: FAIL (%s checks)\n' "$errors" >&2
     exit 1

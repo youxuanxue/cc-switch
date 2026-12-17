@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-# Daily desktop entry: source shared egress params, then run antigravity0-app (Antigravity.app via fingerprint chain).
-set -euo pipefail
-# shellcheck source=/dev/null
-[[ -f "${HOME}/.config/cc0/env" ]] && . "${HOME}/.config/cc0/env"
-exec "${HOME}/.local/bin/antigravity0-app" "$@"

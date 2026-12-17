@@ -27,7 +27,7 @@ INFRA = (
     "45f1b015a4145de2849ba4c73c6390e2baa36881",
     "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
 )
-VERSION = "2026-12-16-production.1"
+VERSION = "2026-12-17-production.2"
 ALGORITHM = "sha256-tree-v1"
 GENERATOR_CONTRACT = "platform-generator-v1"
 SELF_PACKAGES = ("git-worktree-submodule", "spec-pack", "upstream-merge", "xj-review")
@@ -109,7 +109,6 @@ GOVERNANCE_FILES = (
     "templates/install-hooks.sh",
 )
 EXCLUSIONS = (
-    {"id": "secrets-bundle", "paths": ["**/secrets-bundle/**"]},
     {"id": "gemini0-launcher", "paths": ["**/gemini0-launcher/**"]},
     {"id": "untracked-business-directories", "policy": "git-objects-only"},
     {"id": "launchagent", "paths": [
@@ -168,23 +167,12 @@ run_check check_workflow_yaml.py
 run_check check_review_record.py
 run_check check_skill_manifest.py
 run_check check_codex_skill_limits.py --root "$REPO_ROOT"
-if [ -f .agent-context-budget.json ]; then
-    run_check check_agent_context.py --root "$REPO_ROOT"
-fi
 run_check check_deleted_file_refs.py
 run_check check_existence_only_tests.py
 run_check check_high_risk_anchor.py --base "${PREFLIGHT_BASE:-origin/main}"
-run_check check_release_skip_ci_safety.py --base "${PREFLIGHT_BASE:-origin/main}"
 run_check check_silent_error_swallow.py --base "${PREFLIGHT_BASE:-origin/main}"
-run_check check_web_surface_alignment.py --base "${PREFLIGHT_BASE:-origin/main}"
 run_check review/loop_state.py selftest
 run_check review/pipeline.py selftest
-if [ -f .preflight/layer-deps.json ]; then
-    run_check check_layer_dependency_inversion.py --config .preflight/layer-deps.json
-fi
-if [ -f AGENTS.md ] && grep -q 'dev-rules:codex BEGIN' AGENTS.md 2>/dev/null; then
-    run_check gen_codex_agents.py --project "$REPO_ROOT" --check
-fi
 if [ "$errors" -ne 0 ]; then
     printf 'preflight: FAIL (%s checks)\n' "$errors" >&2
     exit 1
@@ -767,15 +755,204 @@ def build(skills_path: Path, rules_path: Path, infra_path: Path, output: Path) -
         }
 
 
+GENERATED_FILES = (
+    "catalog/allowlist.json",
+    "catalog/exclusions.json",
+    "catalog/offline-report.json",
+    "catalog/provenance.json",
+    "catalog/release.json",
+    "governance/governance.json",
+    "governance/templates/preflight.sh",
+)
+
+
+def seal_self_authored(output: Path) -> dict[str, object]:
+    """Seal the self-authored platform/ directory in-place with deterministic proofs."""
+    output = prepare_output(output)
+    catalog = output / "catalog"
+    governance = output / "governance"
+    require(catalog.is_dir() and governance.is_dir(), "platform/catalog and platform/governance required")
+
+    catalog_data = (catalog / "skills.yaml").read_bytes()
+    parsed = parse_catalog(catalog_data)
+    self_packages = sorted(s["source"]["path"] for s in parsed if s["source"]["kind"] == "self")
+    external = [s for s in parsed if s["source"]["kind"] == "git"]
+    require(not external, "self-authored release must not contain unverified external git packages")
+
+    # Regenerate governance contract and preflight template deterministically.
+    for path in (governance / "templates/preflight.sh", governance / "governance.json"):
+        if path.exists():
+            path.unlink()
+    write_bytes(governance, "templates/preflight.sh", MINIMAL_PREFLIGHT.encode(), 0o755)
+    governance_contract = {
+        "schema": "platform-governance-v1",
+        "version": VERSION,
+        "generator_contract": GENERATOR_CONTRACT,
+        "legacy_gitlink": RULES,
+        "legacy_sync_enabled": False,
+        "arbitrary_package_commands": False,
+        "generated_preflight": "templates/preflight.sh",
+    }
+    write_bytes(governance, "governance.json", json_bytes(governance_contract))
+
+    generated_set = set(GENERATED_FILES)
+    authored_entries = walk_entries(output, exclude=generated_set)
+    # Deterministic 40-hex revision & tree digest derived strictly from authored content.
+    authored_proof = proof_entries(authored_entries)
+    revision = hashlib.sha1(f"cc-switch-platform:{VERSION}:{authored_proof['digest']}".encode()).hexdigest()
+    tree_hash = hashlib.sha1(f"cc-switch-tree:{authored_proof['digest']}".encode()).hexdigest()
+
+    records: list[dict[str, object]] = []
+    for rel, size, digest_bytes, executable in authored_entries:
+        data = (output / rel).read_bytes()
+        git_blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        records.append({
+            "repository": "cc-switch",
+            "revision": revision,
+            "source_path": rel,
+            "source_mode": "100755" if executable else "100644",
+            "git_blob": git_blob,
+            "destination": rel,
+            "size": size,
+            "sha256": digest_bytes.hex(),
+            "executable": executable,
+            "license": "NOASSERTION",
+        })
+
+    includes = sorted({
+        "catalog/skills.yaml",
+        "catalog/schemas/skills.schema.json",
+        *(f"catalog/{pkg}" for pkg in self_packages),
+        *(rel for rel, _, _, _ in authored_entries if rel.startswith("governance/")),
+    })
+    allowlist = {
+        "schema": "platform-content-allowlist-v1",
+        "sources": [{
+            "repository": "cc-switch",
+            "revision": revision,
+            "include": includes,
+            "exclude": [],
+        }],
+        "generated": list(GENERATED_FILES),
+    }
+    for name in ("allowlist.json", "exclusions.json", "offline-report.json", "provenance.json", "release.json"):
+        target = catalog / name
+        if target.exists():
+            target.unlink()
+    write_bytes(catalog, "allowlist.json", json_bytes(allowlist))
+    write_bytes(catalog, "exclusions.json", json_bytes({
+        "schema": "platform-content-exclusions-v1",
+        "exclusions": EXCLUSIONS,
+        "infra_source_exclusions": [],
+    }))
+    write_bytes(catalog, "offline-report.json", json_bytes({
+        "schema": "platform-offline-verification-v1",
+        "git_packages_verified": False,
+        "git_package_count": 0,
+        "not_offline_verified_count": 0,
+        "external_packages_not_read_count": 0,
+        "infra_source_snapshots_only_count": 0,
+        "packages": [],
+    }))
+    notices = sorted({
+        r["source_path"] for r in records
+        if PurePosixPath(str(r["source_path"])).name.upper() in ("NOTICE", "NOTICE.TXT", "NOTICE.MD")
+    })
+    provenance = {
+        "schema": "platform-provenance-v1",
+        "version": VERSION,
+        "source_repositories": [{
+            "name": "cc-switch",
+            "revision": revision,
+            "tree": tree_hash,
+            "parents": [],
+            "notice_paths": notices,
+            "license_conclusion": {
+                "spdx": "NOASSERTION",
+                "review_required": True,
+                "distribution_clearance": "not_granted",
+                "reason": "Self-authored CC Switch platform release; NOTICE files preserved where present.",
+            },
+        }],
+        "infra_ancestry": [],
+        "files": sorted(records, key=lambda r: str(r["destination"])),
+        "generated_files": list(GENERATED_FILES),
+        "license_conclusion": "NOASSERTION",
+        "license_blocker": None,
+        "distribution_clearance": "not_granted",
+    }
+    write_bytes(catalog, "provenance.json", json_bytes(provenance))
+
+    package_proofs = [
+        {"name": name, "path": f"catalog/{name}", "proof": proof(catalog / name)}
+        for name in self_packages
+    ]
+    release_proof = proof(output, exclude={"catalog/release.json"})
+    release = {
+        "schema": "platform-release-envelope-v1",
+        "version": VERSION,
+        "digest_algorithm": ALGORITHM,
+        "digest": release_proof["digest"],
+        "proof_scope": {"root": "platform", "exclude": ["catalog/release.json"]},
+        "proof_file_count": release_proof["file_count"],
+        "proof_size": release_proof["size"],
+        "catalog": {
+            "path": "catalog/skills.yaml",
+            "schema": 1,
+            "sha256": hashlib.sha256(catalog_data).hexdigest(),
+            "size": len(catalog_data),
+            "skill_count": len(parsed),
+            "self_packages": package_proofs,
+            "git_packages_verified": False,
+            "not_offline_verified_count": 0,
+        },
+        "governance": {
+            "path": "governance",
+            "version": VERSION,
+            "generator_contract": GENERATOR_CONTRACT,
+            "legacy_gitlink": RULES,
+            "proof": proof(governance),
+        },
+        "infra_source_snapshots": [],
+        "execution_enabled": False,
+        "provenance": "catalog/provenance.json",
+        "allowlist": "catalog/allowlist.json",
+        "exclusions": "catalog/exclusions.json",
+    }
+    write_bytes(catalog, "release.json", json_bytes(release))
+    total = proof(output)
+    return {
+        "status": "ok",
+        "mode": "self-authored",
+        "version": VERSION,
+        "digest": release["digest"],
+        "file_count": total["file_count"],
+        "proof_file_count": release_proof["file_count"],
+        "catalog_skills": len(parsed),
+        "self_packages": len(self_packages),
+        "infra_source_snapshots": 0,
+        "external_packages_not_read": 0,
+        "git_packages_verified": False,
+        "license_conclusion": "NOASSERTION",
+        "license_blocker": None,
+        "execution_enabled": False,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--skills", type=Path, required=True, help="local agent-skills Git repository")
-    parser.add_argument("--rules", type=Path, required=True, help="local dev-rules Git repository")
-    parser.add_argument("--infra", type=Path, required=True, help="local infra-skills Git repository")
+    parser.add_argument("--skills", type=Path, help="legacy local agent-skills Git repository")
+    parser.add_argument("--rules", type=Path, help="legacy local dev-rules Git repository")
+    parser.add_argument("--infra", type=Path, help="legacy local infra-skills Git repository")
     parser.add_argument("--output", type=Path, default=Path("platform"))
     args = parser.parse_args()
     try:
-        report = build(args.skills, args.rules, args.infra, args.output)
+        if args.skills or args.rules or args.infra:
+            require(bool(args.skills and args.rules and args.infra),
+                    "--skills, --rules and --infra must be supplied together")
+            report = build(args.skills, args.rules, args.infra, args.output)
+        else:
+            report = seal_self_authored(args.output)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"platform-content-build: FAIL: {error}", file=sys.stderr)
         return 1

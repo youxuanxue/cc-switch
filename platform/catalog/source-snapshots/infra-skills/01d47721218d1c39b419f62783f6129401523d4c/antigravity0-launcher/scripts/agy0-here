@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-# Daily CLI entry: source shared egress params, then run agy0 (Antigravity CLI `agy` via the cc0
-# fingerprint chain — all traffic out via gost -> socks5://CC0_SOCKS5 (:1114) -> CC0_EXPECT_EGRESS_IP).
-set -euo pipefail
-[[ -f "${HOME}/.config/cc0/env" ]] && . "${HOME}/.config/cc0/env"
-exec "${HOME}/.local/bin/agy0" "$@"

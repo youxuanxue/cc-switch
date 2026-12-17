@@ -32,12 +32,10 @@ const RULES_OUTPUT: &str = ".cursor/rules";
 const SKILLS_OUTPUT: &str = ".cursor/skills";
 const GOVERNANCE_OUTPUT: &str = ".cc-switch/governance";
 const AGENTS_SOURCE: &str = "global/CLAUDE.md";
-const SUPPORT_DIRECTORIES: [&str; 5] = ["docs", "schemas", "scripts", "templates", "global/hooks"];
+const SUPPORT_DIRECTORIES: [&str; 3] = ["docs", "scripts", "templates"];
 const SUPPORT_FILES: [&str; 1] = ["governance.json"];
-const REQUIRED_SUPPORT_FILES: [&str; 5] = [
+const REQUIRED_SUPPORT_FILES: [&str; 3] = [
     "governance.json",
-    "schemas/review.schema.json",
-    "schemas/skill.schema.json",
     "scripts/review/pipeline.py",
     "templates/preflight.sh",
 ];
@@ -2481,18 +2479,16 @@ mod tests {
 
         let first = apply(&fixture.project, &fixture.package).unwrap();
         assert!(first.changed);
-        assert_eq!(first.rule_count, 3);
-        assert_eq!(first.skill_count, 4);
+        assert_eq!(first.rule_count, 2);
+        assert_eq!(first.skill_count, 9);
         assert_eq!(
             fs::read(fixture.project.join(".cursor/rules/product-dev.mdc")).unwrap(),
             fs::read(fixture.package.join("rules/product-dev.mdc")).unwrap()
         );
         for path in [
             "templates/preflight.sh",
-            "schemas/review.schema.json",
-            "schemas/skill.schema.json",
             "scripts/review/pipeline.py",
-            "global/hooks/gh-pr-guard.py",
+            "docs/agent-guides/story-design.md",
         ] {
             assert_eq!(
                 fs::read(fixture.project.join(GOVERNANCE_OUTPUT).join(path)).unwrap(),
@@ -2583,7 +2579,7 @@ mod tests {
         write(
             &fixture.project.join("AGENTS.md"),
             agents
-                .replace("# Claude Code", "# Edited managed")
+                .replace("# 全局工作宪法", "# Edited managed")
                 .as_bytes(),
         );
         assert_eq!(
@@ -2603,7 +2599,7 @@ mod tests {
             &fixture
                 .project
                 .join(GOVERNANCE_OUTPUT)
-                .join("schemas/review.schema.json"),
+                .join("scripts/review/pipeline.py"),
             b"externally changed\n",
         );
         assert_eq!(

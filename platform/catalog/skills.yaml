@@ -1,313 +1,45 @@
 schema: 1
-
 skills:
-  - name: antigravity0-launcher
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/youxuanxue/infra-skills.git
-      revision: 01d47721218d1c39b419f62783f6129401523d4c
-      path: antigravity0-launcher
-
-  - name: brainstorming
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/brainstorming
-
-  - name: cc0-claude0-launcher
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/youxuanxue/infra-skills.git
-      revision: 01d47721218d1c39b419f62783f6129401523d4c
-      path: cc0-claude0-launcher
-
-  - name: chatgpt0-launcher
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/youxuanxue/infra-skills.git
-      revision: 01d47721218d1c39b419f62783f6129401523d4c
-      path: chatgpt0-launcher
-
-  - name: citation-management
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/citation-management
-
   - name: clash-overlay
     recommended: false
     source:
-      kind: git
-      repo: https://github.com/youxuanxue/infra-skills.git
-      revision: 45f1b015a4145de2849ba4c73c6390e2baa36881
+      kind: self
       path: clash-overlay
-
-  - name: codex0-launcher
+  - name: egress-launcher
     recommended: false
     source:
-      kind: git
-      repo: https://github.com/youxuanxue/infra-skills.git
-      revision: 01d47721218d1c39b419f62783f6129401523d4c
-      path: codex0-launcher
-
-  - name: dispatching-parallel-agents
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/dispatching-parallel-agents
-
-  - name: executing-plans
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/executing-plans
-
-  - name: experimental-design
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/experimental-design
-
-  - name: exploratory-data-analysis
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/exploratory-data-analysis
-
-  - name: finishing-a-development-branch
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/finishing-a-development-branch
-
+      kind: self
+      path: egress-launcher
   - name: git-worktree-submodule
     recommended: true
     source:
       kind: self
       path: git-worktree-submodule
-
   - name: host-clean
     recommended: false
     source:
-      kind: git
-      repo: https://github.com/youxuanxue/infra-skills.git
-      revision: 83e3275635dfbd80e90b6a5a8be01e91f468c4d2
+      kind: self
       path: host-clean
-
-  - name: hypothesis-generation
+  - name: lightsail-socks
     recommended: false
     source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/hypothesis-generation
-
-  - name: lightsail-fingerprint-proxy
+      kind: self
+      path: lightsail-socks
+  - name: secrets-bundle
     recommended: false
     source:
-      kind: git
-      repo: https://github.com/youxuanxue/infra-skills.git
-      revision: 01d47721218d1c39b419f62783f6129401523d4c
-      path: lightsail-fingerprint-proxy
-
-  - name: paper-lookup
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/paper-lookup
-
-  - name: peer-review
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/peer-review
-
-  - name: receiving-code-review
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/receiving-code-review
-
-  - name: requesting-code-review
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/requesting-code-review
-
-  - name: scholar-evaluation
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/scholar-evaluation
-
-  - name: scientific-brainstorming
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/scientific-brainstorming
-
-  - name: scientific-critical-thinking
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/scientific-critical-thinking
-
-  - name: scientific-schematics
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/scientific-schematics
-
-  - name: scientific-visualization
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/scientific-visualization
-
+      kind: self
+      path: secrets-bundle
   - name: spec-pack
     recommended: false
     source:
       kind: self
       path: spec-pack
-
-  - name: statistical-analysis
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/statistical-analysis
-
-  - name: statistical-power
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/K-Dense-AI/scientific-agent-skills.git
-      revision: 4d97e293dc6f604fb6b63dcd49b9028df413d65b
-      path: skills/statistical-power
-
-  - name: subagent-driven-development
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/subagent-driven-development
-
-  - name: systematic-debugging
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/systematic-debugging
-
-  - name: test-driven-development
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/test-driven-development
-
-  - name: twin
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/youxuanxue/twin.git
-      revision: 1b8f7c9598c891ebd177a953b4b27c075d65c8d5
-      path: skills/twin
-
   - name: upstream-merge
     recommended: false
     source:
       kind: self
       path: upstream-merge
-
-  - name: using-git-worktrees
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/using-git-worktrees
-
-  - name: using-superpowers
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/using-superpowers
-
-  - name: verification-before-completion
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/verification-before-completion
-
-  - name: wechat-multiopen
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/youxuanxue/infra-skills.git
-      revision: 01d47721218d1c39b419f62783f6129401523d4c
-      path: wechat-multiopen
-
-  - name: writing-plans
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/obra/superpowers.git
-      revision: b36e0829c6d0140e93cfef2ca599b1b07d4a7797
-      path: skills/writing-plans
-
-  # CodeG adds the package.json needed when writing-skills runs standalone.
-  - name: writing-skills
-    recommended: false
-    source:
-      kind: git
-      repo: https://github.com/youxuanxue/codeg.git
-      revision: a80ba0c4ee59c9faa9eb0e20148e068204fc95fd
-      path: src-tauri/experts/skills/writing-skills
-
   - name: xj-review
     recommended: true
     source:

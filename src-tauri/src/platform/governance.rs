@@ -397,7 +397,7 @@ mod tests {
         let platform = real_platform();
         let project = ProjectFixture::new(&platform);
         let verified = project.verify(&platform).unwrap();
-        assert_eq!(verified.version(), "2026-12-16-production.1");
+        assert_eq!(verified.version(), "2026-12-17-production.2");
         assert_eq!(verified.digest(), project.lock.digest);
         assert_eq!(verified.legacy_gitlink().path, "vendor/dev-rules");
         assert_eq!(verified.payload(), platform.join("governance"));

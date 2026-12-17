@@ -13,95 +13,36 @@
     {
       "exclude": [],
       "include": [
-        "skills.yaml",
-        "schemas/skills.schema.json",
-        "git-worktree-submodule",
-        "spec-pack",
-        "upstream-merge",
-        "xj-review"
+        "catalog/clash-overlay",
+        "catalog/egress-launcher",
+        "catalog/git-worktree-submodule",
+        "catalog/host-clean",
+        "catalog/lightsail-socks",
+        "catalog/schemas/skills.schema.json",
+        "catalog/secrets-bundle",
+        "catalog/skills.yaml",
+        "catalog/spec-pack",
+        "catalog/upstream-merge",
+        "catalog/xj-review",
+        "governance/docs/agent-guides/high-risk-development.md",
+        "governance/docs/agent-guides/story-design.md",
+        "governance/global/CLAUDE.md",
+        "governance/rules/product-dev.mdc",
+        "governance/rules/test-philosophy.mdc",
+        "governance/scripts/check_approved_docs.py",
+        "governance/scripts/check_codex_skill_limits.py",
+        "governance/scripts/check_deleted_file_refs.py",
+        "governance/scripts/check_existence_only_tests.py",
+        "governance/scripts/check_high_risk_anchor.py",
+        "governance/scripts/check_silent_error_swallow.py",
+        "governance/scripts/check_workflow_yaml.py",
+        "governance/scripts/preflight_common.py",
+        "governance/scripts/review/__init__.py",
+        "governance/scripts/review/loop_state.py",
+        "governance/scripts/review/pipeline.py"
       ],
-      "repository": "agent-skills",
-      "revision": "388f19825be19637958855aff0c9d0d0699131c5"
-    },
-    {
-      "exclude": [],
-      "include": [
-        "docs/agent-guides/high-risk-development.md",
-        "docs/agent-guides/rules-operations.md",
-        "docs/agent-guides/story-design.md",
-        "docs/preflight-debt.md",
-        "global/CLAUDE.md",
-        "global/hooks/gh-pr-guard.py",
-        "rules/dev-rules-convention.mdc",
-        "rules/product-dev.mdc",
-        "rules/test-philosophy.mdc",
-        "schemas/review.schema.json",
-        "schemas/skill.schema.json",
-        "scripts/_schema_lite.py",
-        "scripts/check_agent_context.py",
-        "scripts/check_approved_docs.py",
-        "scripts/check_codex_skill_limits.py",
-        "scripts/check_deleted_file_refs.py",
-        "scripts/check_existence_only_tests.py",
-        "scripts/check_high_risk_anchor.py",
-        "scripts/check_layer_dependency_inversion.py",
-        "scripts/check_release_skip_ci_safety.py",
-        "scripts/check_review_record.py",
-        "scripts/check_silent_error_swallow.py",
-        "scripts/check_skill_manifest.py",
-        "scripts/check_web_surface_alignment.py",
-        "scripts/check_workflow_yaml.py",
-        "scripts/gen_codex_agents.py",
-        "scripts/preflight_common.py",
-        "scripts/review/__init__.py",
-        "scripts/review/loop_state.py",
-        "scripts/review/pipeline.py",
-        "templates/install-hooks.sh"
-      ],
-      "repository": "dev-rules",
-      "revision": "2a653460a02c23a3be652c9418db1cd5a3bb0e50"
-    },
-    {
-      "exclude": [],
-      "include": [
-        "antigravity0-launcher",
-        "cc0-claude0-launcher",
-        "chatgpt0-launcher",
-        "codex0-launcher",
-        "lightsail-fingerprint-proxy",
-        "wechat-multiopen"
-      ],
-      "repository": "infra-skills",
-      "revision": "01d47721218d1c39b419f62783f6129401523d4c"
-    },
-    {
-      "exclude": [
-        "clash-overlay/bootstrap.sh",
-        "clash-overlay/custom/overlay.yaml",
-        "clash-overlay/scripts/install-clash-agents.sh"
-      ],
-      "include": [
-        "clash-overlay"
-      ],
-      "repository": "infra-skills",
-      "revision": "45f1b015a4145de2849ba4c73c6390e2baa36881"
-    },
-    {
-      "exclude": [
-        "host-clean/scripts/cargo_boundary/cli.py",
-        "host-clean/scripts/cargo_boundary/schedule.py",
-        "host-clean/scripts/go_boundary/install.py",
-        "host-clean/scripts/go_boundary/launchagent.py",
-        "host-clean/scripts/host_clean.py",
-        "host-clean/scripts/test_cargo_gc.py",
-        "host-clean/scripts/test_go_boundary.py",
-        "host-clean/scripts/test_host.py"
-      ],
-      "include": [
-        "host-clean"
-      ],
-      "repository": "infra-skills",
-      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2"
+      "repository": "cc-switch",
+      "revision": "06bd001abbaeb48b8f1035ee1e16972313fcadde"
     }
   ]
 }

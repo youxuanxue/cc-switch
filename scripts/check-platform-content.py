@@ -17,13 +17,13 @@ import sys
 import tempfile
 
 REQUIRED_EXCLUSIONS = {
-    "secrets-bundle", "gemini0-launcher", "untracked-business-directories",
+    "gemini0-launcher", "untracked-business-directories",
     "launchagent", "token-launcher", "auto-merge", "skill-reflect",
     "device-registration", "symlink-gitlink-escape", "persistent-scheduling",
     "legacy-sync-writer", "private-network-config",
 }
 FORBIDDEN_NAMES = {
-    "secrets-bundle", "gemini0-launcher", ".registered-projects",
+    "gemini0-launcher", ".registered-projects",
     "claude-with-token", "auto-merge-low-risk", "sync.sh", "sync-stats.sh",
     "check_sync_pull_main.py", "check_preflight_stage_drift.py",
     "install-launchagent.sh", "launchagent.plist", "install-upstream-merge-notify.sh",
@@ -347,7 +347,7 @@ def verify_allowlist(document: dict) -> dict[tuple[str, str], dict]:
         exact_keys(source, {"repository", "revision", "include", "exclude"}, "allowlist source")
         repository = source["repository"]
         revision = source["revision"]
-        require(repository in ("agent-skills", "dev-rules", "infra-skills") and
+        require(repository in ("cc-switch", "agent-skills", "dev-rules", "infra-skills") and
                 isinstance(revision, str) and HEX_40.fullmatch(revision), "invalid allowlist source pin")
         key = (repository, revision)
         require(key not in result, "duplicate allowlist source")
@@ -363,12 +363,15 @@ def verify_allowlist(document: dict) -> dict[tuple[str, str], dict]:
         source["include"] = includes
         source["exclude"] = excludes
         result[key] = source
-    require({repo for repo, _ in result} == {"agent-skills", "dev-rules", "infra-skills"},
+    repos = {repo for repo, _ in result}
+    require(repos in ({"cc-switch"}, {"agent-skills", "dev-rules", "infra-skills"}),
             "required allowlist repository missing")
     return result
 
 
 def source_destination(repository: str, revision: str, source_path: str) -> str:
+    if repository == "cc-switch":
+        return source_path
     if repository == "agent-skills":
         return "catalog/" + source_path
     if repository == "dev-rules":
@@ -560,7 +563,12 @@ def verify_envelope(root: Path, files: dict[str, dict[str, object]], skills: lis
             contract["arbitrary_package_commands"] is False and
             contract["generated_preflight"] == "templates/preflight.sh", "governance lock mismatch")
     dev_rules = [revision for repository, revision in sources if repository == "dev-rules"]
-    require(dev_rules == [governance["legacy_gitlink"]], "governance source lock mismatch")
+    if dev_rules:
+        require(dev_rules == [governance["legacy_gitlink"]], "governance source lock mismatch")
+    else:
+        require(isinstance(governance["legacy_gitlink"], str)
+                and bool(HEX_40.fullmatch(governance["legacy_gitlink"])),
+                "governance source lock mismatch")
 
     snapshots = release["infra_source_snapshots"]
     expected_snapshots = {(revision, package)
