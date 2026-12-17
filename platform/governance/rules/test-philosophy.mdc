@@ -25,7 +25,7 @@ alwaysApply: true
 
 ## 2. 风险升级到完整 Story 路径
 
-风险仅由 `product-dev.mdc` 裁决。新增页面/接口、状态机、安全或基础设施行为变化，只有同时达到高风险才进入完整 Story。此时读 `dev-rules/docs/agent-guides/story-design.md`；其余只补对应核心测试。
+风险仅由 `product-dev.mdc` 裁决。新增页面/接口、状态机、安全或基础设施行为变化，只有同时达到高风险才进入完整 Story。此时读 `.cc-switch/governance/docs/agent-guides/story-design.md`；其余只补对应核心测试。
 
 ## 3. 验证纪律（所有路径必须）
 
@@ -51,7 +51,7 @@ e2e 必须由 Playwright 真实浏览器走到用户可见 UI。API-only/直调 
 
 ### 禁止存在性测试
 
-只断言存在/非空/行数、报告已生成或用 grep 代替行为验证，不能作为验收依据。断言返回结果、副作用或运行时行为；`dev-rules/scripts/check_existence_only_tests.py` 为机械门禁。
+只断言存在/非空/行数、报告已生成或用 grep 代替行为验证，不能作为验收依据。断言返回结果、副作用或运行时行为；`.cc-switch/governance/scripts/check_existence_only_tests.py` 为机械门禁。
 
 ### 诚实报告
 
@@ -59,7 +59,7 @@ e2e 必须由 Playwright 真实浏览器走到用户可见 UI。API-only/直调 
 
 ## 10. 故事推导（测什么）
 
-完整 Story 启用时读 `dev-rules/docs/agent-guides/story-design.md` §10（角色/能力、生命周期、事件、防御需求）。
+完整 Story 启用时读 `.cc-switch/governance/docs/agent-guides/story-design.md` §10（角色/能力、生命周期、事件、防御需求）。
 
 ## 11. 用例设计（四类风险 + 维度矩阵）
 

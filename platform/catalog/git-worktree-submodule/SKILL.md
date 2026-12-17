@@ -17,7 +17,7 @@ WTREE="$(python3 git-worktree-submodule/scripts/wtree.py script-path)"
 
 ## Human CLI (not for agents)
 
-Humans create an isolated worktree and start an interactive session with **`wts`** (`dev-rules/global/bin/wts` → `~/.local/bin/wts` via `sync.sh`):
+Humans create an isolated worktree and start an interactive session with **`wts`** (`~/.local/bin/wts`):
 
 ```bash
 cd ~/Codes/<repo>
@@ -72,16 +72,6 @@ python3 "$WTREE" remove --repo . --path ../<repo>-wt-<slug> --force
 ```
 
 Lower-level `add`, `open-workspace`, and escape hatches (`--base`, `--reuse-branch`) remain in `wtree.py --help`.
-
-## Managed Cleanup Provider Contract
-
-`host-clean` (owned by [infra-skills](https://github.com/youxuanxue/infra-skills), catalogued here) is the sole operator entry point for automatic Git cleanup. It uses `managed-status --json` for read-only scan/plan inventory and `cleanup-merged --json` once per repository during apply. Do not use `cleanup-merged` for ad hoc target selection. The apply call carries hidden orchestration bindings for the planned Git common directory and exact `(item_type, path, branch, head)` target set; these are intentionally suppressed from public help.
-
-`wtree.py` records creation ownership in durable `<git-common-dir>/wtree-managed.json`. A valid current `source=create` record is migration evidence for pre-registry worktrees; removal changes the entry to `worktree-removed`, and successful branch deletion retires it. The registry, not a name pattern, proves ownership through branch retirement.
-
-Only a registered helper-owned worktree and its recorded local branch can be candidates. Under the repository lock and before fetch or deletion, `wtree.py` re-resolves the common directory and managed inventory. Repository identity drift is `repo-identity-changed`; any added, removed, or changed planned target is `repo-plan-mismatch`. It then fetches exact `origin/main`, revalidates ownership, clean/active/merged state, refreshes active-process detection immediately before each candidate removal, and removes the worktree without force before attempting `git branch -d`. Automatic cleanup never uses force, never deletes remote branches, and never archives Git objects. Manual, imported, switched, detached, name-only, dirty, active, unmerged, or uncertain targets remain preserved with reason codes. Checked-out Git submodules are visible as preserved `repository-submodule` repositories and are not independently mutated when their superproject is discovered in the same run.
-
-For stale ownership records, run `reconcile-registry --repo <repo> --json` first, then add `--apply` to back up and retire only records whose worktree path, Git registration, and local branch are all absent. Existing branches, paths, registrations, and uncertain filesystem states remain preserved. This command never deletes worktrees or branches; reclamation still belongs to `host-clean`.
 
 ## Session switch (per platform)
 

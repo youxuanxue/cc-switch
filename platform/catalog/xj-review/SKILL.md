@@ -46,7 +46,7 @@ description: >-
 2. **preflight 文本的解析交给确定性脚本，不要让模型肉眼转 finding。** 运行 `pipeline find`（脚本在 dev-rules submodule 内自包含；审 dev-rules 仓库自身时去掉 `dev-rules/` 前缀，与 `loop_state.py` 同）：
 
    ```bash
-   python3 dev-rules/scripts/review/pipeline.py find --scope origin/main...HEAD --preflight /tmp/xj-review-preflight.txt --json
+   python3 <xj-review-skill-dir>/scripts/review/pipeline.py find --scope origin/main...HEAD --preflight /tmp/xj-review-preflight.txt --json
    ```
 
    它机械产出三样：每个 preflight `FAIL:` 段 → 一条 `severity≥high` finding 草稿（**置信度高于模型推断**，直接进 findings）；warn-only 点（`|| true` / `--no-verify` / `except: pass`）→ 候选清单（机械保证**召回**，模型逐项判断是否掩盖真实失败、合法 cleanup 放过）；diff 的「文件 × 维度」扇出矩阵，界定每个并行审查单元。preflight `PASS` 的维度不再由模型重复质疑。
@@ -106,7 +106,7 @@ description: >-
 扇出维度由确定性查表给出，模型不再每轮回忆该审哪些——运行 `pipeline dimensions`：
 
 ```bash
-python3 dev-rules/scripts/review/pipeline.py dimensions --risk <low|normal|high> --mode <concise|full_conformance> --json
+python3 <xj-review-skill-dir>/scripts/review/pipeline.py dimensions --risk <low|normal|high> --mode <concise|full_conformance> --json
 ```
 
 按返回的每个维度 × 上一步 `find` 扇出矩阵里的文件，逐 (维度, 文件) 单元做真判断。各维度覆盖：
@@ -142,9 +142,9 @@ python3 dev-rules/scripts/review/pipeline.py dimensions --risk <low|normal|high>
 `adversarial-verify` / `dedup` 的 findings 输入必须显式选一种，禁止把 JSON 文本误当文件名：
 
 ```bash
-python3 dev-rules/scripts/review/pipeline.py adversarial-verify --findings-file /tmp/raw-findings.json --json
-python3 dev-rules/scripts/review/pipeline.py dedup --findings-file - --json < /tmp/verified-findings.json
-python3 dev-rules/scripts/review/pipeline.py dedup --findings-json "$verified_findings_json" --json
+python3 <xj-review-skill-dir>/scripts/review/pipeline.py adversarial-verify --findings-file /tmp/raw-findings.json --json
+python3 <xj-review-skill-dir>/scripts/review/pipeline.py dedup --findings-file - --json < /tmp/verified-findings.json
+python3 <xj-review-skill-dir>/scripts/review/pipeline.py dedup --findings-json "$verified_findings_json" --json
 ```
 
 `--findings-file -` 读 stdin；`--findings PATH` 仅是旧文件参数的兼容别名。`--findings-file` 与 `--findings-json` 互斥。
@@ -188,28 +188,28 @@ findings 列表的去重、severity 排序与 `R-00x` 编号由 `pipeline dedup`
 
 确定性自动化运营和运维：reviewer 工作不是发现问题，而是把 PR 推到可合并状态。`needs-fix` 触发以下默认动作，**不再等用户单独发出"请修复"指令**。
 
-**循环计数与熔断不由模型手数。** 四个阈值——大循环（§115/§128 合并预算）、同一脚本连续失败、同一 finding 未修掉、同一 CI job 连续失败——全部由确定性脚本 `loop_state.py` 派生（阈值是查表，正属「确定性自动化运营和运维」必须脚本化的类目）。模型只在决策点调用它并**逐字转发** `verdict=`；读到 `verdict=halt` 立即 stop-the-line（全局 `CLAUDE.md` §2）：把 `reason=` 明示给用户、停止循环，不要自己判断"第几轮"。脚本在 dev-rules submodule 内、自包含可直接按路径执行——下文统一写 `dev-rules/scripts/review/loop_state.py`（**审 dev-rules 仓库自身时去掉 `dev-rules/` 前缀**）；状态存 `/tmp`，按 `--key` 隔离。`--key` 用 PR 标识（如 `owner/repo#123`），进入闭环时初始化一次，并把 §1 判定的 `risk_level` 传进去（风险判定仍是模型判断，脚本只据此施加确定性后果——**高风险在 push 前 halt**，见步骤 4）：
+**循环计数与熔断不由模型手数。** 四个阈值——大循环（§115/§128 合并预算）、同一脚本连续失败、同一 finding 未修掉、同一 CI job 连续失败——全部由确定性脚本 `loop_state.py` 派生（阈值是查表，正属「确定性自动化运营和运维」必须脚本化的类目）。模型只在决策点调用它并**逐字转发** `verdict=`；读到 `verdict=halt` 立即 stop-the-line（全局 `CLAUDE.md` §2）：把 `reason=` 明示给用户、停止循环，不要自己判断"第几轮"。脚本在 dev-rules submodule 内、自包含可直接按路径执行——下文统一写 `<xj-review-skill-dir>/scripts/review/loop_state.py`（**审 dev-rules 仓库自身时去掉 `dev-rules/` 前缀**）；状态存 `/tmp`，按 `--key` 隔离。`--key` 用 PR 标识（如 `owner/repo#123`），进入闭环时初始化一次，并把 §1 判定的 `risk_level` 传进去（风险判定仍是模型判断，脚本只据此施加确定性后果——**高风险在 push 前 halt**，见步骤 4）：
 
 ```bash
-python3 dev-rules/scripts/review/loop_state.py init --key <owner/repo#PR> --risk <low|normal|high>
+python3 <xj-review-skill-dir>/scripts/review/loop_state.py init --key <owner/repo#PR> --risk <low|normal|high>
 ```
 
-1. **每轮开始登记大循环**：`python3 dev-rules/scripts/review/loop_state.py round-start --key <K>`，转发 `verdict`；halt 即停。
+1. **每轮开始登记大循环**：`python3 <xj-review-skill-dir>/scripts/review/loop_state.py round-start --key <K>`，转发 `verdict`；halt 即停。
 2. **逐 finding 修**：按 `critical → high → medium → low` 顺序处理；同级按 R-编号。`suggested_fix` 是参考，不是契约——以理解问题本质优先。
 3. **每轮必跑机械门禁**：修复后不得用 §0 的 freshness helper 跳过 full preflight；旧证明只覆盖旧 tree。直接运行 `scripts/preflight.sh`（无则项目等价物如 `verify-rules.sh`），加上项目 unit/integration 测试套件与相关 linter。每跑一个门禁脚本登记一次结果，失败就修：
    ```bash
-   python3 dev-rules/scripts/review/loop_state.py record --key <K> --kind script --id <preflight|pytest|ruff|...> --outcome <pass|fail>
+   python3 <xj-review-skill-dir>/scripts/review/loop_state.py record --key <K> --kind script --id <preflight|pytest|ruff|...> --outcome <pass|fail>
    ```
 4. **commit（可本地） → push 前过 gate**：commit message 推荐 `fix(scope): address R-001..R-NNN — <summary>` 形态；遵循项目的 commit marker 规则（`no-web-impact` 等）。本地 commit 便宜可逆、直接做；但 **push 是推进 PR 的对外动作，push 前必须过 gate**：
    ```bash
-   python3 dev-rules/scripts/review/loop_state.py gate --key <K>
+   python3 <xj-review-skill-dir>/scripts/review/loop_state.py gate --key <K>
    ```
    - `verdict=continue`（低 / 常规风险）→ 正常 push。
    - `verdict=halt`（高风险）→ **不要 push**：把已 commit 的 fix diff 呈给用户、等其明确批准再 push。高风险审批是确定性自动化运营和运维原则唯一保留的人类介入点（global `CLAUDE.md §1`、product-dev §180 审批锚点），agent 不替用户跨这道门。
    **禁止** `--amend` 已 push 的 commit、`git push --force`、跳 hook（紧急回滚由用户授权后单独走）。
 5. **自我 re-review**：重跑本 skill §0-§3。每条仍未修掉的 finding 登记一次，直到 `decision: merge-ready` 且零 medium+ finding 再进入下一节：
    ```bash
-   python3 dev-rules/scripts/review/loop_state.py record --key <K> --kind finding --id R-NNN --outcome <pass|fail>
+   python3 <xj-review-skill-dir>/scripts/review/loop_state.py record --key <K> --kind finding --id R-NNN --outcome <pass|fail>
    ```
 6. **熔断**：以上任一 `round-start` / `record` 返回 `verdict=halt` 即暂停并明示 `reason=`，等用户介入。脚本已把 §115 与 §128 合并为单一大循环预算（上限即脚本里的 `ROUND_CAP`，本文不复述具体数字以免与脚本漂移；`fix → CI fail → fix` 整条链共享，见下节），模型不再无限循环、也不再手数——同一问题反复失败的 stop-the-line 由脚本机械保证。
 
@@ -230,7 +230,7 @@ python3 dev-rules/scripts/review/loop_state.py init --key <owner/repo#PR> --risk
 2. **CI 全绿** → 低风险 PR 打 `risk:low` 标签并执行 `auto-merge-low-risk <PR号>`（dev-rules `global/bin`，另核 CI、发布/高风险路径），按其输出汇报；脚本拒绝或常规/高风险 PR 告诉用户："PR #N 已 merge-ready 且 CI 全绿，等你的合并指令"。
 3. **CI 失败** → 立即诊断，**不允许** "finding 已修就交付、CI 留给以后"。每个进入终态的 CI job 登记一次（复用上节同一 `--key`，大循环预算自动合并，无需手数）：
    ```bash
-   python3 dev-rules/scripts/review/loop_state.py record --key <K> --kind ci-job --id <job-name> --outcome <pass|fail>
+   python3 <xj-review-skill-dir>/scripts/review/loop_state.py record --key <K> --kind ci-job --id <job-name> --outcome <pass|fail>
    ```
    - **瞬态故障**（runner 拉 PR merge ref 认证失败 / 镜像 503 / 网络 timeout 等，且代码侧未触达该 job 范围）：直接 `gh run rerun --failed`，继续监控，**不**登记为 fail。瞬态判定标准 = "同一 commit、同一 job 配置的其他平行 job 全过" + "故障描述指向 infra 而非代码"。
    - **真实失败**：登记 `--outcome fail`，把失败 job 当成新 finding，回到上一节修复闭环。
@@ -254,7 +254,7 @@ PR comment 正文给人读，不再注入隐藏 JSON marker——marker 的唯�
 
 ### 本地 JSON 只是严格/离线备选
 
-只有用户明确要求本地记录时，才输出 `.reviews/review-$(date +%Y%m%d).json`。该 JSON 必须通过 `dev-rules/schemas/review.schema.json`。`human_verdict` 仅用于离线校准 fallback；日常闭环优先来自 PR comment、回复、后续 diff、merge/close 状态。
+只有用户明确要求本地记录时，才输出 `.reviews/review-$(date +%Y%m%d).json`。该 JSON 必须通过 `<xj-review-skill-dir>/scripts/review/`。`human_verdict` 仅用于离线校准 fallback；日常闭环优先来自 PR comment、回复、后续 diff、merge/close 状态。
 
 Markdown 摘要只在以下情况生成：
 

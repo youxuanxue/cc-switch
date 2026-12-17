@@ -13,4 +13,5 @@ while [[ -L "$source_path" ]]; do
 done
 script_dir="$(cd -P "$(dirname "$source_path")" && pwd)"
 export HOST_CLEAN_GO_CWD="$PWD"
-exec /usr/bin/python3 "$script_dir/host_clean.py" go run -- "$@"
+export PYTHONPATH="$script_dir${PYTHONPATH:+:$PYTHONPATH}"
+exec /usr/bin/python3 -m go_boundary.cli run -- "$@"

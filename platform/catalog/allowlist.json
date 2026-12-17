@@ -36,13 +36,10 @@
         "governance/scripts/check_high_risk_anchor.py",
         "governance/scripts/check_silent_error_swallow.py",
         "governance/scripts/check_workflow_yaml.py",
-        "governance/scripts/preflight_common.py",
-        "governance/scripts/review/__init__.py",
-        "governance/scripts/review/loop_state.py",
-        "governance/scripts/review/pipeline.py"
+        "governance/scripts/preflight_common.py"
       ],
       "repository": "cc-switch",
-      "revision": "06bd001abbaeb48b8f1035ee1e16972313fcadde"
+      "revision": "5899f52f567dac438f3308c6bfba50b4ebaa0144"
     }
   ]
 }

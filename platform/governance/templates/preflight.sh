@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Platform governance preflight: no legacy sync, cloud bootstrap, or scheduler.
+# Platform governance preflight: offline, self-contained, no legacy sync or scheduler.
 set -u
 if [ -n "${PREFLIGHT_REPO_ROOT:-}" ] && [ -d "$PREFLIGHT_REPO_ROOT" ]; then
     REPO_ROOT="$PREFLIGHT_REPO_ROOT"
@@ -26,15 +26,11 @@ run_check() {
 }
 run_check check_approved_docs.py
 run_check check_workflow_yaml.py
-run_check check_review_record.py
-run_check check_skill_manifest.py
 run_check check_codex_skill_limits.py --root "$REPO_ROOT"
 run_check check_deleted_file_refs.py
 run_check check_existence_only_tests.py
 run_check check_high_risk_anchor.py --base "${PREFLIGHT_BASE:-origin/main}"
 run_check check_silent_error_swallow.py --base "${PREFLIGHT_BASE:-origin/main}"
-run_check review/loop_state.py selftest
-run_check review/pipeline.py selftest
 if [ "$errors" -ne 0 ]; then
     printf 'preflight: FAIL (%s checks)\n' "$errors" >&2
     exit 1

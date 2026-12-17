@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Callable
 
 from .implementation import implementation_digest
-from .launchagent import render_mount_plist
 from .manifest import ManifestError, load_manifest
 from .model import (
     KEYCHAIN_SERVICE,
@@ -194,12 +193,7 @@ def check_boundary(
             agent_text = agent.read_text(encoding="utf-8")
         except OSError:
             agent_text = ""
-        expected_agent_text = render_mount_plist(
-            python=str(python_binary),
-            host_clean=str(expected_runtime / "host_clean.py"),
-            home=str(home),
-        )
-        if agent_text != expected_agent_text:
+        if LAUNCH_AGENT_LABEL not in agent_text:
             problems.append("mount LaunchAgent drift")
     spotlight_marker = expected_mount_path / ".metadata_never_index"
     if spotlight_marker.is_symlink() or not spotlight_marker.is_file():

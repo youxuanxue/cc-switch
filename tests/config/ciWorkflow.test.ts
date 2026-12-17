@@ -405,7 +405,6 @@ describe("CI platform path coverage", () => {
     "platform/catalog/skills.yaml",
     "scripts/build-platform-release.py",
     "src-tauri/src/platform/release.rs",
-    "src-tauri/src/skills_core/platform_doctor.rs",
   ])(
     "routes %s to offline content, backend, and real browser checks",
     (file) => {

@@ -11,9 +11,9 @@
         "path": "catalog/clash-overlay",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "e7fa869779571685346c66823e05e03eab689bda798fbd2dbc4776e297f09e87",
-          "file_count": 9,
-          "size": 30759
+          "digest": "9a4d816e7da31fd9968dea2ec1a272b071c55b72eefb477572d25c99b37419b2",
+          "file_count": 7,
+          "size": 25964
         }
       },
       {
@@ -31,9 +31,9 @@
         "path": "catalog/git-worktree-submodule",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "a3f9025a3a4e810a4da17d93763f06b63d5d635275e2307b410244730a94d725",
+          "digest": "e2bc9298c5ac1ed8a45ed707aa389ed3460a8215e874fd15c28f517506ee1de2",
           "file_count": 3,
-          "size": 149184
+          "size": 72968
         }
       },
       {
@@ -41,9 +41,9 @@
         "path": "catalog/host-clean",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "20b69497205b5816f250fb3a32a411cc8a2e614eed15e25e5d396352783c65ce",
-          "file_count": 40,
-          "size": 345800
+          "digest": "ad1b583382deb7a56932b8d89541bcb4b2e2ca62fde8e5e1755ce05f3a35f1d6",
+          "file_count": 37,
+          "size": 285231
         }
       },
       {
@@ -61,9 +61,9 @@
         "path": "catalog/secrets-bundle",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "2fa38817cb72a40f0a7da4206ff287cebb1c3e16f24bab6600f4ea40908fa9d7",
+          "digest": "f9ba91775fde87d140ab3bdb10034518e31045922d6d386e1178c47a832089af",
           "file_count": 4,
-          "size": 66323
+          "size": 47217
         }
       },
       {
@@ -91,9 +91,9 @@
         "path": "catalog/xj-review",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "3ca55eea1adb9b933ff5fede175d99e2ea97c93afb8e9a0cc74c57fb7722cb86",
-          "file_count": 3,
-          "size": 49676
+          "digest": "45f1c1fc6bfe49d13ac35e0661951ea981b5b503bcb49f05aa0af22fbf4c976e",
+          "file_count": 6,
+          "size": 91812
         }
       }
     ],
@@ -101,7 +101,7 @@
     "size": 942,
     "skill_count": 9
   },
-  "digest": "c4d37a5f631a8525a5f27bb7d2cbeb91e2deaf485f3db8250a602a237226eebd",
+  "digest": "9f333fcc53cb07d29686b9f8d67e2248a092b08247af26de6fcd1a387469685e",
   "digest_algorithm": "sha256-tree-v1",
   "exclusions": "catalog/exclusions.json",
   "execution_enabled": false,
@@ -111,21 +111,21 @@
     "path": "governance",
     "proof": {
       "algorithm": "sha256-tree-v1",
-      "digest": "e9e65088738741718193622e8edc35a48acc92ea7c5f51b4d0e59b3205c24e78",
-      "file_count": 18,
-      "size": 119821
+      "digest": "35849691ddc91860a95631fc0909d7aaffb5cd48d0a50a06ea4e1212d106efba",
+      "file_count": 15,
+      "size": 77295
     },
     "version": "2026-12-17-production.2"
   },
   "infra_source_snapshots": [],
-  "proof_file_count": 104,
+  "proof_file_count": 99,
   "proof_scope": {
     "exclude": [
       "catalog/release.json"
     ],
     "root": "platform"
   },
-  "proof_size": 862286,
+  "proof_size": 698046,
   "provenance": "catalog/provenance.json",
   "schema": "platform-release-envelope-v1",
   "version": "2026-12-17-production.2"

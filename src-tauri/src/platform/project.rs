@@ -34,11 +34,7 @@ const GOVERNANCE_OUTPUT: &str = ".cc-switch/governance";
 const AGENTS_SOURCE: &str = "global/CLAUDE.md";
 const SUPPORT_DIRECTORIES: [&str; 3] = ["docs", "scripts", "templates"];
 const SUPPORT_FILES: [&str; 1] = ["governance.json"];
-const REQUIRED_SUPPORT_FILES: [&str; 3] = [
-    "governance.json",
-    "scripts/review/pipeline.py",
-    "templates/preflight.sh",
-];
+const REQUIRED_SUPPORT_FILES: [&str; 2] = ["governance.json", "templates/preflight.sh"];
 const MAX_AGENTS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RULE_BYTES: u64 = 1024 * 1024;
 const MAX_RULES: usize = 1024;
@@ -2487,7 +2483,7 @@ mod tests {
         );
         for path in [
             "templates/preflight.sh",
-            "scripts/review/pipeline.py",
+            "scripts/preflight_common.py",
             "docs/agent-guides/story-design.md",
         ] {
             assert_eq!(
@@ -2599,7 +2595,7 @@ mod tests {
             &fixture
                 .project
                 .join(GOVERNANCE_OUTPUT)
-                .join("scripts/review/pipeline.py"),
+                .join("scripts/preflight_common.py"),
             b"externally changed\n",
         );
         assert_eq!(
