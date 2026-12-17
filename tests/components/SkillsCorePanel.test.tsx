@@ -40,6 +40,8 @@ vi.mock("@/lib/api/platform", async (importOriginal) => {
         service: {},
       }),
       recover: vi.fn(),
+      approve: vi.fn(),
+      apply: vi.fn(),
       saveProfileDialog: vi.fn(),
       exportProfile: vi.fn(),
     },
@@ -551,5 +553,118 @@ describe("SkillsCorePanel first open labels", () => {
 
     await act(async () => staleSyncNow());
     expect(skillsCoreApi.sync).toHaveBeenCalledWith(false);
+  });
+
+  it("reloads SkillsCorePanel doctor after PlatformPanel recovery settles", async () => {
+    i18n.addResourceBundle("zh", "translation", zh, true, true);
+    const initialDoctor: SkillsCoreDoctor = {
+      schema: 1,
+      open: true,
+      follow_catalog: false,
+      catalog_ref: { repo: "fixture/catalog", revision: "fixture" },
+      in_use_agents: ["claude"],
+      library: [],
+      projections: [],
+      foreign: [],
+      broken: [],
+      duplicate: [],
+      legacy_writers_stopped: [],
+      reload: [],
+    };
+    const refreshedDoctor: SkillsCoreDoctor = {
+      ...initialDoctor,
+      follow_catalog: true,
+    };
+    const pendingDoctor: PlatformDoctor = {
+      schema: 1,
+      pending_operation: {
+        operation_id: "op-recover-1",
+        plan_digest: "plan-before",
+        action: "profile.restore",
+        stage: "writes_complete",
+      },
+      checks: [],
+      writer_evidence: [],
+      service: {},
+    };
+    const recoveryPlan: PlatformPlan = {
+      schema: 1,
+      action: "recover",
+      plan_digest: "recovery-plan-1",
+      device: "device-a",
+      prestate_digest: "prestate-a",
+      implementation_digest: "impl-a",
+      release: { version: "1.0.0", digest: "rel", path: "/release" },
+      governance: {
+        version: "1.0.0",
+        digest: "gov",
+        generator_contract: "gen-v1",
+        legacy_gitlink: "gitlink",
+        path: "/gov",
+      },
+      project: { id: "proj", lock_digest: "lock", path: "/proj" },
+      profile: null,
+      targets: ["claude"],
+      target_refs: [],
+      conflicts: [],
+      writer_evidence: [],
+      risk_level: "r3",
+      risk_summary: "Recovery plan",
+      steps: [],
+      recovery: {
+        operation_id: "op-recover-1",
+        direction: "rollback",
+      },
+    };
+    const grant = {
+      id: "nonce-recover-1",
+      plan_digest: "recovery-plan-1",
+      device: "device-a",
+      action: "recover",
+      prestate_digest: "prestate-a",
+      implementation_digest: "impl-a",
+      expires_at: "2026-12-17T12:05:00Z",
+      nonce: "nonce-recover-1",
+    };
+
+    vi.mocked(skillsCoreApi.doctor)
+      .mockReset()
+      .mockResolvedValueOnce(initialDoctor)
+      .mockResolvedValue(refreshedDoctor);
+    vi.mocked(platformApi.doctor)
+      .mockReset()
+      .mockResolvedValueOnce(pendingDoctor)
+      .mockResolvedValue({
+        ...pendingDoctor,
+        pending_operation: null,
+      });
+    vi.mocked(platformApi.recover)
+      .mockReset()
+      .mockResolvedValueOnce(recoveryPlan)
+      .mockResolvedValueOnce({
+        status: "recovered",
+        plan_digest: "recovery-plan-1",
+        operation_id: "op-recover-1",
+        verification: [],
+      });
+    vi.mocked(platformApi.approve).mockReset().mockResolvedValue({ grant });
+
+    render(<SkillsCorePanel onOpenDiscovery={() => undefined} />);
+    await screen.findByText("op-recover-1", { selector: "code" });
+    expect(skillsCoreApi.doctor).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(screen.getByLabelText("恢复方向"), {
+      target: { value: "rollback" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "预览恢复计划（只读）" }),
+    );
+    await screen.findByText("recovery-plan-1", { selector: "code" });
+
+    fireEvent.click(screen.getByRole("button", { name: "批准当前 digest" }));
+    await screen.findByText("已取得当前精确计划的一次性 grant。");
+
+    fireEvent.click(screen.getByRole("button", { name: "执行恢复" }));
+    await waitFor(() => expect(skillsCoreApi.doctor).toHaveBeenCalledTimes(2));
   });
 });

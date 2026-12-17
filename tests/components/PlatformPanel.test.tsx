@@ -1,7 +1,9 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import i18n from "i18next";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import PlatformPanel from "@/components/skills/PlatformPanel";
+import zh from "@/i18n/locales/zh.json";
 import { settingsApi } from "@/lib/api";
 import {
   platformApi,
@@ -205,6 +207,7 @@ async function createPlan(expectedDigest = basePlan.plan_digest) {
 
 describe("PlatformPanel", () => {
   beforeEach(() => {
+    i18n.addResourceBundle("zh", "translation", zh, true, true);
     api.openProfileDialog.mockReset().mockResolvedValue(paths.profile);
     api.saveProfileDialog.mockReset().mockResolvedValue(paths.exportOutput);
     api.exportProfile.mockReset().mockResolvedValue({
@@ -372,6 +375,7 @@ describe("PlatformPanel", () => {
       screen.getByRole("button", { name: "添加 frozen catalog JSON" }),
     );
     await screen.findByText(paths.catalog, { selector: "code" });
+    expect(api.openProfileDialog).toHaveBeenCalledWith("Frozen Catalog (JSON)");
     fireEvent.click(
       screen.getByRole("button", { name: "选择 profile 输出路径" }),
     );
