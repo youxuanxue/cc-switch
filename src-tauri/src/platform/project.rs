@@ -2484,7 +2484,7 @@ mod tests {
         for path in [
             "templates/preflight.sh",
             "scripts/preflight_common.py",
-            "docs/agent-guides/story-design.md",
+            "docs/agent-guides/high-risk-development.md",
         ] {
             assert_eq!(
                 fs::read(fixture.project.join(GOVERNANCE_OUTPUT).join(path)).unwrap(),

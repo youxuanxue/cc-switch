@@ -46,7 +46,7 @@ alwaysApply: true
 
 文件数、代码量、模块数、评论长度不单独决定风险。拿不准时先按常规补最小澄清；明确安全/数据损失级不确定性才升级。
 
-低风险 PR merge-ready 后打 `risk:low` 并跑 `auto-merge-low-risk <PR号>`(另核 CI 全绿、未碰发布路径)，其余等人合。
+低风险 PR merge-ready 后由人工合并（核对 CI 全绿、未碰发布路径）；高风险 PR 推送前须经人工明确批准，绝不自动合并。
 
 ### 常规风险意图载体
 
@@ -61,7 +61,7 @@ alwaysApply: true
 - 分支：`feature/[issue-id]-描述`、`fix/[issue-id]-描述`、`chore/描述`、`docs/描述`；高风险原型用 `prototype/`；上游用 `merge/upstream-YYYY-MM-DD`；托管 Agent 的 `cursor/<sessionId>` 可用，squash 时改成业务 commit subject。
 - commit 一行解释单个原子变化的原因；PR 只解决一个意图。
 - PR body 用中文，默认仅 `摘要`、`风险`、`验证`、`提交`；高风险才展开设计/契约/迁移。技术词、命令、错误码、commit subject 可保留英文。
-- `提交` 列 `git log --oneline <base>..HEAD` 和 `最新提交：<HEAD short SHA>`；新 commit 先更新正文再推送/复审。清单超 65536 字符用 `scripts/pr_commit_continuations.py` 核验同 PR 续页。
+- `提交` 列 `git log --oneline <base>..HEAD` 和 `最新提交：<HEAD short SHA>`；新 commit 先更新正文再推送/复审。
 - 有 Web surface 时，后端/业务行为须同 PR 对齐 Web/config/contract/Story；确无影响在 commit message 写 `no-web-impact` 或 `Web impact: none`。
 - 高风险改动必须绑定 `docs/approved/*` 或等价审批 anchor；release 语境禁止方括号形式的 skip-ci / ci-skip marker。
 - review 只报阻塞问题、真实风险、缺失验证。合并后盯目标分支 CI 至全绿；失败、取消、长时间 pending 及时报告并修复或交人工判断。

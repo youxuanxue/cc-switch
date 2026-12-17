@@ -301,7 +301,7 @@ def main() -> int:
         reject("allowlist-rejected", allowlist, "provenance source not allowlisted")
 
         def deleted_include(root: Path) -> None:
-            destination = "governance/docs/agent-guides/story-design.md"
+            destination = "governance/docs/agent-guides/high-risk-development.md"
             (root / destination).unlink()
             path = root / "catalog/provenance.json"
             value = json.loads(path.read_text(encoding="utf-8"))
