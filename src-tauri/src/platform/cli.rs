@@ -94,6 +94,18 @@ fn run_cli_with_mode(
     } else {
         args
     };
+    if is_help_request(args) {
+        if writeln!(
+            stdout,
+            "{}",
+            platform_help_text(args.first().map(String::as_str))
+        )
+        .is_err()
+        {
+            return 2;
+        }
+        return 0;
+    }
     match run(args, legacy_mode) {
         Ok(value) => match serde_json::to_string_pretty(&value) {
             Ok(encoded) => {
@@ -130,6 +142,72 @@ fn write_error(stdout: &mut impl Write, error: CliError) -> i32 {
     error.code
 }
 
+fn is_help_request(args: &[String]) -> bool {
+    matches!(
+        args.first().map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) || args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+}
+
+fn platform_help_text(subcommand: Option<&str>) -> &'static str {
+    match subcommand {
+        Some("init-lock") => {
+            "Usage: cc-switch platform init-lock --release <dir> --project <dir> [--legacy-gitlink <path>] [--force] [--json]\n\
+             \n\
+             Verify the offline release envelope and write .cc-switch/governance.lock.json.\n\
+             Refuses to overwrite an existing lock unless --force is passed."
+        }
+        Some("plan") => {
+            "Usage: cc-switch platform plan --action <profile.restore|project.apply> --release <dir> --plan <file> [options] [--json]\n\
+             \n\
+             Actions (underscore aliases profile_restore / project_apply are also accepted):\n\
+               profile.restore  --profile <file> [--agent <name> ...] [--target <agent=path> ...]\n\
+               project.apply    --governance <dir> --project <dir>"
+        }
+        Some("approve") => {
+            "Usage: cc-switch platform approve --plan <file> [--json]\n\
+             Usage: cc-switch platform approve --operation <id> --direction <rollback|roll_forward> --plan-digest <sha256> [--json]"
+        }
+        Some("apply") => {
+            "Usage: cc-switch platform apply --plan <file> --grant <nonce|grant-file> [--json]"
+        }
+        Some("recover") => {
+            "Usage: cc-switch platform recover --operation <id> --direction <rollback|roll_forward> [--json]\n\
+             Usage: cc-switch platform recover --execute --operation <id> --direction <rollback|roll_forward> --plan <file> --grant <nonce|grant-file> --plan-digest <sha256> [--json]"
+        }
+        Some("governance") => {
+            "Usage: cc-switch platform governance verify --project <dir> --governance <dir> [--json]"
+        }
+        Some("release") => {
+            "Usage: cc-switch platform release verify --release <dir> [--json]"
+        }
+        Some("export") => {
+            "Usage: cc-switch platform export --approve --output <file> [--catalog <file> ...] [--json]"
+        }
+        Some("doctor") => {
+            "Usage: cc-switch platform doctor [--json]"
+        }
+        _ => {
+            "Usage: cc-switch platform <command> [options]\n\
+             \n\
+             Commands:\n\
+               release verify      Verify an offline platform release directory\n\
+               governance verify   Verify a project lock against a governance package\n\
+               init-lock           Initialize .cc-switch/governance.lock.json from a verified release\n\
+               export              Export a portable profile from the Skills Core ledger\n\
+               plan                Generate a read-only plan (profile.restore | project.apply)\n\
+               approve             Issue a single-use device grant for an exact plan or recovery\n\
+               apply               Execute an approved plan under the cross-process platform lock\n\
+               recover             Preview or execute manual recovery for a pending operation\n\
+               doctor              Inspect platform health, pending operations, and legacy writers\n\
+             \n\
+             Run `cc-switch platform <command> --help` for command-specific options."
+        }
+    }
+}
+
 fn run(args: &[String], legacy_mode: LegacyMode) -> CliResult<Value> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(CliError::arguments("missing_command"));
@@ -137,6 +215,7 @@ fn run(args: &[String], legacy_mode: LegacyMode) -> CliResult<Value> {
     match command {
         "release" => run_release(&args[1..]),
         "governance" => run_governance(&args[1..]),
+        "init-lock" => run_init_lock(&args[1..]),
         "export" => run_export(&args[1..], legacy_mode),
         "plan" => run_plan(&args[1..], legacy_mode),
         "approve" => run_approve(&args[1..], legacy_mode),
@@ -221,6 +300,59 @@ fn run_governance(args: &[String]) -> CliResult<Value> {
         "status": "ok",
         "scope": "governance",
         "report": governance_json(&report),
+    }))
+}
+
+fn run_init_lock(args: &[String]) -> CliResult<Value> {
+    let options = parse_options(
+        args,
+        &["release", "project", "legacy-gitlink"],
+        &["force", "json"],
+    )?;
+    let release_root = PathBuf::from(options.required("release")?);
+    let project_root = PathBuf::from(options.required("project")?);
+    let legacy_path = options.one("legacy-gitlink")?.unwrap_or("dev-rules");
+    let force = options.flag("force");
+
+    let envelope_path = release_root.join("catalog/release.json");
+    let release_report =
+        PlatformService::verify_release(&release_root, &envelope_path).map_err(release_error)?;
+    let envelope_bytes =
+        fs::read(&envelope_path).map_err(|_| CliError::blocked("release_envelope_unavailable"))?;
+    let envelope: super::release::ReleaseEnvelope = serde_json::from_slice(&envelope_bytes)
+        .map_err(|_| CliError::blocked("invalid_release_envelope"))?;
+    let lock = super::governance::ProjectLock {
+        version: envelope.governance.version,
+        digest: envelope.governance.proof.digest,
+        generator_contract: super::governance::builtin_generator_contract(),
+        legacy_gitlink: super::governance::LegacyGitlink {
+            path: legacy_path.to_owned(),
+            revision: envelope.governance.legacy_gitlink,
+        },
+    };
+    let lock_path = project_root.join(super::governance::PROJECT_LOCK_PATH);
+    if lock_path.exists() && !force {
+        return Err(CliError::blocked("project_lock_already_exists"));
+    }
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|_| CliError::blocked("project_lock_write_failed"))?;
+    }
+    let mut encoded = serde_json::to_vec_pretty(&lock)
+        .map_err(|_| CliError::arguments("json_serialization_failed"))?;
+    encoded.push(b'\n');
+    super::device::write_private_atomic(&lock_path, &encoded)
+        .map_err(|_| CliError::blocked("project_lock_write_failed"))?;
+
+    let governance_root = release_root.join(&envelope.governance.path);
+    let verified = PlatformService::verify_governance(&project_root, &governance_root)
+        .map_err(governance_error)?;
+    Ok(json!({
+        "status": "ok",
+        "scope": "init_lock",
+        "lock_path": lock_path.display().to_string(),
+        "release_version": release_report.version,
+        "release_digest": release_report.digest,
+        "governance": governance_json(&verified),
     }))
 }
 
@@ -314,7 +446,11 @@ fn run_plan(args: &[String], mode: LegacyMode) -> CliResult<Value> {
     )?;
     let release_root = PathBuf::from(options.required("release")?);
     let plan_path = PathBuf::from(options.required("plan")?);
-    let action = options.one("action")?.unwrap_or(PROFILE_RESTORE);
+    let action = match options.one("action")?.unwrap_or(PROFILE_RESTORE) {
+        "profile_restore" => PROFILE_RESTORE,
+        "project_apply" => PROJECT_APPLY,
+        other => other,
+    };
 
     let input = match action {
         PROFILE_RESTORE => {
@@ -1410,5 +1546,89 @@ mod tests {
         assert_eq!(code, 0, "{noop}");
         assert_eq!(noop["status"], "noop");
         assert_eq!(noop["report"]["outcome"], "no_op");
+    }
+
+    #[test]
+    fn cli_help_init_lock_and_underscore_action_alias() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_cli_with_mode(
+            &args(&["platform", "--help"]),
+            &mut stdout,
+            &mut stderr,
+            LegacyMode::Production,
+        );
+        assert_eq!(code, 0);
+        let help = String::from_utf8(stdout).unwrap();
+        assert!(help.contains("init-lock"));
+        assert!(help.contains("project.apply"));
+
+        let mut sub_out = Vec::new();
+        let mut sub_err = Vec::new();
+        let sub_code = run_cli_with_mode(
+            &args(&["platform", "plan", "--help"]),
+            &mut sub_out,
+            &mut sub_err,
+            LegacyMode::Production,
+        );
+        assert_eq!(sub_code, 0);
+        assert!(String::from_utf8(sub_out)
+            .unwrap()
+            .contains("project_apply"));
+
+        // init-lock writes a verified lock, refuses overwrite without --force,
+        // and succeeds with --force.
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("pilot");
+        fs::create_dir_all(&project).unwrap();
+        let release = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("platform");
+        let (code, init_out, _) = invoke(
+            args(&[
+                "platform",
+                "init-lock",
+                "--release",
+                release.to_str().unwrap(),
+                "--project",
+                project.to_str().unwrap(),
+                "--json",
+            ]),
+            LegacyMode::Production,
+        );
+        assert_eq!(code, 0, "{init_out}");
+        assert_eq!(init_out["status"], "ok");
+        assert!(project
+            .join(super::super::governance::PROJECT_LOCK_PATH)
+            .is_file());
+
+        let (code, dup_out, _) = invoke(
+            args(&[
+                "platform",
+                "init-lock",
+                "--release",
+                release.to_str().unwrap(),
+                "--project",
+                project.to_str().unwrap(),
+            ]),
+            LegacyMode::Production,
+        );
+        assert_eq!(code, 1);
+        assert_eq!(dup_out["reason"], "project_lock_already_exists");
+
+        let (code, force_out, _) = invoke(
+            args(&[
+                "platform",
+                "init-lock",
+                "--release",
+                release.to_str().unwrap(),
+                "--project",
+                project.to_str().unwrap(),
+                "--force",
+            ]),
+            LegacyMode::Production,
+        );
+        assert_eq!(code, 0, "{force_out}");
     }
 }
