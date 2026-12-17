@@ -600,7 +600,7 @@ pub fn doctor_json(db: &Database) -> Result<String, AppError> {
 /// read-only projection: no catalog discovery, directory creation or Git fetch.
 pub fn export_portable_profile(
     db: &Database,
-    frozen_catalog: Option<&crate::platform::profile::FrozenCatalog>,
+    frozen_catalogs: &[crate::platform::profile::FrozenCatalog],
 ) -> Result<crate::platform::profile::PortableProfile, AppError> {
     let _guard = skill_state_read_guard();
     let state = load_state(db)?;
@@ -633,7 +633,7 @@ pub fn export_portable_profile(
         follow_catalog: state.follow_catalog,
         members,
     };
-    crate::platform::profile::build_profile(&snapshot, frozen_catalog)
+    crate::platform::profile::build_profile_with_catalogs(&snapshot, frozen_catalogs)
         .map_err(|error| AppError::InvalidInput(error.to_string()))
 }
 

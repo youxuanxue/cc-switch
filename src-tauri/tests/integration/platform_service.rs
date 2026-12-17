@@ -362,8 +362,9 @@ fn real_self_profile_a_to_b_and_operation_guards() {
     )])
     .unwrap();
     let operations = OperationStore::new(&pending_device_root).unwrap();
-    let mut operation = operations
-        .begin(
+    let snapshot = machine::capture(&db_pending, &extract_local_plan(&pending_plan)).unwrap();
+    let operation = operations
+        .begin_with_backups(
             &locks,
             &consumed,
             OperationSpec {
@@ -373,22 +374,21 @@ fn real_self_profile_a_to_b_and_operation_guards() {
                 params_digest: binding.params_digest().to_owned(),
                 implementation_digest: pending_plan.implementation_digest.clone(),
             },
+            |root| {
+                fs::write(
+                    root.join("service-plan.json"),
+                    serde_json::to_vec(&pending_plan).unwrap(),
+                )
+                .unwrap();
+                let backup = root.join("backups/machine-prestate.json");
+                fs::write(&backup, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+                Ok(ArtifactManifest {
+                    artifacts: vec![Artifact::capture(&backup)?],
+                })
+            },
         )
         .unwrap();
     let operation_root = pending_device_root.join("operations").join(&operation_id);
-    fs::write(
-        operation_root.join("service-plan.json"),
-        serde_json::to_vec(&pending_plan).unwrap(),
-    )
-    .unwrap();
-    let snapshot = machine::capture(&db_pending, &extract_local_plan(&pending_plan)).unwrap();
-    let backup = operation.backup_dir().join("machine-prestate.json");
-    fs::write(&backup, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-    operation
-        .record_external_backups(ArtifactManifest {
-            artifacts: vec![Artifact::capture(&backup).unwrap()],
-        })
-        .unwrap();
     drop(operation);
     drop(locks);
 
@@ -1300,8 +1300,9 @@ fn production_failed_manual_recovery_stays_pending_without_resuming_writer() {
     )])
     .unwrap();
     let operations = OperationStore::new(&device_root).unwrap();
-    let mut operation = operations
-        .begin(
+    let original = machine::capture(&db, &extract_local_plan(&plan)).unwrap();
+    let operation = operations
+        .begin_with_backups(
             &locks,
             &consumed,
             OperationSpec {
@@ -1311,21 +1312,19 @@ fn production_failed_manual_recovery_stays_pending_without_resuming_writer() {
                 params_digest: binding.params_digest().to_owned(),
                 implementation_digest: plan.implementation_digest.clone(),
             },
+            |root| {
+                fs::write(
+                    root.join("service-plan.json"),
+                    serde_json::to_vec(&plan).unwrap(),
+                )
+                .unwrap();
+                let backup = root.join("backups/machine-prestate.json");
+                fs::write(&backup, serde_json::to_vec(&original).unwrap()).unwrap();
+                Ok(ArtifactManifest {
+                    artifacts: vec![Artifact::capture(&backup)?],
+                })
+            },
         )
-        .unwrap();
-    let operation_root = device_root.join("operations").join(&operation_id);
-    fs::write(
-        operation_root.join("service-plan.json"),
-        serde_json::to_vec(&plan).unwrap(),
-    )
-    .unwrap();
-    let original = machine::capture(&db, &extract_local_plan(&plan)).unwrap();
-    let backup = operation.backup_dir().join("machine-prestate.json");
-    fs::write(&backup, serde_json::to_vec(&original).unwrap()).unwrap();
-    operation
-        .record_external_backups(ArtifactManifest {
-            artifacts: vec![Artifact::capture(&backup).unwrap()],
-        })
         .unwrap();
     drop(operation);
     drop(locks);

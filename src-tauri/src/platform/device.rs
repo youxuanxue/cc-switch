@@ -204,10 +204,6 @@ fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
     fs::rename(source, target)
 }
 
-pub(crate) fn replace_file_for_transaction(source: &Path, target: &Path) -> io::Result<()> {
-    replace_file(source, target)
-}
-
 #[cfg(windows)]
 fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;

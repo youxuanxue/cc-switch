@@ -631,7 +631,6 @@ fn service_error(error: ServiceError) -> CliError {
         ServiceError::ReleaseChanged => "release_changed",
         ServiceError::VerificationFailed => "verification_failed",
         ServiceError::InvalidMetadata => "invalid_operation_metadata",
-        ServiceError::ProjectAdapterUnavailable => "project_adapter_unavailable",
         ServiceError::Approval(error) => {
             use super::approval::ApprovalError;
             match error {
@@ -1142,8 +1141,12 @@ mod tests {
         )])
         .unwrap();
         let operations = OperationStore::new(&pending_root).unwrap();
-        let mut operation = operations
-            .begin(
+        let PlanParams::ProfileRestore { local_plan, .. } = &pending_plan.params else {
+            unreachable!()
+        };
+        let snapshot = machine::capture(&db, local_plan).unwrap();
+        let operation = operations
+            .begin_with_backups(
                 &locks,
                 &consumed,
                 OperationSpec {
@@ -1153,25 +1156,21 @@ mod tests {
                     params_digest: binding.params_digest().to_owned(),
                     implementation_digest: pending_plan.implementation_digest.clone(),
                 },
+                |root| {
+                    fs::write(
+                        root.join("service-plan.json"),
+                        serde_json::to_vec(&pending_plan).unwrap(),
+                    )
+                    .unwrap();
+                    let backup = root.join("backups/machine-prestate.json");
+                    fs::write(&backup, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+                    Ok(ArtifactManifest {
+                        artifacts: vec![Artifact::capture(&backup)?],
+                    })
+                },
             )
             .unwrap();
         let operation_root = pending_root.join("operations").join(&operation_id);
-        fs::write(
-            operation_root.join("service-plan.json"),
-            serde_json::to_vec(&pending_plan).unwrap(),
-        )
-        .unwrap();
-        let PlanParams::ProfileRestore { local_plan, .. } = &pending_plan.params else {
-            unreachable!()
-        };
-        let snapshot = machine::capture(&db, local_plan).unwrap();
-        let backup = operation.backup_dir().join("machine-prestate.json");
-        fs::write(&backup, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        operation
-            .record_external_backups(ArtifactManifest {
-                artifacts: vec![Artifact::capture(&backup).unwrap()],
-            })
-            .unwrap();
         drop(operation);
         drop(locks);
 

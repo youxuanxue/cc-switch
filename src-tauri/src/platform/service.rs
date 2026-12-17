@@ -30,10 +30,7 @@ use super::legacy::{
 };
 use super::machine::{self, MachineError, MachinePrestate};
 use super::operations::{self, OperationDescriptor, RegistryError, PROFILE_RESTORE, PROJECT_APPLY};
-use super::profile::{
-    FrozenCatalog, PortablePlan, PortableProfile, ProfileError, SkillsStateMember,
-    SkillsStateSnapshot, SourceKind,
-};
+use super::profile::{FrozenCatalog, PortablePlan, PortableProfile, ProfileError, SourceKind};
 use super::project::{ProjectError, ProjectReport};
 use super::release::{ReleaseError, ReleaseReport};
 use super::transaction::{
@@ -186,6 +183,8 @@ pub struct PlatformDoctorReport {
 pub struct RecoveryPreview {
     pub recovery: RecoveryPlan,
     pub plan: ServicePlan,
+    pub original_implementation_digest: String,
+    pub current_implementation_digest: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -218,9 +217,6 @@ pub enum ServiceError {
     VerificationFailed,
     #[error("operation metadata is missing or invalid")]
     InvalidMetadata,
-    /// Retained for wire/API compatibility with early prototype clients.
-    #[error("real project adapter is not integrated yet")]
-    ProjectAdapterUnavailable,
     #[error("project projection failed: {0}")]
     Project(#[from] ProjectError),
     #[error("Skills Core failed: {0}")]
@@ -282,7 +278,8 @@ impl PlatformService {
         &self,
         frozen_catalog: Option<&FrozenCatalog>,
     ) -> Result<PortableProfile, ServiceError> {
-        skills_core::export_portable_profile(&self.db, frozen_catalog).map_err(Into::into)
+        let catalogs = frozen_catalog.map(std::slice::from_ref).unwrap_or(&[]);
+        self.export_profile_with_catalogs(catalogs)
     }
 
     /// Export from the existing Skills ledger, selecting an explicitly supplied
@@ -291,47 +288,7 @@ impl PlatformService {
         &self,
         frozen_catalogs: &[FrozenCatalog],
     ) -> Result<PortableProfile, ServiceError> {
-        if frozen_catalogs.len() <= 1 {
-            return self.export_profile(frozen_catalogs.first());
-        }
-
-        // skills_core's compatibility entry point accepts one optional catalog.
-        // Use its public ledger projection and the same proof implementation for
-        // the multi-catalog extension instead of adding a second state owner.
-        let _guard = crate::services::skill::skill_state_read_guard();
-        let state = skills_core::portable_state(&self.db)?;
-        let library = crate::services::skill::SkillService::resolve_ssot_dir();
-        let mut members = Vec::with_capacity(state.library.len());
-        for entry in &state.library {
-            let actual_proof = super::prove_path(&library.join(&entry.name))
-                .map_err(|error| AppError::InvalidInput(format!("技能树证明失败: {error}")))?
-                .digest;
-            if entry
-                .proof
-                .as_deref()
-                .is_some_and(|proof| proof != actual_proof.as_str())
-            {
-                return Err(
-                    AppError::Conflict(format!("库副本已偏离安装时证明: {}", entry.name)).into(),
-                );
-            }
-            members.push(SkillsStateMember {
-                name: entry.name.clone(),
-                provenance: entry.provenance.clone(),
-                catalog_revision: entry.catalog_revision.clone(),
-                digest: actual_proof,
-                source: entry.source.clone(),
-            });
-        }
-        let snapshot = SkillsStateSnapshot {
-            catalog: super::profile::CatalogRef {
-                repo: state.catalog_ref.repo,
-                revision: state.catalog_ref.revision,
-            },
-            follow_catalog: state.follow_catalog,
-            members,
-        };
-        super::profile::build_profile_with_catalogs(&snapshot, frozen_catalogs).map_err(Into::into)
+        skills_core::export_portable_profile(&self.db, frozen_catalogs).map_err(Into::into)
     }
 
     /// Atomically publish the exact Core-built profile selected by the caller.
@@ -377,7 +334,7 @@ impl PlatformService {
 
     /// Build a canonical local plan without creating any directory or state.
     pub fn plan(&self, request: PlanRequest) -> Result<ServicePlan, ServiceError> {
-        OperationStore::open(&self.device_root).ensure_no_pending()?;
+        OperationStore::open(&self.device_root).check_no_pending()?;
         let implementation_digest = implementation_digest()?;
         match request {
             PlanRequest::ProfileRestore {
@@ -442,7 +399,7 @@ impl PlatformService {
     /// Issue a device-local grant only for this machine's exact plan.
     pub fn approve(&self, plan: &ServicePlan) -> Result<Grant, ServiceError> {
         self.validate_local_plan(plan)?;
-        OperationStore::open(&self.device_root).ensure_no_pending()?;
+        OperationStore::open(&self.device_root).check_no_pending()?;
         GrantStore::new(&self.device_root, &self.device)?
             .issue(&self.binding(plan)?)
             .map_err(Into::into)
@@ -456,7 +413,7 @@ impl PlatformService {
         ttl: Duration,
     ) -> Result<Grant, ServiceError> {
         self.validate_local_plan(plan)?;
-        OperationStore::open(&self.device_root).ensure_no_pending()?;
+        OperationStore::open(&self.device_root).check_no_pending()?;
         GrantStore::new(&self.device_root, &self.device)?
             .issue_for(&self.binding(plan)?, ttl)
             .map_err(Into::into)
@@ -753,10 +710,18 @@ impl PlatformService {
     pub fn recover_preview(&self, operation_id: &str) -> Result<RecoveryPreview, ServiceError> {
         let recovery = OperationStore::open(&self.device_root).recover_plan(operation_id)?;
         let plan = self.read_metadata_plan(operation_id)?;
+        self.validate_recovery_plan(&plan)?;
         if self.binding(&plan)? != recovery.operation.binding {
             return Err(ServiceError::InvalidMetadata);
         }
-        Ok(RecoveryPreview { recovery, plan })
+        let original_implementation_digest = plan.implementation_digest.clone();
+        let current_implementation_digest = implementation_digest()?;
+        Ok(RecoveryPreview {
+            recovery,
+            plan,
+            original_implementation_digest,
+            current_implementation_digest,
+        })
     }
 
     pub fn recovery_digest(
@@ -820,7 +785,7 @@ impl PlatformService {
         let recovery = operations.recover_plan(operation_id)?;
         let binding = Self::checked_recovery_binding(&recovery, direction, expected_digest)?;
         let service_plan = self.read_metadata_plan(operation_id)?;
-        self.validate_local_plan(&service_plan)?;
+        self.validate_recovery_plan(&service_plan)?;
         if self.binding(&service_plan)? != recovery.operation.binding {
             return Err(ServiceError::InvalidMetadata);
         }
@@ -1157,12 +1122,21 @@ impl PlatformService {
     }
 
     fn validate_local_plan(&self, plan: &ServicePlan) -> Result<(), ServiceError> {
+        self.validate_recovery_plan(plan)?;
+        if plan.implementation_digest != implementation_digest()? {
+            return Err(ServiceError::ImplementationMismatch);
+        }
+        Ok(())
+    }
+
+    /// Validate a persisted plan during recovery. Unlike normal `approve`/`apply`,
+    /// the original plan's `implementation_digest` may come from an earlier app
+    /// version before an upgrade; the recovery grant itself binds the current
+    /// `implementation_digest()`.
+    fn validate_recovery_plan(&self, plan: &ServicePlan) -> Result<(), ServiceError> {
         plan.validate_shape()?;
         if plan.device_id != self.device.as_str() {
             return Err(ServiceError::DeviceMismatch);
-        }
-        if plan.implementation_digest != implementation_digest()? {
-            return Err(ServiceError::ImplementationMismatch);
         }
         Ok(())
     }
@@ -1245,7 +1219,7 @@ impl PlatformService {
         evidence: &[StoppedEvidence],
     ) -> Result<(), ServiceError> {
         let root = operation
-            .staging_dir()
+            .backup_dir()
             .parent()
             .ok_or(ServiceError::InvalidMetadata)?
             .to_path_buf();

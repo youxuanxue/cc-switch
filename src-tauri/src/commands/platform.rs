@@ -977,7 +977,6 @@ fn service_error(error: ServiceError) -> String {
         ServiceError::ReleaseChanged => "release_changed",
         ServiceError::VerificationFailed => "verification_failed",
         ServiceError::InvalidMetadata => "invalid_operation_metadata",
-        ServiceError::ProjectAdapterUnavailable => "project_adapter_unavailable",
         ServiceError::Approval(ApprovalError::NotFound) => "grant_not_found",
         ServiceError::Approval(ApprovalError::Expired) => "grant_expired",
         ServiceError::Approval(ApprovalError::Replay) => "grant_replayed",

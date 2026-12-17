@@ -16,17 +16,6 @@ pub const CONTENT_DIGEST_ALGORITHM: &str = "sha256-tree-v1";
 
 const PROFILE_DIGEST_DOMAIN: &[u8] = b"cc-switch/portable-profile-v1\0";
 const PLAN_DIGEST_DOMAIN: &[u8] = b"cc-switch/portable-profile-plan-v1\0";
-const AGENT_TOKENS: &[&str] = &[
-    "claude",
-    "cursor",
-    "codex",
-    "gemini",
-    "grokbuild",
-    "opencode",
-    "hermes",
-    "pi",
-    "antigravity",
-];
 
 #[derive(Debug, Error)]
 pub enum ProfileError {
@@ -544,7 +533,7 @@ fn validate_relative_path(path: &str) -> Result<(), ProfileError> {
 }
 
 fn validate_target(target: &AgentTarget) -> Result<(), ProfileError> {
-    if !AGENT_TOKENS.contains(&target.agent.as_str()) {
+    if crate::skills_core::AgentToken::parse(&target.agent).is_err() {
         return Err(ProfileError::InvalidAgent(target.agent.clone()));
     }
     if !is_absolute_target(&target.path) || target.path.contains('\0') {

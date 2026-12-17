@@ -457,8 +457,21 @@ fn terminal_cleanup_failure_is_retried_by_service_without_a_new_recovery_grant()
         pending.service.doctor().unwrap().pending_operations[0].phase,
         cc_switch_lib::platform::transaction::Phase::RolledBack
     );
-    // This is the normal planning exclusion, not another recovery approval.
-    pending.service.plan(pending.request.clone()).unwrap();
+    // Plan and approve are read-only: they permit planning past a terminal
+    // RolledBack operation without mutating operations/ outside platform.lock.
+    let plan = pending.service.plan(pending.request.clone()).unwrap();
+    assert_eq!(
+        pending.service.doctor().unwrap().pending_operations.len(),
+        1
+    );
+    let apply_grant = pending.service.approve(&plan).unwrap();
+    assert_eq!(
+        pending.service.doctor().unwrap().pending_operations.len(),
+        1
+    );
+    // Lock-held apply cleans up the terminal operation without needing a new
+    // recovery grant and then completes normally.
+    pending.service.apply(&plan, &apply_grant).unwrap();
     assert!(pending
         .service
         .doctor()
@@ -864,4 +877,83 @@ fn project_recovery_preserves_third_state_and_parent_symlink() {
         pending.service.doctor().unwrap().pending_operations.len(),
         1
     );
+}
+
+#[test]
+fn recovery_succeeds_after_app_upgrade_changes_implementation_digest() {
+    let _guard = test_mutex()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore_home = RestoreSharedHome;
+    let pending = pending_apply("profile", "profile_first_publish");
+    let operation_root = pending
+        .home
+        .join("platform-device")
+        .join("operations")
+        .join(&pending.operation_id);
+    let previous_implementation = "1".repeat(64);
+
+    let plan_path = operation_root.join("service-plan.json");
+    let mut old_plan: cc_switch_lib::platform::service::ServicePlan =
+        serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+    assert_ne!(old_plan.implementation_digest, previous_implementation);
+    old_plan.implementation_digest = previous_implementation.clone();
+    fs::write(&plan_path, serde_json::to_vec(&old_plan).unwrap()).unwrap();
+
+    let journal_path = operation_root.join("journal.json");
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    journal["binding"]["implementation_digest"] =
+        serde_json::Value::String(previous_implementation.clone());
+    fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    // Normal approve still rejects plans built by an older binary.
+    assert!(matches!(
+        pending.service.approve(&old_plan),
+        Err(ServiceError::ImplementationMismatch)
+    ));
+
+    // Recovery preview exposes both original and current implementation digests.
+    let preview = pending
+        .service
+        .recover_preview(&pending.operation_id)
+        .unwrap();
+    assert_eq!(
+        preview.original_implementation_digest,
+        previous_implementation
+    );
+    assert_ne!(
+        preview.current_implementation_digest,
+        previous_implementation
+    );
+    assert_eq!(
+        preview.recovery.allowed_directions,
+        vec![RecoveryDirection::Rollback]
+    );
+
+    // Approving and executing recovery binds the current binary and succeeds.
+    let digest =
+        PlatformService::recovery_digest(&preview.recovery, RecoveryDirection::Rollback).unwrap();
+    let grant = pending
+        .service
+        .approve_recovery(&pending.operation_id, RecoveryDirection::Rollback, &digest)
+        .unwrap();
+    pending
+        .service
+        .recover_apply(
+            &pending.operation_id,
+            RecoveryDirection::Rollback,
+            &digest,
+            &grant,
+        )
+        .unwrap();
+    assert!(pending
+        .service
+        .doctor()
+        .unwrap()
+        .pending_operations
+        .is_empty());
+    let state = skills_core::doctor(&pending.db).unwrap();
+    assert!(!state.open);
+    assert!(state.library.is_empty());
 }

@@ -374,8 +374,10 @@ fn same_file_at(
         return Err(io::Error::last_os_error());
     }
     let stat = unsafe { stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let st_dev = stat.st_dev as u64;
     Ok(stat.st_mode & libc::S_IFMT == libc::S_IFREG
-        && stat.st_dev as u64 == expected.dev()
+        && st_dev == expected.dev()
         && stat.st_ino == expected.ino())
 }
 
@@ -396,12 +398,6 @@ fn lock_file(file: &File, wait: bool) -> io::Result<()> {
         }
         return Err(error);
     }
-}
-
-#[cfg(windows)]
-fn lock_file(_file: &File, _wait: bool) -> io::Result<()> {
-    // Opening with share_mode(0) is the Windows locking primitive.
-    Ok(())
 }
 
 /// Guards acquired in deterministic path order. Duplicates are rejected to
@@ -600,31 +596,10 @@ impl ArtifactManifest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitPoint {
-    pub target: PathBuf,
-    pub expected: Artifact,
-}
-
-impl CommitPoint {
-    pub fn new(target: impl Into<PathBuf>, expected_staged_artifact: Artifact) -> Self {
-        Self {
-            target: target.into(),
-            expected: expected_staged_artifact,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
-    IntentPersisted,
-    Staging,
-    Staged,
-    BackingUp,
     BackedUp,
-    Committing,
-    Committed,
     WritesComplete,
     Verified,
     RollingBack,
@@ -653,9 +628,7 @@ pub struct OperationManifest {
     pub grant_nonce: String,
     pub prestate: CanonicalPrestate,
     pub phase: Phase,
-    pub staging: Option<ArtifactManifest>,
     pub backups: Option<ArtifactManifest>,
-    pub commit_point: Option<CommitPoint>,
     pub committed_state: Option<Vec<Artifact>>,
     pub blocked_reason: Option<String>,
     pub blocked_from: Option<Phase>,
@@ -778,44 +751,15 @@ impl OperationStore {
         Ok(store)
     }
 
-    /// Persist intent after nonce consumption and before exposing operation-owned
-    /// staging/backup directories to the service's writer.
-    pub fn begin(
-        &self,
-        locks: &LockSet,
-        grant: &ConsumedGrant,
-        spec: OperationSpec,
-    ) -> Result<Operation, TransactionError> {
-        self.begin_inner(
-            locks,
-            grant,
-            spec,
-            None::<fn(&Path) -> Result<ArtifactManifest, TransactionError>>,
-        )
-    }
-
     /// Build the complete service recovery envelope in a private directory. The
     /// public operation name appears only after metadata, backup artifacts and
     /// the terminal begin journal have all been fsynced.
-    pub(crate) fn begin_with_backups<F>(
-        &self,
-        locks: &LockSet,
-        grant: &ConsumedGrant,
-        spec: OperationSpec,
-        prepare: F,
-    ) -> Result<Operation, TransactionError>
-    where
-        F: FnOnce(&Path) -> Result<ArtifactManifest, TransactionError>,
-    {
-        self.begin_inner(locks, grant, spec, Some(prepare))
-    }
-
-    fn begin_inner<F>(
+    pub fn begin_with_backups<F>(
         &self,
         _locks: &LockSet,
         grant: &ConsumedGrant,
         spec: OperationSpec,
-        prepare: Option<F>,
+        prepare: F,
     ) -> Result<Operation, TransactionError>
     where
         F: FnOnce(&Path) -> Result<ArtifactManifest, TransactionError>,
@@ -842,42 +786,28 @@ impl OperationStore {
             .join(format!("{BEGIN_PREFIX}{}", spec.operation_id));
         let result = (|| {
             create_private_dir_all(&setup_root)?;
-            create_private_dir_all(&setup_root.join("staging"))?;
             create_private_dir_all(&setup_root.join("backups"))?;
-            sync_directory(&setup_root.join("staging"))?;
             sync_directory(&setup_root.join("backups"))?;
             sync_directory(&setup_root)?;
             sync_directory(&self.root)?;
             test_failpoint("begin_private_directory_durable");
 
-            let backups = match prepare {
-                Some(prepare) => {
-                    let backups = prepare(&setup_root)?;
-                    backups.verify(&setup_root.join("backups"))?;
-                    Some(remap_artifacts(backups, &setup_root, &operation_root)?)
-                }
-                None => None,
-            };
+            let backups = prepare(&setup_root)?;
+            backups.verify(&setup_root.join("backups"))?;
+            let backups = Some(remap_artifacts(backups, &setup_root, &operation_root)?);
             let manifest = OperationManifest {
                 schema: JOURNAL_SCHEMA,
                 operation_id: spec.operation_id.clone(),
                 binding: binding.clone(),
                 grant_nonce: grant.nonce().to_owned(),
                 prestate: spec.prestate.clone(),
-                phase: if backups.is_some() {
-                    Phase::BackedUp
-                } else {
-                    Phase::IntentPersisted
-                },
-                staging: None,
+                phase: Phase::BackedUp,
                 backups,
-                commit_point: None,
                 committed_state: None,
                 blocked_reason: None,
                 blocked_from: None,
             };
             self.write_manifest_at(&setup_root, &manifest)?;
-            sync_directory(&setup_root.join("staging"))?;
             sync_directory(&setup_root.join("backups"))?;
             sync_directory(&setup_root)?;
             test_failpoint("begin_journal_durable");
@@ -897,6 +827,22 @@ impl OperationStore {
             let _ = sync_directory(&self.root);
         }
         result
+    }
+
+    /// Read-only pending check for plan and approve paths that do not hold
+    /// `platform.lock`. Terminal operations (`Verified` / `RolledBack`) require
+    /// no recovery decision and are cleaned up only by `ensure_no_pending()`
+    /// under `platform.lock`, so this method never mutates the operations dir.
+    pub fn check_no_pending(&self) -> Result<(), TransactionError> {
+        let has_blocking = self
+            .pending_operations()?
+            .iter()
+            .any(|manifest| !matches!(manifest.phase, Phase::Verified | Phase::RolledBack));
+        if has_blocking {
+            Err(TransactionError::PendingOperation)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn ensure_no_pending(&self) -> Result<(), TransactionError> {
@@ -938,32 +884,41 @@ impl OperationStore {
             Err(error) => return Err(error.into()),
         };
         for entry in entries {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             let name = entry.file_name();
             let name = name.to_str().ok_or(TransactionError::UnknownState)?;
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             if let Some(id) = name.strip_prefix(BEGIN_PREFIX) {
-                if entry.file_type()?.is_dir() && uuid::Uuid::parse_str(id).is_ok() {
+                if file_type.is_dir() && uuid::Uuid::parse_str(id).is_ok() {
                     continue;
                 }
                 return Err(TransactionError::UnknownState);
             }
             if let Some(id) = name.strip_prefix(CLEANUP_PREFIX) {
                 let id = id.strip_suffix(".json").unwrap_or_default();
-                if entry.file_type()?.is_file() && uuid::Uuid::parse_str(id).is_ok() {
+                if file_type.is_file() && uuid::Uuid::parse_str(id).is_ok() {
                     continue;
                 }
                 return Err(TransactionError::UnknownState);
             }
             if let Some(id) = name.strip_prefix(STATE_TEMP_PREFIX) {
                 let id = id.strip_suffix(".tmp").unwrap_or_default();
-                if entry.file_type()?.is_file() && uuid::Uuid::parse_str(id).is_ok() {
+                if file_type.is_file() && uuid::Uuid::parse_str(id).is_ok() {
                     // Atomic cleanup-marker writes briefly create this private
                     // temporary file beside the marker. It is never an operation.
                     continue;
                 }
                 return Err(TransactionError::UnknownState);
             }
-            if !entry.file_type()?.is_dir() {
+            if !file_type.is_dir() {
                 return Err(TransactionError::UnknownState);
             }
             let journal = entry.path().join("journal.json");
@@ -971,7 +926,15 @@ impl OperationStore {
                 Ok(manifest) => operations.push(manifest),
                 Err(TransactionError::Io(io::ErrorKind::NotFound)) => {
                     if uuid::Uuid::parse_str(name).is_ok() {
-                        operations.push(self.read_cleanup_marker(name)?.terminal);
+                        match self.read_cleanup_marker(name) {
+                            Ok(marker) => operations.push(marker.terminal),
+                            Err(TransactionError::Io(io::ErrorKind::NotFound))
+                                if !entry.path().exists() =>
+                            {
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
                     } else {
                         return Err(TransactionError::UnknownState);
                     }
@@ -1263,26 +1226,12 @@ impl OperationStore {
         use Phase::*;
         let allowed = matches!(
             (operation.manifest.phase, next),
-            (IntentPersisted, Staging)
-                | (Staging, Staged)
-                | (IntentPersisted, BackedUp)
-                | (BackedUp, WritesComplete)
-                | (Staged, BackingUp)
-                | (BackingUp, BackedUp)
-                | (BackedUp, Committing)
-                | (Committing, Committed)
-                | (Committed, WritesComplete)
+            (BackedUp, WritesComplete)
                 | (WritesComplete, Verified)
                 | (RecoveringRollForward, Verified)
                 | (RecoveringRollback, RolledBack)
                 | (RollingBack, RolledBack)
-                | (IntentPersisted, RollingBack)
-                | (Staging, RollingBack)
-                | (Staged, RollingBack)
-                | (BackingUp, RollingBack)
                 | (BackedUp, RollingBack)
-                | (Committing, RollingBack)
-                | (Committed, RollingBack)
                 | (WritesComplete, RollingBack)
         );
         if !allowed {
@@ -1380,32 +1329,10 @@ impl Operation {
         &self.manifest
     }
 
-    pub fn staging_dir(&self) -> PathBuf {
-        self.store
-            .operation_root(&self.manifest.operation_id)
-            .join("staging")
-    }
-
     pub fn backup_dir(&self) -> PathBuf {
         self.store
             .operation_root(&self.manifest.operation_id)
             .join("backups")
-    }
-
-    /// Persist a service-owned batch prestate before invoking an existing Core
-    /// batch writer. Unlike the single-artifact pipeline, the Core writer owns
-    /// staging and ordinary rollback; this journal owns crash blocking and
-    /// operation-pinned manual recovery.
-    pub fn record_external_backups(
-        &mut self,
-        backups: ArtifactManifest,
-    ) -> Result<(), TransactionError> {
-        if self.manifest.phase != Phase::IntentPersisted {
-            return Err(TransactionError::InvalidPhase);
-        }
-        backups.verify(&self.backup_dir())?;
-        self.manifest.backups = Some(backups);
-        self.transition(Phase::BackedUp)
     }
 
     /// Persist the commit boundary immediately after the existing batch writer
@@ -1420,68 +1347,6 @@ impl Operation {
         }
         for artifact in &artifacts {
             artifact.verify()?;
-        }
-        self.manifest.committed_state = Some(artifacts);
-        self.transition(Phase::WritesComplete)
-    }
-
-    pub fn start_staging(&mut self) -> Result<(), TransactionError> {
-        self.transition(Phase::Staging)
-    }
-
-    pub fn record_staging(&mut self, staging: ArtifactManifest) -> Result<(), TransactionError> {
-        if self.manifest.phase != Phase::Staging {
-            return Err(TransactionError::InvalidPhase);
-        }
-        staging.verify(&self.staging_dir())?;
-        self.manifest.staging = Some(staging);
-        self.transition(Phase::Staged)
-    }
-
-    pub fn start_backups(&mut self) -> Result<(), TransactionError> {
-        self.transition(Phase::BackingUp)
-    }
-
-    pub fn record_backups(&mut self, backups: ArtifactManifest) -> Result<(), TransactionError> {
-        if self.manifest.phase != Phase::BackingUp {
-            return Err(TransactionError::InvalidPhase);
-        }
-        backups.verify(&self.backup_dir())?;
-        self.manifest.backups = Some(backups);
-        self.transition(Phase::BackedUp)
-    }
-
-    /// Record and fsync the commit point before the service publishes a target.
-    pub fn before_commit(&mut self, point: CommitPoint) -> Result<(), TransactionError> {
-        if self.manifest.phase != Phase::BackedUp {
-            return Err(TransactionError::InvalidPhase);
-        }
-        point.expected.verify()?;
-        self.manifest.commit_point = Some(point);
-        self.transition(Phase::Committing)
-    }
-
-    pub fn after_commit(&mut self) -> Result<(), TransactionError> {
-        self.transition(Phase::Committed)
-    }
-
-    /// Persist the fully written state before final verification. A crash in
-    /// this phase is intentionally still blocked, never auto-finalized.
-    pub fn writes_complete(&mut self, artifacts: Vec<Artifact>) -> Result<(), TransactionError> {
-        if self.manifest.phase != Phase::Committed {
-            return Err(TransactionError::InvalidPhase);
-        }
-        for artifact in &artifacts {
-            artifact.verify()?;
-        }
-        let point = self
-            .manifest
-            .commit_point
-            .as_ref()
-            .ok_or(TransactionError::InvalidPhase)?;
-        let committed = Artifact::capture(point.target.clone())?;
-        if committed.kind != point.expected.kind || committed.digest != point.expected.digest {
-            return Err(TransactionError::ArtifactChanged);
         }
         self.manifest.committed_state = Some(artifacts);
         self.transition(Phase::WritesComplete)
@@ -1545,33 +1410,12 @@ impl Operation {
     }
 }
 
-/// Atomically publish a previously staged file, directory, or symlink and fsync
-/// its parent. Backups and the commit-point journal must already be durable.
-pub fn atomic_publish(staged: &Path, target: &Path) -> Result<(), TransactionError> {
-    let metadata = fs::symlink_metadata(staged)?;
-    if metadata.is_file() {
-        File::open(staged)?.sync_all()?;
-    }
-    #[cfg(unix)]
-    if metadata.is_dir() {
-        sync_directory(staged)?;
-    }
-    let parent = target.parent().ok_or(TransactionError::InvalidArtifact)?;
-    super::device::replace_file_for_transaction(staged, target)?;
-    sync_directory(parent)?;
-    Ok(())
-}
-
 fn allowed_directions(phase: Phase) -> Vec<RecoveryDirection> {
     match phase {
-        Phase::IntentPersisted
-        | Phase::Staging
-        | Phase::Staged
-        | Phase::BackingUp
-        | Phase::BackedUp
-        | Phase::RollingBack
-        | Phase::RecoveringRollback => vec![RecoveryDirection::Rollback],
-        Phase::Committing | Phase::Committed | Phase::WritesComplete => {
+        Phase::BackedUp | Phase::RollingBack | Phase::RecoveringRollback => {
+            vec![RecoveryDirection::Rollback]
+        }
+        Phase::WritesComplete => {
             vec![RecoveryDirection::RollForward, RecoveryDirection::Rollback]
         }
         Phase::RecoveringRollForward => vec![RecoveryDirection::RollForward],
@@ -1752,7 +1596,7 @@ mod tests {
     use super::super::device::DeviceIdentity;
     use super::*;
     use std::sync::{Arc, Barrier};
-    use std::time::{Instant, SystemTime};
+    use std::time::Instant;
 
     const IMPLEMENTATION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const ORIGINAL: &[u8] = b"original\n";
@@ -1801,7 +1645,10 @@ mod tests {
         }
 
         fn begin(&self) -> Operation {
-            let operation_id = random_token();
+            self.begin_with_id(random_token())
+        }
+
+        fn begin_with_id(&self, operation_id: String) -> Operation {
             let binding = GrantBinding::new(
                 &self.device,
                 "platform.apply",
@@ -1815,8 +1662,9 @@ mod tests {
                 .grants
                 .consume(&grant, &binding, &operation_id)
                 .unwrap();
+            let target = self.target.clone();
             self.operations
-                .begin(
+                .begin_with_backups(
                     &self.locks,
                     &consumed,
                     OperationSpec {
@@ -1825,6 +1673,13 @@ mod tests {
                         prestate: self.prestate.clone(),
                         params_digest: binding.params_digest().to_owned(),
                         implementation_digest: IMPLEMENTATION.to_owned(),
+                    },
+                    move |setup_root| {
+                        let backup = setup_root.join("backups/target");
+                        fs::copy(&target, &backup)?;
+                        Ok(ArtifactManifest {
+                            artifacts: vec![Artifact::capture(&backup)?],
+                        })
                     },
                 )
                 .unwrap()
@@ -1850,41 +1705,19 @@ mod tests {
         }
     }
 
-    fn stage_and_commit(operation: &mut Operation, target: &Path) {
-        operation.start_staging().unwrap();
-        let staged = operation.staging_dir().join("target");
-        fs::write(&staged, DESIRED).unwrap();
-        let expected = Artifact::capture(&staged).unwrap();
+    fn write_target_and_complete(operation: &mut Operation, target: &Path) {
+        write_private_atomic(target, DESIRED).unwrap();
         operation
-            .record_staging(ArtifactManifest {
-                artifacts: vec![expected.clone()],
-            })
+            .external_writes_complete(vec![Artifact::capture(target).unwrap()])
             .unwrap();
-        operation.start_backups().unwrap();
-        let backup = operation.backup_dir().join("target");
-        fs::copy(target, &backup).unwrap();
-        let backup = Artifact::capture(&backup).unwrap();
-        operation
-            .record_backups(ArtifactManifest {
-                artifacts: vec![backup],
-            })
-            .unwrap();
-        operation
-            .before_commit(CommitPoint::new(target, expected))
-            .unwrap();
-        atomic_publish(&staged, target).unwrap();
-        operation.after_commit().unwrap();
     }
 
     #[test]
-    fn commit_point_verification_and_reentrant_cleanup() {
+    fn external_writes_verification_and_reentrant_cleanup() {
         let fixture = Fixture::new();
         let mut operation = fixture.begin();
-        stage_and_commit(&mut operation, &fixture.target);
+        write_target_and_complete(&mut operation, &fixture.target);
         assert_eq!(fs::read(&fixture.target).unwrap(), DESIRED);
-        operation
-            .writes_complete(vec![Artifact::capture(&fixture.target).unwrap()])
-            .unwrap();
         operation.mark_verified().unwrap();
         operation.cleanup().unwrap();
         operation.cleanup().unwrap();
@@ -1893,14 +1726,11 @@ mod tests {
 
     #[test]
     fn abandoned_crash_points_stay_pending_and_plan_is_read_only() {
-        for stop_after_commit in [false, true] {
+        for stop_after_writes in [false, true] {
             let fixture = Fixture::new();
             let mut operation = fixture.begin();
-            if stop_after_commit {
-                stage_and_commit(&mut operation, &fixture.target);
-                operation
-                    .writes_complete(vec![Artifact::capture(&fixture.target).unwrap()])
-                    .unwrap();
+            if stop_after_writes {
+                write_target_and_complete(&mut operation, &fixture.target);
             }
             let id = operation.manifest.operation_id.clone();
             drop(operation); // models process abandonment, not a caught error
@@ -1909,7 +1739,14 @@ mod tests {
             let plan = fixture.operations.recover_plan(&id).unwrap();
             let after = fs::read(fixture.operations.journal_path(&id).unwrap()).unwrap();
             assert_eq!(before, after);
-            assert!(!plan.allowed_directions.is_empty());
+            if stop_after_writes {
+                assert_eq!(
+                    plan.allowed_directions,
+                    vec![RecoveryDirection::RollForward, RecoveryDirection::Rollback]
+                );
+            } else {
+                assert_eq!(plan.allowed_directions, vec![RecoveryDirection::Rollback]);
+            }
         }
     }
 
@@ -1917,10 +1754,7 @@ mod tests {
     fn recovery_requires_new_direction_bound_grant_and_verifies_before_cleanup() {
         let fixture = Fixture::new();
         let mut operation = fixture.begin();
-        stage_and_commit(&mut operation, &fixture.target);
-        operation
-            .writes_complete(vec![Artifact::capture(&fixture.target).unwrap()])
-            .unwrap();
+        write_target_and_complete(&mut operation, &fixture.target);
         let id = operation.manifest.operation_id.clone();
         drop(operation);
 
@@ -1947,9 +1781,8 @@ mod tests {
                 &consumed,
                 RecoveryDirection::Rollback,
                 move |_| {
-                    let temporary = target.with_extension("rollback");
-                    fs::write(&temporary, ORIGINAL).unwrap();
-                    atomic_publish(&temporary, &target)
+                    write_private_atomic(&target, ORIGINAL)?;
+                    Ok(())
                 },
                 move |_| {
                     let actual = Artifact::capture(&verify_target).unwrap();
@@ -1972,7 +1805,7 @@ mod tests {
     fn crash_during_rollback_requires_and_accepts_repeat_recovery() {
         let fixture = Fixture::new();
         let mut operation = fixture.begin();
-        stage_and_commit(&mut operation, &fixture.target);
+        write_target_and_complete(&mut operation, &fixture.target);
         operation.start_rollback().unwrap();
         let id = operation.manifest.operation_id.clone();
         drop(operation); // rollback was interrupted before restoration completed
@@ -2010,7 +1843,7 @@ mod tests {
     fn ordinary_failure_has_explicit_verified_rollback() {
         let fixture = Fixture::new();
         let mut operation = fixture.begin();
-        stage_and_commit(&mut operation, &fixture.target);
+        write_target_and_complete(&mut operation, &fixture.target);
         let target = fixture.target.clone();
         let digest = fixture.prestate.entries[0].digest.clone().unwrap();
         operation
@@ -2163,10 +1996,7 @@ mod tests {
             let mut operation = fixture.begin();
             match terminal {
                 Phase::Verified => {
-                    stage_and_commit(&mut operation, &fixture.target);
-                    operation
-                        .writes_complete(vec![Artifact::capture(&fixture.target).unwrap()])
-                        .unwrap();
+                    write_target_and_complete(&mut operation, &fixture.target);
                     operation.mark_verified().unwrap();
                 }
                 Phase::RolledBack => {
@@ -2278,26 +2108,155 @@ mod tests {
     }
 
     #[test]
-    fn staged_artifact_cannot_escape_operation_root() {
+    fn backup_artifact_cannot_escape_operation_root() {
         let fixture = Fixture::new();
-        let mut operation = fixture.begin();
-        operation.start_staging().unwrap();
+        let operation_id = random_token();
+        let binding = GrantBinding::new(
+            &fixture.device,
+            "platform.apply",
+            fixture.prestate.digest.clone(),
+            &serde_json::json!({"target": "fixture/target"}),
+            IMPLEMENTATION,
+        )
+        .unwrap();
+        let grant = fixture.grants.issue(&binding).unwrap();
+        let consumed = fixture
+            .grants
+            .consume(&grant, &binding, &operation_id)
+            .unwrap();
         let outside = Artifact::capture(&fixture.target).unwrap();
         assert!(matches!(
-            operation.record_staging(ArtifactManifest {
-                artifacts: vec![outside],
-            }),
+            fixture.operations.begin_with_backups(
+                &fixture.locks,
+                &consumed,
+                OperationSpec {
+                    operation_id,
+                    action: "platform.apply".to_owned(),
+                    prestate: fixture.prestate.clone(),
+                    params_digest: binding.params_digest().to_owned(),
+                    implementation_digest: IMPLEMENTATION.to_owned(),
+                },
+                |_| Ok(ArtifactManifest {
+                    artifacts: vec![outside],
+                }),
+            ),
             Err(TransactionError::ArtifactOutsideOperation)
         ));
     }
 
     #[test]
-    fn time_source_is_not_part_of_journal_digest() {
+    fn journal_manifest_contains_no_wall_clock_time() {
+        let first_fixture = Fixture::new();
+        let first_op = first_fixture.begin();
+        let first_id = first_op.manifest.operation_id.clone();
+        let first_nonce = first_op.manifest.grant_nonce.clone();
+        let first_binding = first_op.manifest.binding.clone();
+        let first_manifest = OperationManifest {
+            schema: JOURNAL_SCHEMA,
+            operation_id: first_id.clone(),
+            binding: first_binding.clone(),
+            grant_nonce: first_nonce.clone(),
+            prestate: first_fixture.prestate.clone(),
+            phase: Phase::BackedUp,
+            backups: Some(ArtifactManifest::empty()),
+            committed_state: None,
+            blocked_reason: None,
+            blocked_from: None,
+        };
+        std::thread::sleep(Duration::from_millis(5));
+        let second_manifest = OperationManifest {
+            schema: JOURNAL_SCHEMA,
+            operation_id: first_id,
+            binding: first_binding,
+            grant_nonce: first_nonce,
+            prestate: first_fixture.prestate.clone(),
+            phase: Phase::BackedUp,
+            backups: Some(ArtifactManifest::empty()),
+            committed_state: None,
+            blocked_reason: None,
+            blocked_from: None,
+        };
+        let first_json = canonical_json(&first_manifest).unwrap();
+        let second_json = canonical_json(&second_manifest).unwrap();
+        assert_eq!(first_json, second_json);
+        assert_eq!(
+            first_manifest.digest().unwrap(),
+            second_manifest.digest().unwrap()
+        );
+        // Persisted journal JSON must contain no timestamp fields.
+        let value: serde_json::Value = serde_json::from_slice(&first_json).unwrap();
+        let keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(!keys
+            .iter()
+            .any(|k| k.contains("time") || k.ends_with("_at") || k.contains("epoch")));
+    }
+
+    #[test]
+    fn check_no_pending_is_read_only_for_terminal_and_blocks_active_operations() {
         let fixture = Fixture::new();
-        let operation = fixture.begin();
-        let first = operation.manifest.digest().unwrap();
-        std::thread::sleep(Duration::from_millis(2));
-        assert_eq!(first, operation.manifest.digest().unwrap());
-        let _ = SystemTime::now();
+        let mut operation = fixture.begin();
+        let id = operation.manifest.operation_id.clone();
+        let root = fixture.operations.operation_root(&id);
+        // Active BackedUp operation must block check_no_pending.
+        assert!(matches!(
+            fixture.operations.check_no_pending(),
+            Err(TransactionError::PendingOperation)
+        ));
+        write_target_and_complete(&mut operation, &fixture.target);
+        assert!(matches!(
+            fixture.operations.check_no_pending(),
+            Err(TransactionError::PendingOperation)
+        ));
+        // Terminal Verified operation must NOT be deleted by read-only check_no_pending.
+        operation.mark_verified().unwrap();
+        fixture.operations.check_no_pending().unwrap();
+        assert!(
+            root.exists(),
+            "read-only check must not remove operation dir"
+        );
+        assert!(
+            fixture.operations.journal_path(&id).unwrap().is_file(),
+            "read-only check must not remove journal.json"
+        );
+        // Lock-held ensure_no_pending performs the actual cleanup.
+        fixture.operations.ensure_no_pending().unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn concurrent_check_no_pending_never_races_with_lock_held_cleanup() {
+        let fixture = Fixture::new();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let store = OperationStore::open(fixture._root.path());
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match store.check_no_pending() {
+                        Ok(()) | Err(TransactionError::PendingOperation) => {}
+                        Err(other) => panic!("unexpected concurrent check error: {other:?}"),
+                    }
+                }
+            }));
+        }
+        for _ in 0..25 {
+            fs::write(&fixture.target, ORIGINAL).unwrap();
+            let mut operation = fixture.begin();
+            write_target_and_complete(&mut operation, &fixture.target);
+            operation.mark_verified().unwrap();
+            operation
+                .cleanup()
+                .expect("lock-held cleanup must never fail from concurrent check_no_pending");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for reader in readers {
+            reader.join().unwrap();
+        }
     }
 }
