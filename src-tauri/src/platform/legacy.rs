@@ -172,7 +172,8 @@ impl LegacyCommand {
                 {
                     Ok(vec![
                         "/bin/ps".into(),
-                        "-axo".into(),
+                        "-e".into(),
+                        "-o".into(),
                         "pid=,ppid=,pgid=,stat=,lstart=,args=".into(),
                     ])
                 }
@@ -200,7 +201,12 @@ impl LegacyCommand {
                     if *pgid <= 1 {
                         return Err(LegacyError::UnknownWriter);
                     }
-                    Ok(vec!["/bin/kill".into(), "-TERM".into(), format!("-{pgid}")])
+                    Ok(vec![
+                        "/bin/kill".into(),
+                        "-TERM".into(),
+                        "--".into(),
+                        format!("-{pgid}"),
+                    ])
                 }
                 #[cfg(not(unix))]
                 {
@@ -1871,6 +1877,7 @@ mod tests {
                 .count(),
             2
         );
+        #[cfg(target_os = "macos")]
         assert_eq!(
             LegacyCommand::LaunchctlBootout.argv().unwrap(),
             vec![
@@ -1879,6 +1886,11 @@ mod tests {
                 format!("gui/{}/local.dev-rules.sync", unsafe { libc::geteuid() })
             ]
         );
+        #[cfg(not(target_os = "macos"))]
+        assert!(matches!(
+            LegacyCommand::LaunchctlBootout.argv(),
+            Err(LegacyError::UnsupportedPlatform)
+        ));
     }
 
     #[test]
@@ -1933,7 +1945,8 @@ mod tests {
             LegacyCommand::ProcessList.argv().unwrap(),
             vec![
                 "/bin/ps".to_owned(),
-                "-axo".into(),
+                "-e".into(),
+                "-o".into(),
                 "pid=,ppid=,pgid=,stat=,lstart=,args=".into()
             ]
         );
@@ -1941,7 +1954,12 @@ mod tests {
             LegacyCommand::TerminateProcessGroup { pgid: 4242 }
                 .argv()
                 .unwrap(),
-            vec!["/bin/kill".to_owned(), "-TERM".into(), "-4242".into()]
+            vec![
+                "/bin/kill".to_owned(),
+                "-TERM".into(),
+                "--".into(),
+                "-4242".into()
+            ]
         );
         assert_eq!(
             LegacyCommand::TerminateProcess { pid: 4242 }
@@ -2229,7 +2247,7 @@ mod tests {
             &sync_script,
             format!(
                 "#!/bin/bash\n\
-                 /bin/sh -c 'touch \"{ready}\"; while true; do echo tick >> \"{marker}\"; sleep 0.05; done' &\n\
+                 /bin/sh -c ': > \"{ready}\"; while true; do echo tick >> \"{marker}\"; sleep 0.05; done' &\n\
                  wait\n",
                 ready = ready.display(),
                 marker = marker.display()
@@ -2242,6 +2260,7 @@ mod tests {
         child
             .arg(&sync_script)
             .arg("--pull")
+            .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
