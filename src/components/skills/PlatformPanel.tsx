@@ -69,195 +69,102 @@ export interface PlatformPanelProps {
   interactionGuard?: SkillsInteractionGuard;
   interactionOwner?: SkillsInteractionOwner | null;
   onInteractionBlockedChange?: (blocked: boolean) => void;
+  onSettled?: () => void | Promise<void>;
 }
 
 const DEFAULT_TARGETS: readonly PlatformTargetOption[] = SKILLS_CORE_AGENTS.map(
   (id) => ({ id, label: skillsCoreAgentLabel(id) }),
 );
 
-const EN = {
-  title: "Production cutover",
-  subtitle:
-    "Select reviewed local artifacts. Core verifies every reference and owns every write.",
-  action: "Operation",
-  profileRestore: "Restore portable profile",
-  projectApply: "Apply project governance",
-  release: "Release directory",
-  governance: "Governance directory",
-  project: "Project directory",
-  profile: "Portable profile file",
-  browseRelease: "Choose release directory",
-  browseGovernance: "Choose governance directory",
-  browseProject: "Choose project directory",
-  browseProfile: "Choose profile file",
-  noPath: "No local path selected",
-  exportTitle: "Export portable profile",
-  exportHint:
-    "Core exports the existing Skills ledger as JSON. Add each exact frozen catalog needed to reconstruct missing member sources; no latest catalog is inferred.",
-  frozenCatalogs: "Frozen catalog JSON inputs",
-  addFrozenCatalog: "Add frozen catalog JSON",
-  removeFrozenCatalog: "Remove",
-  noFrozenCatalogs:
-    "No frozen catalogs selected. Core will use only sources already recorded in the ledger.",
-  exportOutput: "Profile output JSON",
-  chooseExportOutput: "Choose profile output",
-  approveExport: "I approve writing this profile to the selected output.",
-  exportNow: "Export profile",
-  exportSuccess: "Portable profile exported",
-  version: "Release version",
-  digest: "Release digest",
-  governanceVersion: "Governance version",
-  governanceDigest: "Governance digest",
-  generatorContract: "Generator contract",
-  legacyGitlink: "Legacy gitlink",
-  projectId: "Project ID",
-  projectDigest: "Project lock digest",
-  profileId: "Profile ID",
-  profileDigest: "Profile digest",
-  identityHint:
-    "Copy identities from the reviewed artifact or lock. Core rejects any mismatch with the selected path.",
-  targets: "Target agents",
-  adapterHint:
-    "Agent selection is explicit. Core adapters resolve destination paths; the UI sends no target override.",
-  previewPlan: "Create read-only plan",
-  selectionRequired:
-    "Select release, governance and project artifacts with their identities. Profile restore also requires a portable profile and at least one target.",
-  planDigest: "Plan digest",
-  implementationDigest: "Implementation digest",
-  prestateDigest: "Prestate digest",
-  device: "Device",
-  risk: "Risk",
-  conflicts: "Conflicts",
-  noConflicts: "No conflicts reported by Core.",
-  exactSteps: "Exact plan",
-  resolvedTargets: "Core-resolved targets",
-  reversible: "Recoverable",
-  irreversible: "Not automatically reversible",
-  approveCurrent: "Approve current digest",
-  grantReady: "A one-time grant for this exact plan is ready.",
-  expiresAt: "Expires at",
-  applyExact: "Apply exact plan",
-  executeRecovery: "Execute recovery",
-  noImplicitWrite:
-    "Planning is read-only; approval writes only a device-local one-time grant.",
-  operationFailed: "Platform operation failed",
-  operationStatus: "Operation status",
-  verification: "Verification",
-  doctor: "Doctor",
-  refreshDoctor: "Refresh doctor",
-  loadingDoctor: "Running read-only checks…",
-  noChecks: "No checks reported.",
-  pendingOperation: "Pending operation",
-  noPendingOperation: "No pending operation.",
-  recovery: "Recovery",
-  recoveryHint:
-    "Choose a direction, preview a new plan and approve the digest bound to the operation, journal and direction before execution.",
-  recoveryDirection: "Recovery direction",
-  chooseDirection: "Choose a direction",
-  rollback: "Roll back to original state",
-  rollforward: "Roll forward to target state",
-  previewRecovery: "Preview recovery (read-only)",
-  noPendingForRecovery: "A pending operation is required for recovery.",
-  actionCutover: "Cutover",
-  actionRecover: "Recovery",
-  stage: "Stage",
-  noPlan:
-    "No active plan. Any input change discards the current plan and grant.",
-};
+const PLATFORM_COPY_KEYS = [
+  "title",
+  "subtitle",
+  "action",
+  "profileRestore",
+  "projectApply",
+  "release",
+  "governance",
+  "project",
+  "profile",
+  "browseRelease",
+  "browseGovernance",
+  "browseProject",
+  "browseProfile",
+  "noPath",
+  "exportTitle",
+  "exportHint",
+  "frozenCatalogs",
+  "addFrozenCatalog",
+  "removeFrozenCatalog",
+  "noFrozenCatalogs",
+  "exportOutput",
+  "chooseExportOutput",
+  "approveExport",
+  "exportNow",
+  "exportSuccess",
+  "version",
+  "digest",
+  "governanceVersion",
+  "governanceDigest",
+  "generatorContract",
+  "legacyGitlink",
+  "projectId",
+  "projectDigest",
+  "profileId",
+  "profileDigest",
+  "identityHint",
+  "targets",
+  "adapterHint",
+  "previewPlan",
+  "selectionRequired",
+  "planDigest",
+  "implementationDigest",
+  "prestateDigest",
+  "device",
+  "risk",
+  "conflicts",
+  "noConflicts",
+  "exactSteps",
+  "resolvedTargets",
+  "reversible",
+  "irreversible",
+  "approveCurrent",
+  "grantReady",
+  "expiresAt",
+  "applyExact",
+  "executeRecovery",
+  "noImplicitWrite",
+  "operationFailed",
+  "operationStatus",
+  "verification",
+  "doctor",
+  "refreshDoctor",
+  "loadingDoctor",
+  "noChecks",
+  "pendingOperation",
+  "noPendingOperation",
+  "recovery",
+  "recoveryHint",
+  "recoveryDirection",
+  "chooseDirection",
+  "rollback",
+  "rollforward",
+  "previewRecovery",
+  "noPendingForRecovery",
+  "actionCutover",
+  "actionRecover",
+  "stage",
+  "noPlan",
+] as const;
 
-type PlatformCopy = Record<keyof typeof EN, string>;
-
-const ZH: PlatformCopy = {
-  title: "生产接管",
-  subtitle: "选择已审查的本地产物。Core 校验所有引用，并独占所有写入。",
-  action: "操作",
-  profileRestore: "恢复 portable profile",
-  projectApply: "应用项目治理",
-  release: "Release 目录",
-  governance: "Governance 目录",
-  project: "Project 目录",
-  profile: "Portable profile 文件",
-  browseRelease: "选择 Release 目录",
-  browseGovernance: "选择 Governance 目录",
-  browseProject: "选择 Project 目录",
-  browseProfile: "选择 profile 文件",
-  noPath: "尚未选择本地路径",
-  exportTitle: "导出 portable profile",
-  exportHint:
-    "Core 将现有 Skills 账本导出为 JSON。若成员缺少来源记录，请添加对应的精确 frozen catalog；不会猜测使用最新 catalog。",
-  frozenCatalogs: "Frozen catalog JSON 输入",
-  addFrozenCatalog: "添加 frozen catalog JSON",
-  removeFrozenCatalog: "移除",
-  noFrozenCatalogs:
-    "未选择 frozen catalog；Core 只使用账本中已记录的成员来源。",
-  exportOutput: "Profile 输出 JSON",
-  chooseExportOutput: "选择 profile 输出路径",
-  approveExport: "我批准将此 profile 写入所选输出路径。",
-  exportNow: "导出 profile",
-  exportSuccess: "Portable profile 已导出",
-  version: "Release 版本",
-  digest: "Release digest",
-  governanceVersion: "Governance 版本",
-  governanceDigest: "Governance digest",
-  generatorContract: "生成器契约",
-  legacyGitlink: "旧 gitlink",
-  projectId: "Project ID",
-  projectDigest: "项目锁 digest",
-  profileId: "Profile ID",
-  profileDigest: "Profile digest",
-  identityHint:
-    "从已审查产物或锁文件复制身份字段；Core 会拒绝与所选路径不匹配的引用。",
-  targets: "目标 Agent",
-  adapterHint:
-    "显式选择 Agent，目标路径由 Core adapter 解析；UI 不发送 target override。",
-  previewPlan: "生成只读计划",
-  selectionRequired:
-    "请选择 Release、Governance 和 Project 产物并补全身份字段；恢复 profile 还需选择 portable profile 和至少一个目标。",
-  planDigest: "Plan digest",
-  implementationDigest: "Implementation digest",
-  prestateDigest: "前态 digest",
-  device: "设备",
-  risk: "风险",
-  conflicts: "冲突",
-  noConflicts: "Core 未报告冲突。",
-  exactSteps: "精确计划",
-  resolvedTargets: "Core 解析的目标",
-  reversible: "可恢复",
-  irreversible: "不承诺自动回滚",
-  approveCurrent: "批准当前 digest",
-  grantReady: "已取得当前精确计划的一次性 grant。",
-  expiresAt: "过期时间",
-  applyExact: "显式执行精确计划",
-  executeRecovery: "执行恢复",
-  noImplicitWrite: "生成计划不写设备；审批仅写入设备本地一次性 grant。",
-  operationFailed: "Platform 操作失败",
-  operationStatus: "操作状态",
-  verification: "核对结果",
-  doctor: "Doctor 核对",
-  refreshDoctor: "刷新核对",
-  loadingDoctor: "正在执行只读核对…",
-  noChecks: "未返回核对项。",
-  pendingOperation: "Pending operation",
-  noPendingOperation: "无未完成 operation。",
-  recovery: "人工恢复",
-  recoveryHint:
-    "选择方向、预览新计划并批准绑定操作、日志和方向的 digest 后才能执行。",
-  recoveryDirection: "恢复方向",
-  chooseDirection: "请选择方向",
-  rollback: "回滚到原态",
-  rollforward: "前滚到目标态",
-  previewRecovery: "预览恢复计划（只读）",
-  noPendingForRecovery: "必须存在 pending operation 才能恢复。",
-  actionCutover: "接管",
-  actionRecover: "恢复",
-  stage: "阶段",
-  noPlan: "当前没有计划。任何输入变化都会丢弃现有计划和 grant。",
-};
+type PlatformCopyKey = (typeof PLATFORM_COPY_KEYS)[number];
+type PlatformCopy = Record<PlatformCopyKey, string>;
 
 function usePlatformCopy(): PlatformCopy {
-  const { i18n } = useTranslation();
-  const language = i18n.language ?? i18n.resolvedLanguage;
-  return language?.toLowerCase().startsWith("zh") ? ZH : EN;
+  const { t } = useTranslation();
+  return Object.fromEntries(
+    PLATFORM_COPY_KEYS.map((key) => [key, t(`skills.platform.${key}`)]),
+  ) as PlatformCopy;
 }
 
 const errorMessage = (error: unknown) =>
@@ -345,6 +252,7 @@ export default function PlatformPanel({
   interactionGuard: providedGuard,
   interactionOwner: providedOwner,
   onInteractionBlockedChange,
+  onSettled,
 }: PlatformPanelProps) {
   const c = usePlatformCopy();
   const [localOwner, setLocalOwner] = useState<SkillsInteractionOwner | null>(
@@ -613,12 +521,13 @@ export default function PlatformPanel({
         }
         setResult(next);
         setGrant(null);
-        await loadDoctor();
       } catch (cause) {
         // Expired, consumed and replayed grants always require a fresh approval.
         setGrant(null);
         setError(errorMessage(cause));
+      } finally {
         await loadDoctor();
+        await onSettled?.();
       }
     });
   };
@@ -658,7 +567,7 @@ export default function PlatformPanel({
               variant="outline"
               onClick={() =>
                 void pickExportPath(
-                  () => platformApi.openProfileDialog(),
+                  () => platformApi.openProfileDialog("Frozen Catalog (JSON)"),
                   (path) =>
                     setFrozenCatalogs((current) =>
                       current.includes(path) ? current : [...current, path],

@@ -41,7 +41,10 @@ MAX_FILES = 65536
 MAX_TOTAL_BYTES = 4 * 1024**3
 PRIVATE_REDACTION = "redact-private-identifiers"
 IPV4_PATTERN = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\.?\d)")
-HOME_PATTERN = re.compile(r"/Users/(?!example\b|Shared\b)[A-Za-z0-9._-]+")
+HOME_PATTERN = re.compile(
+    r"/(Users|home)/(?!example(?![A-Za-z0-9._-])|Shared(?![A-Za-z0-9._-])|runner(?![A-Za-z0-9._-]))[A-Za-z0-9._-]+")
+ENCODED_HOME_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])([-_])(Users|home)\1(?!example(?![A-Za-z0-9.])|Shared(?![A-Za-z0-9.])|runner(?![A-Za-z0-9.]))[A-Za-z0-9.]+")
 EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
 EXAMPLE_EMAIL_DOMAINS = re.compile(
     r"^(?:.+\.)?(?:example\.(?:com|org|net|invalid)|users\.noreply\.github\.com)$|\.(?:example|invalid|test)$")
@@ -73,6 +76,7 @@ def check_private_identifiers(root: Path, files: dict[str, dict[str, object]]) -
             require(is_public_safe_ipv4(match.group(0)),
                     f"private network address present: {rel}")
         require(not HOME_PATTERN.search(text), f"personal home path present: {rel}")
+        require(not ENCODED_HOME_PATTERN.search(text), f"encoded personal home path present: {rel}")
         for match in EMAIL_PATTERN.finditer(text):
             require(bool(EXAMPLE_EMAIL_DOMAINS.search(match.group(1).lower())),
                     f"non-example e-mail address present: {rel}")

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::database::Database;
 use crate::error::AppError;
-use crate::services::sync_protocol::{ensure_snapshot_restore_allowed, run_with_sync_lock};
+use crate::services::sync_protocol::run_with_sync_lock;
 use crate::services::{model_pricing, PromptService, ProviderService};
 use crate::settings::{self, WebDavSyncStatus};
 use crate::store::AppState;
@@ -91,7 +91,6 @@ where
     ProjectFut: Future<Output = Result<U, AppError>>,
 {
     run_with_sync_lock(async {
-        ensure_snapshot_restore_allowed()?;
         let result = {
             let _auto_sync_suppression = B::suppress_auto_sync();
             download.await?
@@ -389,7 +388,7 @@ mod tests {
         assert!(!is_suppressed());
     }
 
-    async fn core_marker_stops_legacy_download_before_io<B: SyncBackend>() {
+    async fn core_marker_does_not_block_download<B: SyncBackend>() {
         use_test_home::<B>("core-marker");
         let marker = crate::config::get_app_config_dir().join("skills-control.json");
         std::fs::write(
@@ -406,8 +405,8 @@ mod tests {
             |_| async { Ok::<(), AppError>(()) },
         )
         .await;
-        assert!(matches!(result, Err(AppError::Conflict(_))));
-        assert!(!download_entered.load(Ordering::SeqCst));
+        assert!(result.is_ok(), "Skills Core marker must not block download");
+        assert!(download_entered.load(Ordering::SeqCst));
     }
 
     /// `secret_field` is the JSON name of the field the frontend sends empty
@@ -529,8 +528,8 @@ mod tests {
 
                 #[tokio::test]
                 #[serial]
-                async fn core_marker_stops_legacy_download_before_io() {
-                    super::core_marker_stops_legacy_download_before_io::<$backend>().await;
+                async fn core_marker_does_not_block_download() {
+                    super::core_marker_does_not_block_download::<$backend>().await;
                 }
 
                 #[test]

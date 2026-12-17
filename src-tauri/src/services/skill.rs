@@ -770,28 +770,6 @@ impl SkillService {
 
     // ========== 路径管理 ==========
 
-    /// Add production legacy-writer evidence to an ordinary Skills Core report.
-    ///
-    /// `verified_stopped` must contain only Agent tokens covered by a completed
-    /// writer-specific discover → quiesce → verify-stopped adapter run. This is
-    /// a transient projection of that evidence: no evidence or writer state is
-    /// persisted here, and marker files never become proof. Unknown, duplicate,
-    /// and not-in-use tokens cannot expand the report beyond the Core selection.
-    pub fn doctor_with_legacy_writers_stopped(
-        db: &Database,
-        verified_stopped: &[String],
-    ) -> Result<crate::skills_core::DoctorReport> {
-        let mut report = crate::skills_core::doctor(db)?;
-        let verified: HashSet<&str> = verified_stopped.iter().map(String::as_str).collect();
-        report.legacy_writers_stopped = report
-            .in_use_agents
-            .iter()
-            .filter(|token| verified.contains(token.as_str()))
-            .cloned()
-            .collect();
-        Ok(report)
-    }
-
     /// Resolve the SSOT directory without touching the filesystem.
     ///
     /// Read-only doctor/plan callers must use this method. Write commands use

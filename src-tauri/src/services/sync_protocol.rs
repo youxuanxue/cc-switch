@@ -125,29 +125,6 @@ where
     operation.await
 }
 
-/// Legacy WebDAV/S3 snapshot restore is a notification consumer, not proof of
-/// writer state. Once the new Core owns Skills, its marker tells old restore
-/// entry points to stay stopped; actual handoff evidence is independently
-/// checked by platform::legacy before this marker can be produced.
-pub(crate) fn ensure_snapshot_restore_allowed() -> Result<(), AppError> {
-    let marker = crate::skills_core::marker_path();
-    let bytes = match fs::read(&marker) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(AppError::io(&marker, error)),
-    };
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| AppError::Conflict("Skills ownership marker is invalid".into()))?;
-    if value.get("owner").and_then(serde_json::Value::as_str) == Some("cc-switch") {
-        return Err(AppError::Conflict(
-            "Skills Core owns this machine; legacy snapshot restore remains stopped".into(),
-        ));
-    }
-    Err(AppError::Conflict(
-        "Skills ownership marker has an unknown owner".into(),
-    ))
-}
-
 /// Tables whose changes make the remote configuration snapshot stale.
 ///
 /// Keep this transport-agnostic so WebDAV and S3 cannot silently drift apart.

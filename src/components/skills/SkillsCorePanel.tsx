@@ -516,6 +516,9 @@ const SkillsCorePanel = React.forwardRef<
       <PlatformPanel
         interactionGuard={interactionGuard}
         interactionOwner={interactionOwner}
+        onSettled={async () => {
+          await loadDoctor().catch(() => undefined);
+        }}
       />
     </div>
   );

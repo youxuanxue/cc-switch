@@ -167,8 +167,11 @@ export interface PlatformOperationResult {
 }
 
 export const platformApi = {
-  openProfileDialog(): Promise<string | null> {
-    return invoke("open_portable_profile_dialog");
+  openProfileDialog(filterTitle?: string): Promise<string | null> {
+    return invoke(
+      "open_portable_profile_dialog",
+      filterTitle ? { filterTitle } : undefined,
+    );
   },
   saveProfileDialog(
     defaultName = "portable-profile.json",
