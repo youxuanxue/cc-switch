@@ -60,7 +60,6 @@ const refs = {
   },
   project: {
     id: "project-a",
-    lock_digest: "project-lock-a",
     path: paths.project,
   },
   profile: {
@@ -72,16 +71,17 @@ const refs = {
 
 const basePlan: PlatformPlan = {
   schema: 1,
-  action: "cutover",
+  action: "profile.restore",
   plan_digest: "plan-a",
   device: "device-a",
   prestate_digest: "prestate-a",
   implementation_digest: "implementation-a",
-  ...refs,
+  release: refs.release,
+  governance: null,
+  project: null,
+  profile: refs.profile,
   targets: ["claude"],
   target_refs: [{ agent: "claude", path: "/home/test/.claude/skills" }],
-  conflicts: [],
-  writer_evidence: [],
   risk_level: "r3",
   risk_summary: "Only this exact plan may be applied.",
   steps: [
@@ -91,7 +91,6 @@ const basePlan: PlatformPlan = {
       target: "/home/test/.claude/skills",
       description: "Restore the approved portable profile.",
       risk: "r3",
-      reversible: true,
     },
   ],
 };
@@ -162,30 +161,36 @@ function renderPanel() {
 }
 
 function fillIdentities(includeProfile = true) {
-  const values = [
-    ["Release 版本", "1.0.0"],
-    ["Release digest", "release-a"],
-    ["Governance 版本", "3.0.0"],
-    ["Governance digest", "governance-a"],
-    ["生成器契约", "generator-v1"],
-    ["旧 gitlink", "gitlink-a"],
-    ["Project ID", "project-a"],
-    ["项目锁 digest", "project-lock-a"],
-    ["Profile ID", "profile-a"],
-    ["Profile digest", "profile-digest-a"],
-  ] as const;
+  const values = includeProfile
+    ? ([
+        ["Release 版本", "1.0.0"],
+        ["Release digest", "release-a"],
+        ["Profile ID", "profile-a"],
+        ["Profile digest", "profile-digest-a"],
+      ] as const)
+    : ([
+        ["Release 版本", "1.0.0"],
+        ["Release digest", "release-a"],
+        ["Governance 版本", "3.0.0"],
+        ["Governance digest", "governance-a"],
+        ["生成器契约", "generator-v1"],
+        ["旧 gitlink", "gitlink-a"],
+        ["Project ID", "project-a"],
+      ] as const);
   for (const [label, value] of values) {
-    if (!includeProfile && label.startsWith("Profile")) continue;
     fireEvent.change(screen.getByLabelText(label), { target: { value } });
   }
 }
 
 async function selectLocalArtifacts(includeProfile = true) {
-  for (const [button, path] of [
-    ["选择 Release 目录", paths.release],
-    ["选择 Governance 目录", paths.governance],
-    ["选择 Project 目录", paths.project],
-  ] as const) {
+  const dirPickers = includeProfile
+    ? ([["选择 Release 目录", paths.release]] as const)
+    : ([
+        ["选择 Release 目录", paths.release],
+        ["选择 Governance 目录", paths.governance],
+        ["选择 Project 目录", paths.project],
+      ] as const);
+  for (const [button, path] of dirPickers) {
     fireEvent.click(screen.getByRole("button", { name: button }));
     await screen.findByText(path, { selector: "code" });
   }
@@ -233,11 +238,14 @@ describe("PlatformPanel", () => {
     expect(api.apply).not.toHaveBeenCalled();
 
     await createPlan();
-    expect(dialogs.directory).toHaveBeenCalledTimes(3);
+    expect(dialogs.directory).toHaveBeenCalledTimes(1);
     expect(api.openProfileDialog).toHaveBeenCalledTimes(1);
     expect(dialogs.sqlFile).not.toHaveBeenCalled();
     expect(api.plan).toHaveBeenCalledWith({
-      ...refs,
+      release: refs.release,
+      governance: null,
+      project: null,
+      profile: refs.profile,
       targets: ["claude"],
       action: "profile_restore",
     });
@@ -425,28 +433,22 @@ describe("PlatformPanel", () => {
     expect(api.apply).not.toHaveBeenCalled();
   });
 
-  it("shows Core conflicts and blocks approval and writes", async () => {
-    api.plan.mockReset().mockResolvedValue({
-      ...basePlan,
-      plan_digest: "plan-conflict",
-      conflicts: [
-        {
-          path: ".claude/skills/demo",
-          kind: "foreign-file",
-          reason: "同名外来文件，拒绝覆盖",
-        },
-      ],
-    });
+  it("surfaces backend plan conflict errors without showing approval controls", async () => {
+    api.plan
+      .mockReset()
+      .mockRejectedValue(new Error("同名外来文件，拒绝覆盖"));
     renderPanel();
-    await createPlan("plan-conflict");
+    await selectLocalArtifacts();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Claude" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成只读计划" }));
 
-    expect(screen.getByText(/同名外来文件/)).toBeVisible();
+    expect(await screen.findByText(/同名外来文件/)).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "批准当前 digest" }),
-    ).toBeDisabled();
+      screen.queryByRole("button", { name: "批准当前 digest" }),
+    ).toBeNull();
     expect(
-      screen.getByRole("button", { name: "显式执行精确计划" }),
-    ).toBeDisabled();
+      screen.queryByRole("button", { name: "显式执行精确计划" }),
+    ).toBeNull();
     expect(api.approve).not.toHaveBeenCalled();
     expect(api.apply).not.toHaveBeenCalled();
   });

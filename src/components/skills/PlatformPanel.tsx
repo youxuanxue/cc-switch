@@ -374,7 +374,6 @@ export default function PlatformPanel({
   });
   const [project, setProject] = useState<PlatformProjectRef>({
     id: "",
-    lock_digest: "",
     path: "",
   });
   const [profile, setProfile] = useState<PlatformProfileRef>({
@@ -498,26 +497,26 @@ export default function PlatformPanel({
     });
   };
 
-  const completeCommonRefs = Boolean(
-    release.path &&
-      release.version.trim() &&
-      release.digest.trim() &&
-      governance.path &&
+  const completeReleaseRef = Boolean(
+    release.path && release.version.trim() && release.digest.trim(),
+  );
+  const completeProjectRefs = Boolean(
+    governance.path &&
       governance.version.trim() &&
       governance.digest.trim() &&
       governance.generator_contract.trim() &&
       governance.legacy_gitlink.trim() &&
       project.path &&
-      project.id.trim() &&
-      project.lock_digest.trim(),
+      project.id.trim(),
   );
   const completeProfileRef = Boolean(
     profile.path && profile.id.trim() && profile.digest.trim(),
   );
   const canPlan =
-    completeCommonRefs &&
-    (action === "project_apply" ||
-      (completeProfileRef && selectedTargets.length > 0));
+    completeReleaseRef &&
+    (action === "project_apply"
+      ? completeProjectRefs
+      : completeProfileRef && selectedTargets.length > 0);
 
   const handlePlan = () => {
     if (!canPlan) return;
@@ -528,8 +527,8 @@ export default function PlatformPanel({
       try {
         const next = await platformApi.plan({
           release,
-          governance,
-          project,
+          governance: action === "project_apply" ? governance : null,
+          project: action === "project_apply" ? project : null,
           profile: action === "profile_restore" ? profile : null,
           targets: action === "profile_restore" ? selectedTargets : [],
           action,
@@ -566,7 +565,7 @@ export default function PlatformPanel({
   };
 
   const handleApprove = () => {
-    if (!plan || plan.conflicts.length > 0) return;
+    if (!plan) return;
     void run(async () => {
       setError(null);
       setGrant(null);
@@ -582,12 +581,7 @@ export default function PlatformPanel({
   };
 
   const handleExecute = () => {
-    if (
-      !plan ||
-      !grant ||
-      grant.plan_digest !== plan.plan_digest ||
-      plan.conflicts.length > 0
-    ) {
+    if (!plan || !grant || grant.plan_digest !== plan.plan_digest) {
       return;
     }
     void run(async () => {
@@ -806,50 +800,51 @@ export default function PlatformPanel({
               setRelease(next);
             }}
           />
-          <ArtifactEditor
-            label={c.governance}
-            browseLabel={c.browseGovernance}
-            value={governance}
-            fields={[
-              ["version", c.governanceVersion],
-              ["digest", c.governanceDigest],
-              ["generator_contract", c.generatorContract],
-              ["legacy_gitlink", c.legacyGitlink],
-            ]}
-            emptyLabel={c.noPath}
-            disabled={interactionBlocked}
-            onPick={() =>
-              void pickPath(
-                () => settingsApi.selectConfigDirectory(),
-                (path) => setGovernance((current) => ({ ...current, path })),
-              )
-            }
-            onChange={(next) => {
-              invalidatePlan();
-              setGovernance(next);
-            }}
-          />
-          <ArtifactEditor
-            label={c.project}
-            browseLabel={c.browseProject}
-            value={project}
-            fields={[
-              ["id", c.projectId],
-              ["lock_digest", c.projectDigest],
-            ]}
-            emptyLabel={c.noPath}
-            disabled={interactionBlocked}
-            onPick={() =>
-              void pickPath(
-                () => settingsApi.selectConfigDirectory(),
-                (path) => setProject((current) => ({ ...current, path })),
-              )
-            }
-            onChange={(next) => {
-              invalidatePlan();
-              setProject(next);
-            }}
-          />
+          {action === "project_apply" && (
+            <>
+              <ArtifactEditor
+                label={c.governance}
+                browseLabel={c.browseGovernance}
+                value={governance}
+                fields={[
+                  ["version", c.governanceVersion],
+                  ["digest", c.governanceDigest],
+                  ["generator_contract", c.generatorContract],
+                  ["legacy_gitlink", c.legacyGitlink],
+                ]}
+                emptyLabel={c.noPath}
+                disabled={interactionBlocked}
+                onPick={() =>
+                  void pickPath(
+                    () => settingsApi.selectConfigDirectory(),
+                    (path) => setGovernance((current) => ({ ...current, path })),
+                  )
+                }
+                onChange={(next) => {
+                  invalidatePlan();
+                  setGovernance(next);
+                }}
+              />
+              <ArtifactEditor
+                label={c.project}
+                browseLabel={c.browseProject}
+                value={project}
+                fields={[["id", c.projectId]]}
+                emptyLabel={c.noPath}
+                disabled={interactionBlocked}
+                onPick={() =>
+                  void pickPath(
+                    () => settingsApi.selectConfigDirectory(),
+                    (path) => setProject((current) => ({ ...current, path })),
+                  )
+                }
+                onChange={(next) => {
+                  invalidatePlan();
+                  setProject(next);
+                }}
+              />
+            </>
+          )}
           {action === "profile_restore" && (
             <ArtifactEditor
               label={c.profile}
@@ -1072,24 +1067,6 @@ export default function PlatformPanel({
               </div>
             )}
 
-            <div>
-              <h3 className="mb-2 text-sm font-medium">{c.conflicts}</h3>
-              {plan.conflicts.length ? (
-                <ul className="space-y-2">
-                  {plan.conflicts.map((conflict) => (
-                    <li
-                      key={`${conflict.path}:${conflict.reason}`}
-                      className="rounded-md border border-destructive p-3 text-sm text-destructive"
-                    >
-                      {conflict.path}: {conflict.reason}
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="text-sm text-muted-foreground">{c.noConflicts}</p>
-              )}
-            </div>
-
             <ol className="space-y-2" aria-label={c.exactSteps}>
               {plan.steps.map((step, index) => (
                 <li key={step.id} className="rounded-md border p-3 text-sm">
@@ -1102,9 +1079,6 @@ export default function PlatformPanel({
                   <p className="mt-1 text-muted-foreground">
                     {step.description}
                   </p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {step.reversible ? c.reversible : c.irreversible}
-                  </p>
                 </li>
               ))}
             </ol>
@@ -1113,11 +1087,7 @@ export default function PlatformPanel({
             <div className="flex flex-wrap gap-2">
               <Button
                 variant="outline"
-                disabled={
-                  interactionBlocked ||
-                  plan.conflicts.length > 0 ||
-                  Boolean(grant)
-                }
+                disabled={interactionBlocked || Boolean(grant)}
                 onClick={() => void handleApprove()}
               >
                 <ShieldCheck className="mr-2 h-4 w-4" />
@@ -1127,8 +1097,7 @@ export default function PlatformPanel({
                 disabled={
                   interactionBlocked ||
                   !grant ||
-                  grant.plan_digest !== plan.plan_digest ||
-                  plan.conflicts.length > 0
+                  grant.plan_digest !== plan.plan_digest
                 }
                 onClick={() => void handleExecute()}
               >

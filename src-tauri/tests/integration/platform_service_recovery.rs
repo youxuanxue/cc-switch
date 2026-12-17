@@ -13,9 +13,7 @@ use cc_switch_lib::platform::governance::{
 };
 use cc_switch_lib::platform::profile::{PortableProfile, SourceKind};
 use cc_switch_lib::platform::release::ReleaseEnvelope;
-use cc_switch_lib::platform::service::{
-    LegacyMode, PlanRequest, PlatformService, ServiceError, ServicePlan,
-};
+use cc_switch_lib::platform::service::{PlanRequest, PlatformService, ServiceError, ServicePlan};
 use cc_switch_lib::platform::transaction::{Artifact, RecoveryDirection, TransactionError};
 use cc_switch_lib::{skills_core, Database, SkillService};
 use serde::{Deserialize, Serialize};
@@ -96,11 +94,30 @@ fn release_root() -> PathBuf {
         .join("platform")
 }
 
+use cc_switch_lib::platform::legacy::{
+    CommandOutput, LegacyCommand, LegacyCommandRunner, LegacyError, RunnerRequest,
+};
+
+struct NoopCommandRunner;
+
+impl LegacyCommandRunner for NoopCommandRunner {
+    fn run(&self, request: &RunnerRequest) -> Result<CommandOutput, LegacyError> {
+        match request.command {
+            LegacyCommand::LaunchctlPrint | LegacyCommand::LaunchctlBootout => Ok(
+                CommandOutput::failure(113, b"Could not find service".to_vec()),
+            ),
+            LegacyCommand::ProcessList
+            | LegacyCommand::TerminateProcess { .. }
+            | LegacyCommand::TerminateProcessGroup { .. } => Ok(CommandOutput::success(Vec::new())),
+        }
+    }
+}
+
 fn service(db: &Arc<Database>, home: &Path) -> PlatformService {
     let device_root = home.join("platform-device");
     let device = DeviceIdentity::load_or_create(&device_root).unwrap();
     PlatformService::new(Arc::clone(db), device_root, device)
-        .with_legacy_mode(LegacyMode::IsolatedFixture)
+        .with_legacy_runner(Arc::new(NoopCommandRunner))
 }
 
 fn use_home(home: &Path) {
@@ -557,7 +574,8 @@ fn real_project_executor_sigkill_restores_original_content() {
         if failpoint == "project_writes_complete" {
             // Every generator output is durable, but final project::check and
             // journal verification/cleanup have not run after the real SIGKILL.
-            assert!(project.join(".cc-switch/project-state.json").is_file());
+            assert!(project.join(".cursor/rules/product-dev.mdc").is_file());
+            assert!(!project.join(".cc-switch/project-state.json").exists());
             assert_ne!(
                 fs::read_to_string(project.join("AGENTS.md")).unwrap(),
                 "User project text.\n"
@@ -582,7 +600,7 @@ fn real_project_executor_sigkill_rolls_forward_approved_snapshot() {
     let pending = pending_apply("project", "project_writes_committed");
     let project = pending.home.parent().unwrap().join("project");
     recover(&pending, RecoveryDirection::RollForward);
-    assert!(project.join(".cc-switch/project-state.json").is_file());
+    assert!(!project.join(".cc-switch/project-state.json").exists());
     assert!(project.join(".cursor/rules/product-dev.mdc").is_file());
     PlatformService::check_project(&project, &release_root().join("governance")).unwrap();
 }

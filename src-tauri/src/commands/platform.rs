@@ -19,10 +19,10 @@ use crate::platform::approval::{Grant, GrantBinding};
 use crate::platform::device::DeviceIdentity;
 use crate::platform::governance::{self, VerifiedGovernance};
 use crate::platform::operations;
-use crate::platform::profile::{FrozenCatalog, PortableProfile};
+use crate::platform::profile::FrozenCatalog;
 use crate::platform::service::{
-    ApplyOutcome, PlanParams, PlanRequest, PlatformDoctorReport, PlatformService, ServiceError,
-    ServicePlan,
+    ApplyOutcome, OrchestratePlanError, OrchestratedPlanInput, PlanParams, PlatformDoctorReport,
+    PlatformService, ServiceError, ServicePlan,
 };
 use crate::platform::transaction::{OperationStore, RecoveryDirection, RECOVERY_ACTION};
 use crate::store::AppState;
@@ -51,7 +51,6 @@ pub struct PlatformGovernanceRef {
 #[serde(deny_unknown_fields)]
 pub struct PlatformProjectRef {
     pub id: String,
-    pub lock_digest: String,
     /// Local project containing its reviewed governance lock.
     pub path: PathBuf,
 }
@@ -101,8 +100,12 @@ pub enum PlatformPlanAction {
 #[serde(deny_unknown_fields)]
 pub struct PlatformPlanRequest {
     pub release: PlatformReleaseRef,
-    pub governance: PlatformGovernanceRef,
-    pub project: PlatformProjectRef,
+    /// Required only for project_apply; profile_restore does not require governance.
+    #[serde(default)]
+    pub governance: Option<PlatformGovernanceRef>,
+    /// Required only for project_apply; profile_restore does not require a project.
+    #[serde(default)]
+    pub project: Option<PlatformProjectRef>,
     /// Required and read only for profile_restore; project_apply never opens it.
     #[serde(default)]
     pub profile: Option<PlatformProfileRef>,
@@ -113,14 +116,6 @@ pub struct PlatformPlanRequest {
     pub target_paths: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub action: PlatformPlanAction,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlatformConflict {
-    pub path: String,
-    pub reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,7 +133,6 @@ pub struct PlatformPlanStep {
     pub target: String,
     pub description: String,
     pub risk: String,
-    pub reversible: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,13 +167,15 @@ pub struct PlatformPlan {
     pub prestate_digest: String,
     pub implementation_digest: String,
     pub release: PlatformReleaseRef,
-    pub governance: PlatformGovernanceRef,
-    pub project: PlatformProjectRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub governance: Option<PlatformGovernanceRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<PlatformProjectRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_lock_digest: Option<String>,
     pub profile: Option<PlatformProfileRef>,
     pub targets: Vec<String>,
     pub target_refs: Vec<PlatformTargetRef>,
-    pub conflicts: Vec<PlatformConflict>,
-    pub writer_evidence: Vec<PlatformWriterEvidence>,
     pub risk_level: String,
     pub risk_summary: String,
     pub steps: Vec<PlatformPlanStep>,
@@ -391,64 +387,26 @@ fn governance_ref(path: PathBuf, report: &VerifiedGovernance) -> PlatformGoverna
     }
 }
 
-fn verify_request_refs(
-    request: &PlatformPlanRequest,
-) -> Result<
-    (
-        PlatformReleaseRef,
-        PlatformGovernanceRef,
-        Option<PortableProfile>,
-    ),
-    String,
-> {
-    let release = PlatformService::verify_release(
-        &request.release.path,
-        &request.release.path.join("catalog/release.json"),
-    )
-    .map_err(service_error)?;
-    if release.version != request.release.version || release.digest != request.release.digest {
-        return Err("release_ref_mismatch".to_owned());
-    }
-    let governance =
-        PlatformService::verify_governance(&request.project.path, &request.governance.path)
-            .map_err(service_error)?;
-    let governance = governance_ref(request.governance.path.clone(), &governance);
-    if governance.version != request.governance.version
-        || governance.digest != request.governance.digest
-        || governance.generator_contract != request.governance.generator_contract
-        || governance.legacy_gitlink != request.governance.legacy_gitlink
-    {
-        return Err("governance_ref_mismatch".to_owned());
-    }
-    let profile = if request.action == PlatformPlanAction::ProfileRestore {
-        let reference = request.profile.as_ref().ok_or("profile_required")?;
-        let bytes = fs::read(&reference.path).map_err(|_| "profile_unavailable")?;
-        let profile: PortableProfile =
-            serde_json::from_slice(&bytes).map_err(|_| "invalid_profile".to_owned())?;
-        let digest = profile.digest().map_err(|_| "invalid_profile")?;
-        if digest != reference.digest {
-            return Err("profile_ref_mismatch".to_owned());
+fn orchestrate_error(error: OrchestratePlanError) -> String {
+    match error {
+        OrchestratePlanError::ReleaseRefMismatch => "release_ref_mismatch".to_owned(),
+        OrchestratePlanError::GovernanceRefMismatch => "governance_ref_mismatch".to_owned(),
+        OrchestratePlanError::ProfileUnavailable => "profile_unavailable".to_owned(),
+        OrchestratePlanError::InvalidProfile => "invalid_profile".to_owned(),
+        OrchestratePlanError::ProfileRefMismatch => "profile_ref_mismatch".to_owned(),
+        OrchestratePlanError::TargetPathNotAdapterOwned => {
+            "target_path_not_adapter_owned".to_owned()
         }
-        Some(profile)
-    } else {
-        None
-    };
-    Ok((
-        PlatformReleaseRef {
-            version: release.version,
-            digest: release.digest,
-            path: request.release.path.clone(),
-        },
-        governance,
-        profile,
-    ))
+        OrchestratePlanError::Service(error) => service_error(*error),
+    }
 }
 
 fn service_presentation(
     plan: &ServicePlan,
     release: PlatformReleaseRef,
-    governance: PlatformGovernanceRef,
-    project: PlatformProjectRef,
+    governance: Option<PlatformGovernanceRef>,
+    project: Option<PlatformProjectRef>,
+    project_lock_digest: Option<String>,
     profile: Option<PlatformProfileRef>,
 ) -> Result<PlatformPlan, String> {
     let plan_digest = plan.digest().map_err(service_error)?;
@@ -477,13 +435,19 @@ fn service_presentation(
         PlanParams::ProjectApply { .. } => (Vec::new(), Vec::new()),
     };
     let steps = if target_refs.is_empty() {
+        let target_label = project
+            .as_ref()
+            .map(|p| p.path.display().to_string())
+            .unwrap_or_else(|| match &plan.params {
+                PlanParams::ProjectApply { project_root, .. } => project_root.display().to_string(),
+                _ => String::new(),
+            });
         vec![PlatformPlanStep {
             id: "project-apply".to_owned(),
             operation: plan.action.clone(),
-            target: project.path.display().to_string(),
+            target: target_label,
             description: "Apply only this exact Service plan after explicit approval.".to_owned(),
             risk: risk_level.clone(),
-            reversible: true,
         }]
     } else {
         target_refs
@@ -495,13 +459,12 @@ fn service_presentation(
                 description: "Restore the approved portable profile to this Agent target."
                     .to_owned(),
                 risk: risk_level.clone(),
-                reversible: true,
             })
             .collect()
     };
     Ok(PlatformPlan {
         schema: 1,
-        action: "cutover".to_owned(),
+        action: plan.action.clone(),
         plan_digest,
         device: plan.device_id.clone(),
         prestate_digest: plan.prestate.digest.clone(),
@@ -509,11 +472,10 @@ fn service_presentation(
         release,
         governance,
         project,
+        project_lock_digest,
         profile,
         targets,
         target_refs,
-        conflicts: Vec::new(),
-        writer_evidence: Vec::new(),
         risk_level,
         risk_summary: "Only this exact device-local plan and a fresh grant may execute.".to_owned(),
         steps,
@@ -576,32 +538,70 @@ pub async fn platform_plan(
     request: PlatformPlanRequest,
 ) -> Result<PlatformPlan, String> {
     super::run_db_task::<_, String, _>(&state, move |state| {
-        let (release, governance, profile) = verify_request_refs(&request)?;
-        if request.project.id.is_empty() || request.project.lock_digest.is_empty() {
-            return Err("invalid_project_ref".to_owned());
-        }
         let runtime = runtime(&state.db)?;
-        let service_request = match request.action {
-            PlatformPlanAction::ProfileRestore => PlanRequest::ProfileRestore {
-                release_root: request.release.path.clone(),
-                profile: profile.ok_or("profile_required")?,
-                agents: request.targets.clone(),
-            },
-            PlatformPlanAction::ProjectApply => PlanRequest::ProjectApply {
-                project_root: request.project.path.clone(),
-                package_root: request.governance.path.clone(),
-            },
+        let expected_release = Some((
+            request.release.version.clone(),
+            request.release.digest.clone(),
+        ));
+        let (input, project_ref, profile_ref) = match request.action {
+            PlatformPlanAction::ProfileRestore => {
+                let profile_ref = request.profile.clone().ok_or("profile_required")?;
+                (
+                    OrchestratedPlanInput::ProfileRestore {
+                        release_root: request.release.path.clone(),
+                        expected_release,
+                        profile_path: profile_ref.path.clone(),
+                        expected_profile_digest: Some(profile_ref.digest.clone()),
+                        agents: request.targets.clone(),
+                        expected_target_paths: request.target_paths.clone(),
+                    },
+                    None,
+                    Some(profile_ref),
+                )
+            }
+            PlatformPlanAction::ProjectApply => {
+                let governance = request.governance.as_ref().ok_or("governance_required")?;
+                let project = request.project.clone().ok_or("project_required")?;
+                if project.id.is_empty() {
+                    return Err("invalid_project_ref".to_owned());
+                }
+                (
+                    OrchestratedPlanInput::ProjectApply {
+                        release_root: request.release.path.clone(),
+                        expected_release,
+                        governance_root: governance.path.clone(),
+                        expected_governance: Some((
+                            governance.version.clone(),
+                            governance.digest.clone(),
+                            governance.generator_contract.clone(),
+                            governance.legacy_gitlink.clone(),
+                        )),
+                        project_root: project.path.clone(),
+                    },
+                    Some(project),
+                    None,
+                )
+            }
         };
-        let plan = runtime
+        let orchestrated = runtime
             .service
-            .plan(service_request)
-            .map_err(service_error)?;
-        let profile_ref = request.profile.clone();
+            .orchestrate_plan(input)
+            .map_err(orchestrate_error)?;
+        let release_ref = PlatformReleaseRef {
+            version: orchestrated.release.version,
+            digest: orchestrated.release.digest,
+            path: request.release.path.clone(),
+        };
+        let governance_out = match (&orchestrated.governance, &request.governance) {
+            (Some(verified), Some(req_gov)) => Some(governance_ref(req_gov.path.clone(), verified)),
+            _ => None,
+        };
         let presentation = service_presentation(
-            &plan,
-            release,
-            governance,
-            request.project.clone(),
+            &orchestrated.plan,
+            release_ref,
+            governance_out,
+            project_ref,
+            orchestrated.project_lock_digest,
             profile_ref,
         )?;
         if request.action == PlatformPlanAction::ProfileRestore {
@@ -611,21 +611,7 @@ pub async fn platform_plan(
                 return Err("agent_selection_mismatch".to_owned());
             }
         }
-        if !request.target_paths.is_empty() {
-            let actual: BTreeMap<_, _> = presentation
-                .target_refs
-                .iter()
-                .map(|target| (target.agent.clone(), target.path.clone()))
-                .collect();
-            if !request
-                .target_paths
-                .iter()
-                .all(|(agent, path)| actual.get(agent) == Some(path))
-            {
-                return Err("target_path_not_adapter_owned".to_owned());
-            }
-        }
-        store_plan(&plan, &presentation)?;
+        store_plan(&orchestrated.plan, &presentation)?;
         Ok(presentation)
     })
     .await
@@ -748,17 +734,24 @@ fn unavailable_recovery_refs(
     preview: &crate::platform::service::RecoveryPreview,
 ) -> (
     PlatformReleaseRef,
-    PlatformGovernanceRef,
-    PlatformProjectRef,
+    Option<PlatformGovernanceRef>,
+    Option<PlatformProjectRef>,
     Option<PlatformProfileRef>,
 ) {
-    let (release_root, profile) = match &preview.plan.params {
+    let (release_root, profile, project) = match &preview.plan.params {
         PlanParams::ProfileRestore {
             release_root,
             local_plan,
             ..
-        } => (release_root.clone(), Some(&local_plan.profile)),
-        PlanParams::ProjectApply { .. } => (PathBuf::new(), None),
+        } => (release_root.clone(), Some(&local_plan.profile), None),
+        PlanParams::ProjectApply { project_root, .. } => (
+            PathBuf::new(),
+            None,
+            Some(PlatformProjectRef {
+                id: "unavailable".to_owned(),
+                path: project_root.clone(),
+            }),
+        ),
     };
     let release =
         PlatformService::verify_release(&release_root, &release_root.join("catalog/release.json"))
@@ -779,22 +772,7 @@ fn unavailable_recovery_refs(
             .unwrap_or_else(|_| "unavailable".to_owned()),
         path: PathBuf::new(),
     });
-    (
-        release,
-        PlatformGovernanceRef {
-            version: "unavailable".to_owned(),
-            digest: "unavailable".to_owned(),
-            generator_contract: "unavailable".to_owned(),
-            legacy_gitlink: "unavailable".to_owned(),
-            path: PathBuf::new(),
-        },
-        PlatformProjectRef {
-            id: "unavailable".to_owned(),
-            lock_digest: "unavailable".to_owned(),
-            path: PathBuf::new(),
-        },
-        profile,
-    )
+    (release, None, project, profile)
 }
 
 #[tauri::command]
@@ -814,7 +792,14 @@ pub async fn platform_recover(
                     None => {
                         let (release, governance, project, profile) =
                             unavailable_recovery_refs(&preview);
-                        service_presentation(&preview.plan, release, governance, project, profile)?
+                        service_presentation(
+                            &preview.plan,
+                            release,
+                            governance,
+                            project,
+                            None,
+                            profile,
+                        )?
                     }
                 };
                 presentation.action = "recover".to_owned();
@@ -836,7 +821,6 @@ pub async fn platform_recover(
                     description: "Execute only the selected recovery direction after new approval."
                         .to_owned(),
                     risk: "r3".to_owned(),
-                    reversible: true,
                 }];
                 Ok(PlatformRecoverResponse::Preview(Box::new(presentation)))
             }
@@ -1004,7 +988,9 @@ mod tests {
     use crate::platform::governance::{
         builtin_generator_contract, LegacyGitlink, ProjectLock, PROJECT_LOCK_PATH,
     };
-    use crate::platform::profile::{CatalogRef, FrozenCatalogSkill, FrozenSource, SourceKind};
+    use crate::platform::profile::{
+        CatalogRef, FrozenCatalogSkill, FrozenSource, PortableProfile, SourceKind,
+    };
     use crate::platform::release::ReleaseEnvelope;
     use crate::skills_core;
     use crate::test_support::EnvVars;
@@ -1055,27 +1041,31 @@ mod tests {
         fs::write(path, serde_json::to_vec_pretty(&lock).unwrap()).unwrap();
         PlatformProjectRef {
             id: "project".to_owned(),
-            lock_digest: "reviewed-project-lock".to_owned(),
             path: project,
         }
     }
 
-    fn verified_refs(project: PlatformProjectRef) -> Value {
+    fn verified_release_ref() -> Value {
         let release_path = release_root();
         let release = PlatformService::verify_release(
             &release_path,
             &release_path.join("catalog/release.json"),
         )
         .unwrap();
+        json!({
+            "version": release.version,
+            "digest": release.digest,
+            "path": release_path,
+        })
+    }
+
+    fn verified_refs(project: PlatformProjectRef) -> Value {
+        let release_path = release_root();
         let governance_path = release_path.join("governance");
         let governance =
             PlatformService::verify_governance(&project.path, &governance_path).unwrap();
         json!({
-            "release": {
-                "version": release.version,
-                "digest": release.digest,
-                "path": release_path,
-            },
+            "release": verified_release_ref(),
             "governance": {
                 "version": governance.version(),
                 "digest": governance.digest(),
@@ -1087,11 +1077,9 @@ mod tests {
         })
     }
 
-    fn export_fixture(root: &Path) -> (Arc<Database>, PathBuf, PathBuf) {
+    fn export_fixture(root: &Path) -> (Arc<Database>, PathBuf, PathBuf, EnvVars) {
         let home = root.join("source-home");
         fs::create_dir_all(&home).unwrap();
-        std::env::set_var("HOME", &home);
-        std::env::set_var("CC_SWITCH_TEST_HOME", &home);
         let package = root.join("spec-pack");
         copy_tree(&release_root().join("catalog/spec-pack"), &package);
         let revision = release_self_revision();
@@ -1103,7 +1091,10 @@ mod tests {
             ),
         )
         .unwrap();
-        std::env::set_var("CC_SWITCH_CATALOG", &catalog);
+        let env = EnvVars::new()
+            .set("HOME", &home)
+            .set("CC_SWITCH_TEST_HOME", &home)
+            .set("CC_SWITCH_CATALOG", &catalog);
         let db = Arc::new(Database::memory().unwrap());
         skills_core::open(&db, &["codex".into()], &[]).unwrap();
         skills_core::install(&db, &["spec-pack".into()]).unwrap();
@@ -1129,7 +1120,7 @@ mod tests {
             }],
         };
         fs::write(&frozen_path, serde_json::to_vec_pretty(&frozen).unwrap()).unwrap();
-        (db, frozen_path, home)
+        (db, frozen_path, home, env)
     }
 
     fn copy_tree(source: &Path, target: &Path) {
@@ -1154,18 +1145,17 @@ mod tests {
                 digest: digest.clone(),
                 path: PathBuf::from("/offline/release"),
             },
-            governance: PlatformGovernanceRef {
+            governance: Some(PlatformGovernanceRef {
                 version: "1".to_owned(),
                 digest: digest.clone(),
                 generator_contract: "platform-generator-v1".to_owned(),
                 legacy_gitlink: "b".repeat(40),
                 path: PathBuf::from("/offline/release/governance"),
-            },
-            project: PlatformProjectRef {
+            }),
+            project: Some(PlatformProjectRef {
                 id: "project".to_owned(),
-                lock_digest: digest.clone(),
                 path: PathBuf::from("/work/project"),
-            },
+            }),
             profile: Some(PlatformProfileRef {
                 id: "profile".to_owned(),
                 digest,
@@ -1227,8 +1217,12 @@ mod tests {
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
         let plan = tauri::async_runtime::block_on(platform_plan(app.state(), request)).unwrap();
-        assert_eq!(plan.action, "cutover");
+        assert_eq!(plan.action, operations::PROJECT_APPLY);
         assert!(plan.profile.is_none());
+        assert!(plan
+            .project_lock_digest
+            .as_deref()
+            .is_some_and(|d| d.len() == 64));
         assert!(plan.targets.is_empty());
         assert_eq!(plan.steps[0].id, "project-apply");
     }
@@ -1241,7 +1235,7 @@ mod tests {
         let _env = EnvVars::new()
             .set("USERPROFILE", root)
             .set("PATH", root.join("empty-path"));
-        let (source_db, frozen, _) = export_fixture(root);
+        let (source_db, frozen, _, _source_env) = export_fixture(root);
         let output = root.join("public-profile.json");
         let source_app = tauri::test::mock_builder()
             .manage(AppState::new(source_db))
@@ -1281,32 +1275,220 @@ mod tests {
                 .starts_with(".state.")
         }));
         drop(source_app);
+        drop(_source_env);
 
         // The target already uses Claude. Selecting Codex twice is still a
-        // deduplicated subset; the approval view must include both targets.
+        // deduplicated subset; profile_restore does NOT require governance/project.
         let target_home = root.join("target-home");
         fs::create_dir_all(&target_home).unwrap();
-        std::env::set_var("HOME", &target_home);
-        std::env::set_var("CC_SWITCH_TEST_HOME", &target_home);
+        let _target_env = EnvVars::new()
+            .set("HOME", &target_home)
+            .set("CC_SWITCH_TEST_HOME", &target_home);
         let target_db = Arc::new(Database::memory().unwrap());
         skills_core::open(&target_db, &["claude".into()], &[]).unwrap();
         let target_app = tauri::test::mock_builder()
             .manage(AppState::new(target_db))
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
-        let mut value = verified_refs(project_fixture(root));
-        value["action"] = json!("profile_restore");
-        value["profile"] = serde_json::to_value(exported.profile).unwrap();
-        value["targets"] = json!(["codex", "codex"]);
-        value["target_paths"] = json!({
-            "codex": target_home.join(".codex/skills"),
+        let value = json!({
+            "action": "profile_restore",
+            "release": verified_release_ref(),
+            "profile": exported.profile,
+            "targets": ["codex", "codex"],
+            "target_paths": {
+                "codex": target_home.join(".codex/skills"),
+            },
         });
         let request: PlatformPlanRequest = serde_json::from_value(value).unwrap();
         let plan =
             tauri::async_runtime::block_on(platform_plan(target_app.state(), request)).unwrap();
+        assert_eq!(plan.action, operations::PROFILE_RESTORE);
+        assert!(plan.governance.is_none());
+        assert!(plan.project.is_none());
         assert_eq!(plan.targets, ["claude", "codex"]);
         assert_eq!(plan.target_refs.len(), 2);
         assert_eq!(plan.profile.unwrap().digest, profile.digest().unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn adapter_rejects_mismatched_refs_target_paths_and_recovery_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let _env = EnvVars::new()
+            .set("USERPROFILE", root)
+            .set("PATH", root.join("empty-path"));
+        let (source_db, frozen, _, source_env) = export_fixture(root);
+        let profile_path = root.join("profile.json");
+        let source_app = tauri::test::mock_builder()
+            .manage(AppState::new(source_db))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let exported = tauri::async_runtime::block_on(platform_export(
+            source_app.state(),
+            PlatformExportRequest {
+                output: profile_path.clone(),
+                frozen_catalogs: vec![frozen],
+                approved: true,
+            },
+        ))
+        .unwrap();
+        drop(source_app);
+        drop(source_env);
+
+        let home = root.join("target-home");
+        fs::create_dir_all(&home).unwrap();
+        let _home_env = EnvVars::new()
+            .set("HOME", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+        let app = tauri::test::mock_builder()
+            .manage(AppState::new(Arc::new(Database::memory().unwrap())))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+
+        // 1. release_ref_mismatch
+        let mut bad_release = verified_release_ref();
+        bad_release["version"] = json!("wrong-version");
+        let req: PlatformPlanRequest = serde_json::from_value(json!({
+            "action": "profile_restore",
+            "release": bad_release,
+            "profile": exported.profile,
+            "targets": ["codex"],
+        }))
+        .unwrap();
+        assert_eq!(
+            tauri::async_runtime::block_on(platform_plan(app.state(), req)).unwrap_err(),
+            "release_ref_mismatch"
+        );
+
+        // 2. governance_ref_mismatch
+        let project = project_fixture(root);
+        let mut bad_gov = verified_refs(project);
+        bad_gov["action"] = json!("project_apply");
+        bad_gov["targets"] = json!([]);
+        bad_gov["governance"]["version"] = json!("wrong-gov-version");
+        let req: PlatformPlanRequest = serde_json::from_value(bad_gov).unwrap();
+        assert_eq!(
+            tauri::async_runtime::block_on(platform_plan(app.state(), req)).unwrap_err(),
+            "governance_ref_mismatch"
+        );
+
+        // 3. profile_ref_mismatch
+        let mut bad_profile = serde_json::to_value(&exported.profile).unwrap();
+        bad_profile["digest"] = json!("0".repeat(64));
+        let req: PlatformPlanRequest = serde_json::from_value(json!({
+            "action": "profile_restore",
+            "release": verified_release_ref(),
+            "profile": bad_profile,
+            "targets": ["codex"],
+        }))
+        .unwrap();
+        assert_eq!(
+            tauri::async_runtime::block_on(platform_plan(app.state(), req)).unwrap_err(),
+            "profile_ref_mismatch"
+        );
+
+        // 4. target_path_not_adapter_owned
+        let req: PlatformPlanRequest = serde_json::from_value(json!({
+            "action": "profile_restore",
+            "release": verified_release_ref(),
+            "profile": exported.profile,
+            "targets": ["codex"],
+            "target_paths": {
+                "codex": root.join("not-adapter-owned"),
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            tauri::async_runtime::block_on(platform_plan(app.state(), req)).unwrap_err(),
+            "target_path_not_adapter_owned"
+        );
+
+        // 5 & 6. recovery_requires_plan_and_grant & recovery_plan_mismatch
+        let device_root = crate::config::get_app_config_dir().join("platform/device");
+        let device = DeviceIdentity::load_or_create(&device_root).unwrap();
+        let req_valid: PlatformPlanRequest = serde_json::from_value(json!({
+            "action": "profile_restore",
+            "release": verified_release_ref(),
+            "profile": exported.profile,
+            "targets": ["codex"],
+        }))
+        .unwrap();
+        let plan = tauri::async_runtime::block_on(platform_plan(app.state(), req_valid)).unwrap();
+        let stored = load_plan(&plan.plan_digest).unwrap().unwrap();
+        let binding = normal_binding(
+            &Runtime {
+                service: PlatformService::new(
+                    Arc::new(Database::memory().unwrap()),
+                    device_root.clone(),
+                    device.clone(),
+                ),
+                device: device.clone(),
+            },
+            &stored.service_plan,
+        )
+        .unwrap();
+        let grant_store =
+            crate::platform::approval::GrantStore::new(&device_root, &device).unwrap();
+        let issued = grant_store.issue(&binding).unwrap();
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let consumed = grant_store.consume(&issued, &binding, &op_id).unwrap();
+        let lock_path = device_root.join("locks/platform.lock");
+        let locks = crate::platform::transaction::LockSet::acquire(vec![
+            crate::platform::transaction::ProcessLock::new(
+                lock_path,
+                crate::platform::transaction::LockRole::Desktop,
+            ),
+        ])
+        .unwrap();
+        let ops = OperationStore::open(&device_root);
+        let spec = crate::platform::transaction::OperationSpec {
+            operation_id: op_id.clone(),
+            action: stored.service_plan.action.clone(),
+            prestate: stored.service_plan.prestate.clone(),
+            params_digest: binding.params_digest().to_owned(),
+            implementation_digest: stored.service_plan.implementation_digest.clone(),
+        };
+        let mut op = ops
+            .begin_with_backups(&locks, &consumed, spec, |_| {
+                Ok(crate::platform::transaction::ArtifactManifest::empty())
+            })
+            .unwrap();
+        let op_dir = device_root.join("operations").join(&op_id);
+        fs::write(
+            op_dir.join("service-plan.json"),
+            serde_json::to_vec(&stored.service_plan).unwrap(),
+        )
+        .unwrap();
+        op.block("test_pending").unwrap();
+        drop(locks);
+
+        // recovery_requires_plan_and_grant (plan_digest without grant)
+        let err = tauri::async_runtime::block_on(platform_recover(
+            app.state(),
+            PlatformRecoverRequest {
+                operation_id: op_id.clone(),
+                direction: PlatformRecoveryDirection::Rollback,
+                plan_digest: Some("0".repeat(64)),
+                grant: None,
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(err, "recovery_requires_plan_and_grant");
+
+        // recovery_plan_mismatch (wrong plan_digest with grant)
+        let dummy_grant = PlatformGrant::from_grant(&issued, "0".repeat(64)).unwrap();
+        let err = tauri::async_runtime::block_on(platform_recover(
+            app.state(),
+            PlatformRecoverRequest {
+                operation_id: op_id,
+                direction: PlatformRecoveryDirection::Rollback,
+                plan_digest: Some("0".repeat(64)),
+                grant: Some(dummy_grant),
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(err, "recovery_plan_mismatch");
     }
 
     #[test]

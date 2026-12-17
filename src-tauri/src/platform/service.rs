@@ -26,7 +26,8 @@ use super::device::{
 };
 use super::governance::{GovernanceError, VerifiedGovernance};
 use super::legacy::{
-    LegacyCommandRunner, LegacyError, LegacyWriterRegistry, StoppedEvidence, WriterInstance,
+    LegacyCommandRunner, LegacyError, LegacyScope, LegacyWriterRegistry, StoppedEvidence,
+    WriterInstance,
 };
 use super::machine::{self, MachineError, MachinePrestate};
 use super::operations::{self, OperationDescriptor, RegistryError, PROFILE_RESTORE, PROJECT_APPLY};
@@ -67,8 +68,68 @@ pub const IMPLEMENTATION_CONTRACT: &str = concat!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyMode {
     Production,
-    /// Explicit isolated controller evidence for lab fixtures only.
+    /// Explicit isolated controller evidence for tests and `test-hooks` only.
+    #[cfg(any(test, feature = "test-hooks"))]
     IsolatedFixture,
+}
+
+/// Shared plan-orchestration input used by both CLI and Tauri adapters so
+/// release/governance/project/profile verification and target-path checks live
+/// in one place.
+#[derive(Debug, Clone)]
+pub enum OrchestratedPlanInput {
+    ProfileRestore {
+        release_root: PathBuf,
+        expected_release: Option<(String, String)>,
+        profile_path: PathBuf,
+        expected_profile_digest: Option<String>,
+        agents: Vec<String>,
+        expected_target_paths: BTreeMap<String, PathBuf>,
+    },
+    ProjectApply {
+        release_root: PathBuf,
+        expected_release: Option<(String, String)>,
+        governance_root: PathBuf,
+        expected_governance: Option<(String, String, String, String)>,
+        project_root: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct OrchestratedPlan {
+    pub plan: ServicePlan,
+    pub plan_digest: String,
+    pub release: ReleaseReport,
+    pub governance: Option<VerifiedGovernance>,
+    pub project_lock_digest: Option<String>,
+    pub profile_digest: Option<String>,
+}
+
+pub struct PreparedOrchestratedPlan {
+    request: PlanRequest,
+    release: ReleaseReport,
+    governance: Option<VerifiedGovernance>,
+    project_lock_digest: Option<String>,
+    profile_digest: Option<String>,
+    expected_target_paths: BTreeMap<String, PathBuf>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OrchestratePlanError {
+    #[error("release reference does not match verified release")]
+    ReleaseRefMismatch,
+    #[error("governance reference does not match verified governance")]
+    GovernanceRefMismatch,
+    #[error("portable profile is unavailable")]
+    ProfileUnavailable,
+    #[error("portable profile is invalid")]
+    InvalidProfile,
+    #[error("portable profile digest does not match reference")]
+    ProfileRefMismatch,
+    #[error("requested target path is not adapter owned")]
+    TargetPathNotAdapterOwned,
+    #[error(transparent)]
+    Service(#[from] Box<ServiceError>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,7 +477,11 @@ impl PlatformService {
             } => {
                 let (project_root, package_root) =
                     project::canonical_roots(&project_root, &package_root)?;
-                let snapshot = project::capture_prestate(&project_root, &package_root)?;
+                let snapshot = project::capture_prestate_with_device(
+                    &project_root,
+                    &package_root,
+                    Some(&self.device_root),
+                )?;
                 let prestate = CanonicalPrestate::new(vec![PrestateEntry::present(
                     "project-projection",
                     PrestateKind::Directory,
@@ -437,6 +502,155 @@ impl PlatformService {
                 Ok(plan)
             }
         }
+    }
+
+    /// Offline validation stage of `orchestrate_plan`: verifies release,
+    /// governance/project lock, and profile JSON without opening a database or
+    /// creating device state.
+    pub fn prepare_orchestrated_plan(
+        input: OrchestratedPlanInput,
+    ) -> Result<PreparedOrchestratedPlan, OrchestratePlanError> {
+        match input {
+            OrchestratedPlanInput::ProfileRestore {
+                release_root,
+                expected_release,
+                profile_path,
+                expected_profile_digest,
+                agents,
+                expected_target_paths,
+            } => {
+                let release =
+                    Self::verify_release(&release_root, &release_root.join("catalog/release.json"))
+                        .map_err(|e| OrchestratePlanError::Service(Box::new(e)))?;
+                if let Some((version, digest)) = expected_release {
+                    if release.version != version || release.digest != digest {
+                        return Err(OrchestratePlanError::ReleaseRefMismatch);
+                    }
+                }
+                let bytes = fs::read(&profile_path)
+                    .map_err(|_| OrchestratePlanError::ProfileUnavailable)?;
+                let profile: PortableProfile = serde_json::from_slice(&bytes)
+                    .map_err(|_| OrchestratePlanError::InvalidProfile)?;
+                let profile_digest = profile
+                    .digest()
+                    .map_err(|_| OrchestratePlanError::InvalidProfile)?;
+                if let Some(expected) = expected_profile_digest {
+                    if profile_digest != expected {
+                        return Err(OrchestratePlanError::ProfileRefMismatch);
+                    }
+                }
+                Ok(PreparedOrchestratedPlan {
+                    request: PlanRequest::ProfileRestore {
+                        release_root,
+                        profile,
+                        agents,
+                    },
+                    release,
+                    governance: None,
+                    project_lock_digest: None,
+                    profile_digest: Some(profile_digest),
+                    expected_target_paths,
+                })
+            }
+            OrchestratedPlanInput::ProjectApply {
+                release_root,
+                expected_release,
+                governance_root,
+                expected_governance,
+                project_root,
+            } => {
+                let release =
+                    Self::verify_release(&release_root, &release_root.join("catalog/release.json"))
+                        .map_err(|e| OrchestratePlanError::Service(Box::new(e)))?;
+                if let Some((version, digest)) = expected_release {
+                    if release.version != version || release.digest != digest {
+                        return Err(OrchestratePlanError::ReleaseRefMismatch);
+                    }
+                }
+                let governance = Self::verify_governance(&project_root, &governance_root)
+                    .map_err(|e| OrchestratePlanError::Service(Box::new(e)))?;
+                if let Some((version, digest, contract, gitlink)) = expected_governance {
+                    if governance.version() != version
+                        || governance.digest() != digest
+                        || governance::RELEASE_GENERATOR_CONTRACT != contract
+                        || governance.legacy_gitlink().revision != gitlink
+                    {
+                        return Err(OrchestratePlanError::GovernanceRefMismatch);
+                    }
+                }
+                let lock_path = {
+                    let primary = project_root.join(governance::PROJECT_LOCK_PATH);
+                    if primary.is_file() {
+                        primary
+                    } else {
+                        project_root.join(governance::ALTERNATE_PROJECT_LOCK_PATH)
+                    }
+                };
+                let lock_bytes = fs::read(&lock_path).map_err(|_| {
+                    OrchestratePlanError::Service(Box::new(ServiceError::InvalidMetadata))
+                })?;
+                let project_lock_digest = sha256_hex(&lock_bytes);
+                Ok(PreparedOrchestratedPlan {
+                    request: PlanRequest::ProjectApply {
+                        project_root,
+                        package_root: governance_root,
+                    },
+                    release,
+                    governance: Some(governance),
+                    project_lock_digest: Some(project_lock_digest),
+                    profile_digest: None,
+                    expected_target_paths: BTreeMap::new(),
+                })
+            }
+        }
+    }
+
+    /// Execute a prepared orchestrated plan against this device's database and state.
+    pub fn execute_prepared_plan(
+        &self,
+        prepared: PreparedOrchestratedPlan,
+    ) -> Result<OrchestratedPlan, OrchestratePlanError> {
+        let plan = self
+            .plan(prepared.request)
+            .map_err(|e| OrchestratePlanError::Service(Box::new(e)))?;
+        if !prepared.expected_target_paths.is_empty() {
+            if let PlanParams::ProfileRestore { local_plan, .. } = &plan.params {
+                let actual: BTreeMap<_, _> = local_plan
+                    .targets
+                    .iter()
+                    .map(|target| (target.agent.clone(), PathBuf::from(&target.path)))
+                    .collect();
+                if !prepared
+                    .expected_target_paths
+                    .iter()
+                    .all(|(agent, path)| actual.get(agent) == Some(path))
+                {
+                    return Err(OrchestratePlanError::TargetPathNotAdapterOwned);
+                }
+            }
+        }
+        let plan_digest = plan
+            .digest()
+            .map_err(|e| OrchestratePlanError::Service(Box::new(e)))?;
+        Ok(OrchestratedPlan {
+            plan,
+            plan_digest,
+            release: prepared.release,
+            governance: prepared.governance,
+            project_lock_digest: prepared.project_lock_digest,
+            profile_digest: prepared.profile_digest,
+        })
+    }
+
+    /// Single shared plan-orchestration entrypoint for CLI and Tauri.
+    /// `ProfileRestore` binds only release + profile (never governance/project);
+    /// `ProjectApply` verifies governance + computes the real project lock digest.
+    pub fn orchestrate_plan(
+        &self,
+        input: OrchestratedPlanInput,
+    ) -> Result<OrchestratedPlan, OrchestratePlanError> {
+        let prepared = Self::prepare_orchestrated_plan(input)?;
+        self.execute_prepared_plan(prepared)
     }
 
     /// Issue a device-local grant only for this machine's exact plan.
@@ -540,10 +754,10 @@ impl PlatformService {
             return Err(ServiceError::PrestateConflict);
         }
         validate_profile_prestate(&self.db, local_plan, &current)?;
-        // Discovery is read-only and lets unknown or blocked writers fail before
-        // consuming a grant. Quiescence itself happens only after the
-        // nonce, intent and prestate backup are durable.
-        self.legacy_registry().discover()?;
+        // Read-only scoped preflight lets unknown or un-quiesceable writers
+        // fail before consuming a grant or opening a pending operation.
+        self.legacy_registry()
+            .preflight(LegacyScope::ProfileRestore)?;
 
         let backup_bytes =
             serde_json::to_vec(&current).map_err(|_| ServiceError::InvalidMetadata)?;
@@ -562,7 +776,10 @@ impl PlatformService {
             &backup_bytes,
         )?;
         super::transaction::test_failpoint("journal_staging");
-        let evidence = match self.legacy_registry().discover_quiesce_verify(locks) {
+        let evidence = match self
+            .legacy_registry()
+            .discover_quiesce_verify_for(LegacyScope::ProfileRestore, locks)
+        {
             Ok(writers) => writers.evidence,
             Err(error) => {
                 operation.block("legacy_writer_not_stopped")?;
@@ -604,7 +821,7 @@ impl PlatformService {
         operations: &OperationStore,
     ) -> Result<ApplyReport, ServiceError> {
         let grants = GrantStore::new(&self.device_root, &self.device)?;
-        if project::check(project_root, package_root).is_ok() {
+        if project::check_with_device(project_root, package_root, Some(&self.device_root)).is_ok() {
             grants.consume(grant, binding, &operation_id)?;
             return Ok(ApplyReport {
                 operation_id,
@@ -612,12 +829,17 @@ impl PlatformService {
                 outcome: ApplyOutcome::NoOp,
             });
         }
-        let current = project::capture_prestate(project_root, package_root)?;
+        let current = project::capture_prestate_with_device(
+            project_root,
+            package_root,
+            Some(&self.device_root),
+        )?;
         let current_canonical = canonical_project_prestate(&current)?;
         if current_canonical.digest != plan.prestate.digest {
             return Err(ServiceError::PrestateConflict);
         }
-        self.legacy_registry().discover()?;
+        self.legacy_registry()
+            .preflight(LegacyScope::ProjectApply)?;
         let backup_bytes =
             serde_json::to_vec(&current).map_err(|_| ServiceError::InvalidMetadata)?;
         let consumed = grants.consume(grant, binding, &operation_id)?;
@@ -631,7 +853,10 @@ impl PlatformService {
             "project-prestate.json",
             &backup_bytes,
         )?;
-        let evidence = match self.legacy_registry().discover_quiesce_verify(locks) {
+        let evidence = match self
+            .legacy_registry()
+            .discover_quiesce_verify_for(LegacyScope::ProjectApply, locks)
+        {
             Ok(writers) => writers.evidence,
             Err(error) => {
                 operation.block("legacy_writer_not_stopped")?;
@@ -639,7 +864,12 @@ impl PlatformService {
             }
         };
         self.persist_evidence(&operation, &evidence)?;
-        if let Err(error) = project::apply_approved(project_root, package_root, &current) {
+        if let Err(error) = project::apply_approved_with_device(
+            project_root,
+            package_root,
+            &current,
+            Some(&self.device_root),
+        ) {
             self.rollback_project_ordinary(&mut operation, project_root, &current)?;
             return Err(ServiceError::Project(error));
         }
@@ -649,7 +879,8 @@ impl PlatformService {
             .collect::<Result<Vec<_>, _>>()?;
         operation.external_writes_complete(artifacts)?;
         super::transaction::test_failpoint("project_writes_committed");
-        match current.matches_after(project_root, package_root) {
+        match current.matches_after_with_device(project_root, package_root, Some(&self.device_root))
+        {
             Ok(true) => {}
             Ok(false) => {
                 self.rollback_project_ordinary(&mut operation, project_root, &current)?;
@@ -683,8 +914,13 @@ impl PlatformService {
                 {
                     return Ok(());
                 }
-                project::restore_prestate(project_root, original)
-                    .map_err(|_| TransactionError::Handler("project_rollback"))
+                project::restore_prestate_with_device(
+                    project_root,
+                    original,
+                    Some(&self.device_root),
+                )
+                .map(|_| ())
+                .map_err(|_| TransactionError::Handler("project_rollback"))
             },
             |_| {
                 if original
@@ -824,17 +1060,23 @@ impl PlatformService {
         if self.binding(&service_plan)? != recovery.operation.binding {
             return Err(ServiceError::InvalidMetadata);
         }
+        let legacy_scope = match &service_plan.params {
+            PlanParams::ProfileRestore { .. } => LegacyScope::ProfileRestore,
+            PlanParams::ProjectApply { .. } => LegacyScope::ProjectApply,
+        };
+        // Read-only scoped preflight before consuming the recovery grant.
+        self.legacy_registry().preflight(legacy_scope)?;
         let consumed = GrantStore::new(&self.device_root, &self.device)?.consume(
             grant,
             &binding,
             operation_id,
         )?;
-        // Recovery is also a write path. Revalidate every known writer after
+        // Recovery is also a write path. Revalidate every scoped writer after
         // consuming the direction-bound grant; failure leaves the original
         // pending journal intact and never resumes an old writer.
         let evidence = self
             .legacy_registry()
-            .discover_quiesce_verify(&locks)?
+            .discover_quiesce_verify_for(legacy_scope, &locks)?
             .evidence;
         write_private_atomic(
             &self
@@ -1000,6 +1242,8 @@ impl PlatformService {
         let verify_root = project_root.to_path_buf();
         let verify_package = package_root.to_path_buf();
         let verify_snapshot = snapshot.clone();
+        let execute_device = self.device_root.clone();
+        let verify_device = self.device_root.clone();
         let result = operations.recover(
             locks,
             consumed,
@@ -1011,20 +1255,32 @@ impl PlatformService {
                 let complete = match direction {
                     RecoveryDirection::Rollback => false,
                     RecoveryDirection::RollForward => execute_snapshot
-                        .matches_after(&execute_root, &execute_package)
+                        .matches_after_with_device(
+                            &execute_root,
+                            &execute_package,
+                            Some(&execute_device),
+                        )
                         .map_err(|_| TransactionError::Handler("project_verify"))?,
                 };
                 match direction {
                     RecoveryDirection::Rollback if at_prestate => Ok(()),
-                    RecoveryDirection::Rollback => {
-                        project::restore_prestate(&execute_root, &execute_snapshot)
-                            .map_err(|_| TransactionError::Handler("project_rollback"))
-                    }
+                    RecoveryDirection::Rollback => project::restore_prestate_with_device(
+                        &execute_root,
+                        &execute_snapshot,
+                        Some(&execute_device),
+                    )
+                    .map(|_| ())
+                    .map_err(|_| TransactionError::Handler("project_rollback")),
                     RecoveryDirection::RollForward if complete => Ok(()),
                     RecoveryDirection::RollForward if at_prestate => {
-                        project::apply_approved(&execute_root, &execute_package, &execute_snapshot)
-                            .map(|_| ())
-                            .map_err(|_| TransactionError::Handler("project_apply"))
+                        project::apply_approved_with_device(
+                            &execute_root,
+                            &execute_package,
+                            &execute_snapshot,
+                            Some(&execute_device),
+                        )
+                        .map(|_| ())
+                        .map_err(|_| TransactionError::Handler("project_apply"))
                     }
                     RecoveryDirection::RollForward => Err(TransactionError::Handler(
                         "partial_project_requires_rollback",
@@ -1044,7 +1300,11 @@ impl PlatformService {
                 }
                 RecoveryDirection::RollForward => {
                     if verify_snapshot
-                        .matches_after(&verify_root, &verify_package)
+                        .matches_after_with_device(
+                            &verify_root,
+                            &verify_package,
+                            Some(&verify_device),
+                        )
                         .map_err(|_| TransactionError::Handler("project_verify"))?
                     {
                         Ok(())
@@ -1188,6 +1448,7 @@ impl PlatformService {
                 ),
                 None => LegacyWriterRegistry::production(&self.device_root),
             },
+            #[cfg(any(test, feature = "test-hooks"))]
             LegacyMode::IsolatedFixture => LegacyWriterRegistry::fixture(&self.device_root),
         }
     }

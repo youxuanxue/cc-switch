@@ -17,24 +17,14 @@ const paths = {
 
 const planA: PlatformPlan = {
   schema: 1,
-  action: "cutover",
+  action: "profile.restore",
   plan_digest: "plan-a",
   device: "device-e2e",
   prestate_digest: "prestate-a",
   implementation_digest: "implementation-a",
   release: { version: "1.0.0", digest: "release-a", path: paths.release },
-  governance: {
-    version: "3.0.0",
-    digest: "governance-a",
-    generator_contract: "platform-generator-v1",
-    legacy_gitlink: "a".repeat(40),
-    path: paths.governance,
-  },
-  project: {
-    id: "project-a",
-    lock_digest: "project-lock-a",
-    path: paths.project,
-  },
+  governance: null,
+  project: null,
   profile: {
     id: "profile-a",
     digest: "profile-digest-a",
@@ -42,8 +32,6 @@ const planA: PlatformPlan = {
   },
   targets: ["claude"],
   target_refs: [{ agent: "claude", path: "/home/e2e/.claude/skills" }],
-  conflicts: [],
-  writer_evidence: [],
   risk_level: "r3",
   risk_summary: "Only this exact device-local plan may execute.",
   steps: [
@@ -53,7 +41,6 @@ const planA: PlatformPlan = {
       target: "/home/e2e/.claude/skills",
       description: "Restore the approved portable profile.",
       risk: "r3",
-      reversible: true,
     },
   ],
 };
@@ -87,11 +74,14 @@ async function openRealSkillsPage(page: Page) {
 }
 
 async function chooseLocalArtifacts(page: Page, includeProfile = true) {
-  for (const [button, path] of [
-    ["选择 Release 目录", paths.release],
-    ["选择 Governance 目录", paths.governance],
-    ["选择 Project 目录", paths.project],
-  ] as const) {
+  const dirPickers = includeProfile
+    ? ([["选择 Release 目录", paths.release]] as const)
+    : ([
+        ["选择 Release 目录", paths.release],
+        ["选择 Governance 目录", paths.governance],
+        ["选择 Project 目录", paths.project],
+      ] as const);
+  for (const [button, path] of dirPickers) {
     await page.getByRole("button", { name: button, exact: true }).click();
     await expect(page.getByText(path, { exact: true })).toBeVisible();
   }
@@ -102,20 +92,23 @@ async function chooseLocalArtifacts(page: Page, includeProfile = true) {
     await expect(page.getByText(paths.profile, { exact: true })).toBeVisible();
   }
 
-  const values = [
-    ["Release 版本", "1.0.0"],
-    ["Release digest", "release-a"],
-    ["Governance 版本", "3.0.0"],
-    ["Governance digest", "governance-a"],
-    ["生成器契约", "platform-generator-v1"],
-    ["旧 gitlink", "a".repeat(40)],
-    ["Project ID", "project-a"],
-    ["项目锁 digest", "project-lock-a"],
-    ["Profile ID", "profile-a"],
-    ["Profile digest", "profile-digest-a"],
-  ] as const;
+  const values = includeProfile
+    ? ([
+        ["Release 版本", "1.0.0"],
+        ["Release digest", "release-a"],
+        ["Profile ID", "profile-a"],
+        ["Profile digest", "profile-digest-a"],
+      ] as const)
+    : ([
+        ["Release 版本", "1.0.0"],
+        ["Release digest", "release-a"],
+        ["Governance 版本", "3.0.0"],
+        ["Governance digest", "governance-a"],
+        ["生成器契约", "platform-generator-v1"],
+        ["旧 gitlink", "a".repeat(40)],
+        ["Project ID", "project-a"],
+      ] as const);
   for (const [label, value] of values) {
-    if (!includeProfile && label.startsWith("Profile")) continue;
     await page.getByLabel(label, { exact: true }).fill(value);
   }
 }

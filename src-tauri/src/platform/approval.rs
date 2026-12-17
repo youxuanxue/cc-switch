@@ -256,6 +256,18 @@ impl GrantStore {
         self.issue_at(binding, ttl, SystemTime::now())
     }
 
+    /// Load a stored grant by nonce without exposing `GrantStore`'s private on-disk layout.
+    pub fn load(&self, nonce: &str) -> Result<Grant, ApprovalError> {
+        if uuid::Uuid::parse_str(nonce).is_err() {
+            return Err(ApprovalError::InvalidGrant);
+        }
+        let stored = self.read_record(&self.path_for(nonce))?;
+        if stored.grant.schema != GRANT_SCHEMA || stored.grant.nonce != nonce {
+            return Err(ApprovalError::InvalidRecord);
+        }
+        Ok(stored.grant)
+    }
+
     /// Atomically consume the grant and bind its tombstone to `operation_id`.
     /// This must happen before any staging, backup, or target write.
     pub fn consume(
