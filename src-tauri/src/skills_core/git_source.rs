@@ -76,7 +76,7 @@ pub(super) fn git_output(root: &Path, args: &[&str]) -> Result<String, AppError>
 }
 
 /// Validate the declaration alone, without consulting Git, the cache or the network.
-pub(super) fn validate_source(
+pub(crate) fn validate_source(
     source: &CatalogSource,
 ) -> Result<(&str, &str, &str, url::Url), AppError> {
     let repo = source
@@ -214,7 +214,7 @@ fn validate(root: &Path, rel: &str, name: &str, revision: &str) -> Result<PathBu
     Ok(path)
 }
 
-pub(super) enum PackageValidationError {
+pub(crate) enum PackageValidationError {
     Format(AppError),
     Identity(AppError),
     Unsafe(AppError),
@@ -240,7 +240,7 @@ pub(super) fn validate_package(path: &Path, name: &str, strict: bool) -> Result<
     validate_package_typed(path, name, strict).map_err(Into::into)
 }
 
-pub(super) fn validate_package_typed(
+pub(crate) fn validate_package_typed(
     path: &Path,
     name: &str,
     strict: bool,
