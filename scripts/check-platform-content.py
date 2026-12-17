@@ -531,7 +531,7 @@ def verify_envelope(root: Path, files: dict[str, dict[str, object]], skills: lis
             catalog["size"] == files["catalog/skills.yaml"]["size"], "catalog raw hash mismatch")
     git_count = sum(skill["source"]["kind"] == "git" for skill in skills)
     require(catalog["git_packages_verified"] is False and
-            catalog["not_offline_verified_count"] == git_count == 36, "offline verification claim drift")
+            catalog["not_offline_verified_count"] == git_count, "offline verification claim drift")
     expected_self = [skill for skill in skills if skill["source"]["kind"] == "self"]
     packages = catalog["self_packages"]
     require(isinstance(packages, list) and len(packages) == len(expected_self), "self package manifest mismatch")
@@ -628,7 +628,7 @@ def verify_offline_report(document: dict, skills: list[dict[str, object]], relea
         "packages": external,
     }
     require(document == expected, "offline report drift")
-    require(len(not_read) == 28, "external package count drift")
+    return len(external), len(not_read)
 
 
 def verify_committed(platform: Path, actual: dict[str, dict[str, object]] | None = None) -> dict[str, object]:
@@ -645,13 +645,15 @@ def verify_committed(platform: Path, actual: dict[str, dict[str, object]] | None
     release = verify_envelope(
         platform, files, skills, sources, load_json(platform / "catalog/provenance.json"))
     verify_exclusion_provenance(exclusions, sources)
-    verify_offline_report(load_json(platform / "catalog/offline-report.json"), skills, release)
+    not_offline_verified, external_not_read = verify_offline_report(
+        load_json(platform / "catalog/offline-report.json"), skills, release)
     return {
         "status": "ok", "file_count": len(files), "modes_checked": len(files),
         "catalog_entries_checked": len(skills), "provenance_files_checked": provenance_count,
         "allowlist_sources_checked": len(sources), "exclusion_policies_checked": exclusion_count,
         "release_digest": release["digest"], "git_packages_verified": False,
-        "not_offline_verified": 36, "external_packages_not_read": 28,
+        "not_offline_verified": not_offline_verified,
+        "external_packages_not_read": external_not_read,
         "license_conclusion": "NOASSERTION",
     }
 

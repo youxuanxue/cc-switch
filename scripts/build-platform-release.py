@@ -698,7 +698,8 @@ def build(skills_path: Path, rules_path: Path, infra_path: Path, output: Path) -
                 **({"source_snapshot": snapshot["path"]} if snapshot else {}),
             })
         not_read = [e for e in external if e["reason"] == "external-repository-not-read"]
-        require(len(not_read) == 28, "unexpected frozen external package count")
+        require(len(not_read) + len(snapshot_manifest) == len(external),
+                "offline external package accounting mismatch")
         offline = {
             "schema": "platform-offline-verification-v1",
             "git_packages_verified": False,

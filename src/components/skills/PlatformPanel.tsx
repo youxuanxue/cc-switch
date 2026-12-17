@@ -109,7 +109,6 @@ const PLATFORM_COPY_KEYS = [
   "generatorContract",
   "legacyGitlink",
   "projectId",
-  "projectDigest",
   "profileId",
   "profileDigest",
   "identityHint",
@@ -122,8 +121,6 @@ const PLATFORM_COPY_KEYS = [
   "prestateDigest",
   "device",
   "risk",
-  "conflicts",
-  "noConflicts",
   "exactSteps",
   "resolvedTargets",
   "reversible",
@@ -726,7 +723,8 @@ export default function PlatformPanel({
                 onPick={() =>
                   void pickPath(
                     () => settingsApi.selectConfigDirectory(),
-                    (path) => setGovernance((current) => ({ ...current, path })),
+                    (path) =>
+                      setGovernance((current) => ({ ...current, path })),
                   )
                 }
                 onChange={(next) => {

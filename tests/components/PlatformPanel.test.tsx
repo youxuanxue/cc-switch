@@ -438,9 +438,7 @@ describe("PlatformPanel", () => {
   });
 
   it("surfaces backend plan conflict errors without showing approval controls", async () => {
-    api.plan
-      .mockReset()
-      .mockRejectedValue(new Error("同名外来文件，拒绝覆盖"));
+    api.plan.mockReset().mockRejectedValue(new Error("同名外来文件，拒绝覆盖"));
     renderPanel();
     await selectLocalArtifacts();
     fireEvent.click(screen.getByRole("checkbox", { name: "Claude" }));
