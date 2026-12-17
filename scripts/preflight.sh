@@ -193,64 +193,100 @@ check() {
   fi
 }
 
-check whitespace git diff --check
-
-if [[ "$run_frontend" -eq 1 ]]; then
-  fp=""
+run_frontend_stack() {
+  local fp=""
   if cache_enabled; then
     fp="$(stack_fingerprint frontend || true)"
   fi
   if [[ -n "$fp" && -f "$(cache_dir)/frontend-${fp}.pass" ]]; then
     printf 'PASS (cached): frontend [%s]\n' "${fp:0:12}"
-  else
-    stack_failed=0
-    check typecheck pnpm typecheck
-    check formatting pnpm format:check
-    check unused-code pnpm knip
-    check renderer-build pnpm build:renderer
-    check unit-tests pnpm test:unit
-    check cursor-session-ssot node scripts/check-cursor-session-ssot.mjs
-    check session-chrome-ssot node scripts/check-session-chrome-ssot.mjs
-    check session-live-ssot node scripts/check-session-live-ssot.mjs
-    check skills-core-ssot node scripts/check-skills-core-ssot.mjs
-    check gemini-model-fetch-ssot node scripts/check-gemini-model-fetch-ssot.mjs
-    CC_SWITCH_REQUIRE_FORK_CONTRACTS=1 check browser-acceptance pnpm test:e2e
-    if [[ "$stack_failed" -eq 0 && -n "$fp" ]]; then
-      mkdir -p "$(cache_dir)"
-      : > "$(cache_dir)/frontend-${fp}.pass"
-    fi
+    return 0
   fi
-elif [[ "$area" == "changed" ]]; then
-  printf 'SKIP: frontend (no frontend files changed)\n'
-fi
+  stack_failed=0
+  check typecheck pnpm typecheck
+  check formatting pnpm format:check
+  check unused-code pnpm knip
+  check renderer-build pnpm build:renderer
+  check unit-tests pnpm test:unit
+  check cursor-session-ssot node scripts/check-cursor-session-ssot.mjs
+  check session-chrome-ssot node scripts/check-session-chrome-ssot.mjs
+  check session-live-ssot node scripts/check-session-live-ssot.mjs
+  check skills-core-ssot node scripts/check-skills-core-ssot.mjs
+  check gemini-model-fetch-ssot node scripts/check-gemini-model-fetch-ssot.mjs
+  CC_SWITCH_REQUIRE_FORK_CONTRACTS=1 check browser-acceptance pnpm test:e2e
+  if [[ "$stack_failed" -eq 0 && -n "$fp" ]]; then
+    mkdir -p "$(cache_dir)"
+    : > "$(cache_dir)/frontend-${fp}.pass"
+  fi
+  return "$stack_failed"
+}
 
-if [[ "$run_backend" -eq 1 ]]; then
-  fp=""
+run_backend_stack() {
+  local fp=""
   if cache_enabled; then
     fp="$(stack_fingerprint backend || true)"
   fi
   if [[ -n "$fp" && -f "$(cache_dir)/backend-${fp}.pass" ]]; then
     printf 'PASS (cached): backend [%s]\n' "${fp:0:12}"
-  else
-    stack_failed=0
-    check rust-format cargo fmt --check --manifest-path src-tauri/Cargo.toml
-    check clippy cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-    if [[ "$RUST_RUNNER" == "nextest" ]]; then
-      if [[ "${CI:-}" == "true" ]]; then
-        check rust-tests cargo nextest run --manifest-path src-tauri/Cargo.toml --profile ci
-      else
-        check rust-tests cargo nextest run --manifest-path src-tauri/Cargo.toml --no-fail-fast
-      fi
-    else
-      check rust-tests cargo test --manifest-path src-tauri/Cargo.toml
-    fi
-    if [[ "$stack_failed" -eq 0 && -n "$fp" ]]; then
-      mkdir -p "$(cache_dir)"
-      : > "$(cache_dir)/backend-${fp}.pass"
-    fi
+    return 0
   fi
-elif [[ "$area" == "changed" ]]; then
-  printf 'SKIP: backend (no backend files changed)\n'
+  stack_failed=0
+  check rust-format cargo fmt --check --manifest-path src-tauri/Cargo.toml
+  check clippy cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+  if [[ "$RUST_RUNNER" == "nextest" ]]; then
+    if [[ "${CI:-}" == "true" ]]; then
+      check rust-tests cargo nextest run --manifest-path src-tauri/Cargo.toml --profile ci
+    else
+      check rust-tests cargo nextest run --manifest-path src-tauri/Cargo.toml --no-fail-fast
+    fi
+  else
+    check rust-tests cargo test --manifest-path src-tauri/Cargo.toml
+  fi
+  if [[ "$stack_failed" -eq 0 && -n "$fp" ]]; then
+    mkdir -p "$(cache_dir)"
+    : > "$(cache_dir)/backend-${fp}.pass"
+  fi
+  return "$stack_failed"
+}
+
+parallel_enabled() {
+  if [[ -n "${PREFLIGHT_PARALLEL:-}" ]]; then
+    [[ "$PREFLIGHT_PARALLEL" == "1" ]]
+  else
+    [[ "${CI:-}" != "true" ]]
+  fi
+}
+
+check whitespace git diff --check
+
+if [[ "$run_frontend" -eq 1 && "$run_backend" -eq 1 ]] && parallel_enabled; then
+  log_dir="$(mktemp -d "${TMPDIR:-/tmp}/cc-switch-preflight-XXXXXX")"
+  trap 'rm -rf "$log_dir"' EXIT
+  ( run_frontend_stack ) >"$log_dir/frontend.log" 2>&1 &
+  fe_pid=$!
+  ( run_backend_stack ) >"$log_dir/backend.log" 2>&1 &
+  be_pid=$!
+  fe_rc=0
+  be_rc=0
+  wait "$fe_pid" || fe_rc=$?
+  wait "$be_pid" || be_rc=$?
+  cat "$log_dir/frontend.log"
+  cat "$log_dir/backend.log"
+  if [[ "$fe_rc" -ne 0 || "$be_rc" -ne 0 ]]; then
+    failed=1
+  fi
+else
+  if [[ "$run_frontend" -eq 1 ]]; then
+    run_frontend_stack || failed=1
+  elif [[ "$area" == "changed" ]]; then
+    printf 'SKIP: frontend (no frontend files changed)\n'
+  fi
+
+  if [[ "$run_backend" -eq 1 ]]; then
+    run_backend_stack || failed=1
+  elif [[ "$area" == "changed" ]]; then
+    printf 'SKIP: backend (no backend files changed)\n'
+  fi
 fi
 
 exit "$failed"

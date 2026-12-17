@@ -268,4 +268,64 @@ describe("preflight exit gate", () => {
     expect(retry.status).toBe(0);
     expect(retry.commands).toContain("cargo nextest run");
   });
+
+  it("runs frontend and backend concurrently in local all mode and preserves failures", () => {
+    const root = mkdtempSync(
+      resolve(tmpdir(), "cc-switch-preflight-parallel-"),
+    );
+    roots.push(root);
+    mkdirSync(resolve(root, "scripts"), { recursive: true });
+    writeFileSync(
+      resolve(root, "scripts/preflight.sh"),
+      readFileSync(resolve(process.cwd(), "scripts/preflight.sh")),
+      { mode: 0o755 },
+    );
+    const binDir = resolve(root, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const log = resolve(root, "commands.log");
+    writeFileSync(log, "");
+    for (const name of ["git", "pnpm", "node", "cargo"]) {
+      writeFileSync(
+        resolve(binDir, name),
+        "#!/bin/bash\n" +
+          'if [[ "${0##*/} $*" == "pnpm typecheck" ]]; then\n' +
+          '  : > "$PREFLIGHT_BARRIER_DIR/fe.started"\n' +
+          '  i=0; while [[ ! -f "$PREFLIGHT_BARRIER_DIR/be.started" && $i -lt 100 ]]; do sleep 0.02; i=$((i + 1)); done\n' +
+          '  [[ -f "$PREFLIGHT_BARRIER_DIR/be.started" ]] && : > "$PREFLIGHT_BARRIER_DIR/overlap"\n' +
+          "fi\n" +
+          'if [[ "${0##*/} $*" == "cargo fmt --check --manifest-path src-tauri/Cargo.toml" ]]; then\n' +
+          '  : > "$PREFLIGHT_BARRIER_DIR/be.started"\n' +
+          '  i=0; while [[ ! -f "$PREFLIGHT_BARRIER_DIR/fe.started" && $i -lt 100 ]]; do sleep 0.02; i=$((i + 1)); done\n' +
+          "fi\n" +
+          'printf "%s %s\\n" "${0##*/}" "$*" >> "$PREFLIGHT_TEST_LOG"\n' +
+          'if [[ "${0##*/} $*" == "${PREFLIGHT_TEST_FAIL:-}" ]]; then exit 7; fi\n',
+        { mode: 0o755 },
+      );
+    }
+    const barrierDir = resolve(root, "barrier");
+    mkdirSync(barrierDir, { recursive: true });
+    const result = spawnSync(
+      "/bin/bash",
+      [resolve(root, "scripts/preflight.sh"), "all"],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          CI: "",
+          PREFLIGHT_NO_CACHE: "1",
+          PREFLIGHT_PARALLEL: "1",
+          PREFLIGHT_RUST_RUNNER: "cargo-test",
+          PREFLIGHT_BARRIER_DIR: barrierDir,
+          PATH: `${binDir}:/usr/bin:/bin`,
+          PREFLIGHT_TEST_LOG: log,
+          PREFLIGHT_TEST_FAIL: "pnpm typecheck",
+        },
+      },
+    );
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toContain("FAIL: typecheck");
+    expect(`${result.stdout}${result.stderr}`).toContain("PASS: rust-tests");
+    // Both stacks met at the barrier concurrently (would never overlap serially)
+    expect(readFileSync(resolve(barrierDir, "overlap"), "utf8")).toBeDefined();
+  });
 });
