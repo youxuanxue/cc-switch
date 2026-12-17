@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Verify live egress IP through configured SOCKS5 proxy.
+set -euo pipefail
+
+cfg_file="${EGRESS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/egress-launcher/env}"
+if [ -f "$cfg_file" ]; then
+  # shellcheck disable=SC1090
+  source "$cfg_file"
+fi
+
+if [ -z "${EGRESS_SOCKS5:-}" ]; then
+  echo "egress-verify: EGRESS_SOCKS5 is not configured (run egress-set)" >&2
+  exit 2
+fi
+
+probe_url="${EGRESS_PROBE_URL:-https://api.ipify.org}"
+actual_ip="$(curl -fsS --max-time 10 --socks5-hostname "$EGRESS_SOCKS5" "$probe_url")"
+if [ -z "$actual_ip" ]; then
+  echo "egress-verify: empty egress IP response" >&2
+  exit 1
+fi
+
+if [ -n "${EGRESS_EXPECT_IP:-}" ] && [ "$actual_ip" != "$EGRESS_EXPECT_IP" ]; then
+  echo "egress-verify: egress IP mismatch (got $actual_ip, expected $EGRESS_EXPECT_IP)" >&2
+  exit 1
+fi
+
+echo "egress-verify: ok ($actual_ip via socks5h://$EGRESS_SOCKS5)"

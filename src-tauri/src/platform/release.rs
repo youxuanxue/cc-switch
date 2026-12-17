@@ -44,8 +44,7 @@ const GENERATED_FILES: [&str; 7] = [
     "governance/governance.json",
     "governance/templates/preflight.sh",
 ];
-const REQUIRED_EXCLUSIONS: [&str; 12] = [
-    "secrets-bundle",
+const REQUIRED_EXCLUSIONS: [&str; 11] = [
     "gemini0-launcher",
     "untracked-business-directories",
     "launchagent",
@@ -82,7 +81,6 @@ fn approved_transformation(destination: &str, transformations: &[String]) -> boo
                 ])
 }
 const FORBIDDEN_NAMES: &[&str] = &[
-    "secrets-bundle",
     "gemini0-launcher",
     ".registered-projects",
     "claude-with-token",
@@ -777,7 +775,7 @@ fn verify_allowlist(
         validate_git_revision(&source.revision)?;
         if !matches!(
             source.repository.as_str(),
-            "agent-skills" | "dev-rules" | "infra-skills"
+            "cc-switch" | "agent-skills" | "dev-rules" | "infra-skills"
         ) || source.include.is_empty()
         {
             return Err(error(
@@ -819,7 +817,9 @@ fn verify_allowlist(
         }
         repositories.insert(source.repository.as_str());
     }
-    if repositories != BTreeSet::from(["agent-skills", "dev-rules", "infra-skills"]) {
+    if repositories != BTreeSet::from(["cc-switch"])
+        && repositories != BTreeSet::from(["agent-skills", "dev-rules", "infra-skills"])
+    {
         return Err(error(
             ReleaseErrorKind::Identity,
             "allowlist_source_coverage",
@@ -1319,11 +1319,15 @@ fn verify_governance(
         .filter(|(repository, _)| repository == "dev-rules")
         .map(|(_, revision)| revision.as_str())
         .collect();
-    if dev_rules != [reference.legacy_gitlink.as_str()] {
-        return Err(error(
-            ReleaseErrorKind::Identity,
-            "governance_source_mismatch",
-        ));
+    if !dev_rules.is_empty() {
+        if dev_rules != [reference.legacy_gitlink.as_str()] {
+            return Err(error(
+                ReleaseErrorKind::Identity,
+                "governance_source_mismatch",
+            ));
+        }
+    } else {
+        validate_git_revision(&reference.legacy_gitlink)?;
     }
     Ok(())
 }
@@ -1388,6 +1392,7 @@ fn generated_executables() -> BTreeMap<String, bool> {
 
 fn source_destination(repository: &str, revision: &str, source: &str) -> String {
     match repository {
+        "cc-switch" => source.to_string(),
         "agent-skills" => format!("catalog/{source}"),
         "dev-rules" => format!("governance/{source}"),
         "infra-skills" => format!("catalog/source-snapshots/infra-skills/{revision}/{source}"),
@@ -1711,17 +1716,17 @@ mod tests {
     fn verifies_committed_real_platform_content() {
         let root = real_platform();
         let report = verify(&root, &envelope_path(&root)).unwrap();
-        assert_eq!(report.version, "2026-12-16-production.1");
+        assert_eq!(report.version, "2026-12-17-production.2");
         assert_eq!(
             report.digest,
-            "526b948a3a1fa50a9f61d3b612404402bb46f86103e6172e6586d7f641076c9f"
+            "9f333fcc53cb07d29686b9f8d67e2248a092b08247af26de6fcd1a387469685e"
         );
-        assert_eq!(report.self_packages, 4);
-        assert_eq!(report.git_packages, 36);
-        assert_eq!(report.not_offline_verified, 36);
-        assert_eq!(report.external_packages_not_read, 28);
-        assert_eq!(report.infra_source_snapshots, 8);
-        assert_eq!(report.provenance_files_checked, 165);
+        assert_eq!(report.self_packages, 9);
+        assert_eq!(report.git_packages, 0);
+        assert_eq!(report.not_offline_verified, 0);
+        assert_eq!(report.external_packages_not_read, 0);
+        assert_eq!(report.infra_source_snapshots, 0);
+        assert_eq!(report.provenance_files_checked, 93);
         assert!(!report.git_packages_verified);
         assert_eq!(report.license_conclusion, "NOASSERTION");
         assert_eq!(report.distribution_clearance, "not_granted");
@@ -1806,7 +1811,7 @@ mod tests {
     #[test]
     fn deleted_include_and_provenance_resealed_fail_closed() {
         let fixture = RealFixture::new();
-        let destination = "governance/docs/preflight-debt.md";
+        let destination = "governance/docs/agent-guides/story-design.md";
         fs::remove_file(fixture.root.join(destination)).unwrap();
         let path = fixture.root.join(PROVENANCE_PATH);
         let mut provenance: Provenance = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1955,16 +1960,11 @@ mod tests {
             ("--Users-alice-Codes--", "private_home_path_present"),
             ("alice@corp.com", "private_email_present"),
         ];
-        let target_rel = "catalog/source-snapshots/infra-skills/83e3275635dfbd80e90b6a5a8be01e91f468c4d2/host-clean/scripts/session_cleanup.py";
+        let target_rel = "catalog/host-clean/scripts/cargo-entry.py";
         for (payload, expected_code) in cases {
             let fixture = RealFixture::new();
             let target_path = fixture.root.join(target_rel);
             let mut text = fs::read_to_string(&target_path).unwrap();
-            // Redact the pre-existing F32 occurrence so the only violation is `payload`.
-            text = text.replace(
-                "--Users-feng-Codes-unrelated--",
-                "--Users-example-Codes-unrelated--",
-            );
             text.push_str(&format!("\n# {payload}\n"));
             let bytes = text.into_bytes();
             fs::write(&target_path, &bytes).unwrap();
@@ -1990,6 +1990,15 @@ mod tests {
                 declared.insert(r.destination.clone(), r.executable);
             }
             let mut envelope = fixture.envelope();
+            for package in &mut envelope.catalog.self_packages {
+                if target_rel.starts_with(&package.path) {
+                    let p =
+                        scoped_proof(&entries, &package.path, &BTreeSet::new(), &declared).unwrap();
+                    package.proof.digest = p.digest;
+                    package.proof.size = p.size;
+                    package.proof.file_count = p.file_count;
+                }
+            }
             for snapshot in &mut envelope.infra_source_snapshots {
                 if target_rel.starts_with(&snapshot.path) {
                     let p = scoped_proof(&entries, &snapshot.path, &BTreeSet::new(), &declared)

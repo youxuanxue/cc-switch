@@ -2288,6 +2288,11 @@ mod tests {
         );
         let result =
             reg.discover_quiesce_verify_for(LegacyScope::ProjectApply, &locks(root.path()));
+        if result.is_err() {
+            unsafe {
+                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            }
+        }
         let _ = child.wait();
         let quiesced = result.unwrap();
         assert_eq!(quiesced.evidence.len(), 1);

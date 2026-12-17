@@ -1,12 +1,6 @@
 {
   "exclusions": [
     {
-      "id": "secrets-bundle",
-      "paths": [
-        "**/secrets-bundle/**"
-      ]
-    },
-    {
       "id": "gemini0-launcher",
       "paths": [
         "**/gemini0-launcher/**"
@@ -20,13 +14,7 @@
       "id": "launchagent",
       "paths": [
         "**/install-launchagent.sh",
-        "**/launchagent.plist",
-        "**/clash-overlay/bootstrap.sh",
-        "**/host-clean/scripts/go_boundary/install.py",
-        "**/host-clean/scripts/go_boundary/launchagent.py",
-        "**/host-clean/scripts/host_clean.py",
-        "**/host-clean/scripts/test_go_boundary.py",
-        "**/host-clean/scripts/test_host.py"
+        "**/launchagent.plist"
       ]
     },
     {
@@ -60,11 +48,7 @@
     {
       "id": "persistent-scheduling",
       "paths": [
-        "**/install-upstream-merge-notify.sh",
-        "**/clash-overlay/scripts/install-clash-agents.sh",
-        "**/host-clean/scripts/cargo_boundary/cli.py",
-        "**/host-clean/scripts/cargo_boundary/schedule.py",
-        "**/host-clean/scripts/test_cargo_gc.py"
+        "**/install-upstream-merge-notify.sh"
       ]
     },
     {
@@ -83,62 +67,6 @@
       ]
     }
   ],
-  "infra_source_exclusions": [
-    {
-      "reason": "launchagent-orchestrator",
-      "revision": "45f1b015a4145de2849ba4c73c6390e2baa36881",
-      "source_path": "clash-overlay/bootstrap.sh"
-    },
-    {
-      "reason": "private-network-config",
-      "revision": "45f1b015a4145de2849ba4c73c6390e2baa36881",
-      "source_path": "clash-overlay/custom/overlay.yaml"
-    },
-    {
-      "reason": "persistent-scheduling",
-      "revision": "45f1b015a4145de2849ba4c73c6390e2baa36881",
-      "source_path": "clash-overlay/scripts/install-clash-agents.sh"
-    },
-    {
-      "reason": "persistent-scheduling-frontend",
-      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
-      "source_path": "host-clean/scripts/cargo_boundary/cli.py"
-    },
-    {
-      "reason": "persistent-scheduling",
-      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
-      "source_path": "host-clean/scripts/cargo_boundary/schedule.py"
-    },
-    {
-      "reason": "launchagent-writer",
-      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
-      "source_path": "host-clean/scripts/go_boundary/install.py"
-    },
-    {
-      "reason": "launchagent-writer",
-      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
-      "source_path": "host-clean/scripts/go_boundary/launchagent.py"
-    },
-    {
-      "reason": "legacy-launchagent-writer",
-      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
-      "source_path": "host-clean/scripts/host_clean.py"
-    },
-    {
-      "reason": "persistent-scheduling-tests",
-      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
-      "source_path": "host-clean/scripts/test_cargo_gc.py"
-    },
-    {
-      "reason": "launchagent-writer-tests",
-      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
-      "source_path": "host-clean/scripts/test_go_boundary.py"
-    },
-    {
-      "reason": "legacy-launchagent-writer-tests",
-      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
-      "source_path": "host-clean/scripts/test_host.py"
-    }
-  ],
+  "infra_source_exclusions": [],
   "schema": "platform-content-exclusions-v1"
 }

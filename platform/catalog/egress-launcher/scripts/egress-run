@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Launch a CLI command or macOS app through the verified egress proxy.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cfg_file="${EGRESS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/egress-launcher/env}"
+if [ -f "$cfg_file" ]; then
+  # shellcheck disable=SC1090
+  source "$cfg_file"
+fi
+
+skip_verify=0
+app_name=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --skip-verify) skip_verify=1; shift ;;
+    --app) app_name="${2:-}"; shift 2 ;;
+    --) shift; break ;;
+    -h|--help)
+      echo "Usage: egress-run [--skip-verify] -- <cmd> [args...]" >&2
+      echo "       egress-run [--skip-verify] --app <AppName> [-- <app-args...>]" >&2
+      exit 0 ;;
+    *) break ;;
+  esac
+done
+
+if [ -z "${EGRESS_SOCKS5:-}" ]; then
+  echo "egress-run: EGRESS_SOCKS5 is not configured (run egress-set)" >&2
+  exit 2
+fi
+
+if [ "$skip_verify" -eq 0 ]; then
+  "$SCRIPT_DIR/egress-verify" >/dev/null
+fi
+
+proxy_url="${EGRESS_HTTP_PROXY:-socks5h://$EGRESS_SOCKS5}"
+export ALL_PROXY="socks5h://$EGRESS_SOCKS5"
+export all_proxy="socks5h://$EGRESS_SOCKS5"
+export HTTPS_PROXY="$proxy_url"
+export https_proxy="$proxy_url"
+export HTTP_PROXY="$proxy_url"
+export http_proxy="$proxy_url"
+export NO_PROXY="127.0.0.1,localhost"
+export no_proxy="127.0.0.1,localhost"
+
+if [ -n "$app_name" ]; then
+  exec open -a "$app_name" --args "$@"
+fi
+
+if [ "$#" -eq 0 ]; then
+  echo "egress-run: missing command or --app" >&2
+  exit 2
+fi
+exec "$@"

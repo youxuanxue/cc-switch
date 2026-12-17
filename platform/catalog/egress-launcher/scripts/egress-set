@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Set local egress proxy config in ~/.config/egress-launcher/env (mode 0600).
+set -euo pipefail
+
+usage() {
+  echo "Usage: egress-set <socks5-host:port> [expected-egress-ip] [http-proxy-url]" >&2
+  exit 2
+}
+
+[ "$#" -ge 1 ] && [ "$#" -le 3 ] || usage
+socks5="$1"
+expect_ip="${2:-}"
+http_proxy="${3:-}"
+
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/egress-launcher"
+cfg_file="$cfg_dir/env"
+mkdir -p "$cfg_dir"
+chmod 700 "$cfg_dir"
+
+umask 077
+{
+  printf 'EGRESS_SOCKS5=%q\n' "$socks5"
+  if [ -n "$expect_ip" ]; then
+    printf 'EGRESS_EXPECT_IP=%q\n' "$expect_ip"
+  fi
+  if [ -n "$http_proxy" ]; then
+    printf 'EGRESS_HTTP_PROXY=%q\n' "$http_proxy"
+  fi
+} > "$cfg_file"
+
+echo "egress-set: wrote $cfg_file"

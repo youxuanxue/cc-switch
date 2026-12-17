@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-[[ -f "${HOME}/.config/cc0/env" ]] && . "${HOME}/.config/cc0/env"
-exec "${HOME}/.local/bin/cc0" "$@"

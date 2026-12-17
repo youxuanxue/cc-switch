@@ -1678,7 +1678,7 @@ fn offline_packages(
             .next()
             .ok_or_else(|| ServiceError::PackageUnavailable(member.name.clone()))?;
         let source_revision = first.revision.clone();
-        if first.repository != "agent-skills"
+        if !matches!(first.repository.as_str(), "cc-switch" | "agent-skills")
             || records.any(|record| {
                 record.repository != first.repository || record.revision != source_revision
             })
