@@ -513,6 +513,61 @@ def main() -> int:
 
         reject("catalog-schema-rejected", schema, "unsupported or duplicate catalog schema")
 
+        def inject_private(root: Path, payload: str) -> None:
+            path = root / "catalog/spec-pack/SKILL.md"
+            path.write_text(path.read_text(encoding="utf-8") + f"\n{payload}\n", encoding="utf-8")
+            reseal(root)
+
+        reject("private-ipv4-rejected", lambda r: inject_private(r, "host=10.0.0.1"),
+               "private network address present", offline_only=True)
+        reject("personal-home-path-rejected", lambda r: inject_private(r, "path=/Users/alice/work"),
+               "personal home path present", offline_only=True)
+        reject("linux-home-path-rejected", lambda r: inject_private(r, "path=/home/alice/work"),
+               "personal home path present", offline_only=True)
+        reject("encoded-home-path-rejected", lambda r: inject_private(r, "session=-Users-alice-work"),
+               "encoded personal home path present", offline_only=True)
+        reject("private-email-rejected", lambda r: inject_private(r, "contact=alice@corp.com"),
+               "non-example e-mail address present", offline_only=True)
+
+        # Unit tests for redact_private: private identifiers are rewritten while
+        # documentation IPv4s, allowlisted homes, and example e-mail domains stay untouched.
+        raw_private = (
+            "host=10.0.0.1 doc=192.0.2.5 loop=127.0.0.1\n"
+            "mac=/Users/alice/repo linux=/home/bob/repo ok=/Users/example/ok ok2=/Users/Shared/ok ok3=/home/runner/work\n"
+            "enc=--Users-feng-Codes-unrelated-- enc2=_Users_alice_tmp enc_ok=--Users-example-Codes--\n"
+            "mail=alice@corp.com org=Corp keeps=dev@example.com keeps2=bot@users.noreply.github.com keeps3=qa@sub.test\n"
+        ).encode("utf-8")
+        redacted_bytes, transforms = builder_module.redact_private("sample.txt", raw_private)
+        redacted_text = redacted_bytes.decode("utf-8")
+        assert transforms == [builder_module.PRIVATE_REDACTION]
+        assert "10.0.0.1" not in redacted_text
+        assert "198.51.100." in redacted_text
+        assert "doc=192.0.2.5" in redacted_text
+        assert "loop=127.0.0.1" in redacted_text
+        assert "mac=/Users/example/repo" in redacted_text
+        assert "linux=/home/example/repo" in redacted_text
+        assert "ok=/Users/example/ok" in redacted_text
+        assert "ok2=/Users/Shared/ok" in redacted_text
+        assert "ok3=/home/runner/work" in redacted_text
+        assert "enc=--Users-example-Codes-unrelated--" in redacted_text
+        assert "enc2=_Users_example_tmp" in redacted_text
+        assert "enc_ok=--Users-example-Codes--" in redacted_text
+        assert "alice@corp.com" not in redacted_text
+        assert "mail=owner@example.com" in redacted_text
+        assert "org=example" in redacted_text
+        assert "keeps=dev@example.com" in redacted_text
+        assert "keeps2=bot@users.noreply.github.com" in redacted_text
+        assert "keeps3=qa@sub.test" in redacted_text
+
+        clean_sample = (
+            "doc=203.0.113.10 home=/Users/example/src runner=/home/runner/work "
+            "mail=user@example.org test=a@foo.example invalid=b@bar.invalid\n"
+        ).encode("utf-8")
+        untouched_bytes, untouched_transforms = builder_module.redact_private("clean.txt", clean_sample)
+        assert untouched_bytes == clean_sample
+        assert untouched_transforms == []
+        checks.append("redact-private-unit-tests")
+
         # The migrated generator retains deterministic behavior but no longer
         # emits the old sync writer as its producer or remediation command.
         generator = baseline / "governance/scripts/gen_codex_agents.py"

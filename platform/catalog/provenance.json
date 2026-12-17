@@ -1175,8 +1175,8 @@
       "license": "NOASSERTION",
       "repository": "infra-skills",
       "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
-      "sha256": "0986d0b7a449b3327feba0cb871efc701241a39579819a9d6b1f7c3b7d35b153",
-      "size": 204465,
+      "sha256": "06a298f50d013751d067c1294e4300ca37c89cfdb835912518a96a8c4cc25f67",
+      "size": 204468,
       "source_mode": "100755",
       "source_path": "host-clean/scripts/session_cleanup.py",
       "transformations": [

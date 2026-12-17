@@ -66,7 +66,10 @@ INFRA_EXCLUSIONS = {
 # single approved transformation.
 PRIVATE_REDACTION = "redact-private-identifiers"
 IPV4_PATTERN = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\.?\d)")
-HOME_PATTERN = re.compile(r"/Users/(?!example\b|Shared\b)[A-Za-z0-9._-]+")
+HOME_PATTERN = re.compile(
+    r"/(Users|home)/(?!example(?![A-Za-z0-9._-])|Shared(?![A-Za-z0-9._-])|runner(?![A-Za-z0-9._-]))[A-Za-z0-9._-]+")
+ENCODED_HOME_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])([-_])(Users|home)\1(?!example(?![A-Za-z0-9.])|Shared(?![A-Za-z0-9.])|runner(?![A-Za-z0-9.]))[A-Za-z0-9.]+")
 EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
 EXAMPLE_EMAIL_DOMAINS = re.compile(
     r"^(?:.+\.)?(?:example\.(?:com|org|net|invalid)|users\.noreply\.github\.com)$|\.(?:example|invalid|test)$")
@@ -461,7 +464,9 @@ def redact_private(path: str, data: bytes) -> tuple[bytes, list[str]]:
     redacted = IPV4_PATTERN.sub(
         lambda m: m.group(0) if is_public_safe_ipv4(m.group(0)) else documentation_ipv4(m.group(0)),
         text)
-    redacted = HOME_PATTERN.sub("/Users/example", redacted)
+    redacted = HOME_PATTERN.sub(lambda m: f"/{m.group(1)}/example", redacted)
+    redacted = ENCODED_HOME_PATTERN.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}example", redacted)
     private_labels = {m.group(1).lower().split(".")[-2] for m in EMAIL_PATTERN.finditer(redacted)
                       if not EXAMPLE_EMAIL_DOMAINS.search(m.group(1).lower())}
     redacted = EMAIL_PATTERN.sub(

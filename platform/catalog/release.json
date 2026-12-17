@@ -51,7 +51,7 @@
     "size": 9057,
     "skill_count": 40
   },
-  "digest": "1524f907bd8d29a2cd4d69abc2c17b41e966c9cb0c243a62c5de2a772898661f",
+  "digest": "62983a2af57f314a120d8f750920641834f9782d3732570660a4085e7c98b43f",
   "digest_algorithm": "sha256-tree-v1",
   "exclusions": "catalog/exclusions.json",
   "execution_enabled": false,
@@ -187,9 +187,9 @@
       "path": "catalog/source-snapshots/infra-skills/83e3275635dfbd80e90b6a5a8be01e91f468c4d2/host-clean",
       "proof": {
         "algorithm": "sha256-tree-v1",
-        "digest": "c7e1f8a558073bd51ce0fe5cba764b8648f641e45c039b44e0ee25533aecf31c",
+        "digest": "135e3c81f354ea5b096d4286ea237c2e687072a337737ad73ded6fd55cd53326",
         "file_count": 57,
-        "size": 908426
+        "size": 908429
       },
       "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2"
     }
@@ -201,7 +201,7 @@
     ],
     "root": "platform"
   },
-  "proof_size": 1853836,
+  "proof_size": 1853839,
   "provenance": "catalog/provenance.json",
   "schema": "platform-release-envelope-v1",
   "version": "2026-12-16-production.1"

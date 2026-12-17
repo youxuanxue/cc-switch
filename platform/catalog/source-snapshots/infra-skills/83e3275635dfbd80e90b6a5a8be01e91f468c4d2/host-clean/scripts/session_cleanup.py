@@ -4942,7 +4942,7 @@ def run_self_test() -> dict[str, Any]:
         pi_map_path = write_pi_session_map(home, {pi_mapped_delete: pi_mapped_delete_path})
         dsh_delete_path = write_dsh_session(home, dsh_delete, old_ts, "/Users/example/Codes/dsh-delete")
         codeg_delete_path = write_codeg_session_dir(home, "2026-08-10", codeg_delete)
-        unrelated_empty_dir = home / ".dsh" / "sessions" / "--Users-feng-Codes-unrelated--" / "placeholder"
+        unrelated_empty_dir = home / ".dsh" / "sessions" / "--Users-example-Codes-unrelated--" / "placeholder"
         unrelated_empty_dir.mkdir(parents=True)
         create_codeg_db(home, keep_claude)
         os.utime(keep_codex_path, None)
