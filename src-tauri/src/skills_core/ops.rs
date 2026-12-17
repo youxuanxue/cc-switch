@@ -86,6 +86,19 @@ pub fn open(db: &Database, agents: &[String], skills: &[String]) -> Result<(), A
     };
 
     let scan = scan_field_skills(&tokens)?;
+    let claimed_field_links: HashSet<PathBuf> = selected
+        .iter()
+        .filter_map(|cand| scan.get(&cand.name))
+        .flatten()
+        .map(|(path, _)| path)
+        .filter(|path| {
+            fs::symlink_metadata(path)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    let mut replaced_links: Vec<(PathBuf, PathBuf)> = Vec::new();
     let result = (|| {
         for cand in &selected {
             let src = resolve_open_source(cand, &scan, &catalog)?;
@@ -108,14 +121,14 @@ pub fn open(db: &Database, agents: &[String], skills: &[String]) -> Result<(), A
                 proof: Some(tree_proof(&library_skill_dir(&cand.name)?)?),
             });
         }
-        project_all(&next)?;
+        project_all_with_claimed(&next, &claimed_field_links, &mut replaced_links)?;
         save_state(db, &next)?;
         write_marker(&next)?;
         Ok(())
     })();
 
     if let Err(err) = result {
-        let _ = rollback_open(db, &selected);
+        let _ = rollback_open(db, &selected, &replaced_links);
         return Err(err);
     }
     Ok(())
@@ -1485,6 +1498,15 @@ pub(crate) fn migrate_library(
 }
 
 fn project_all(state: &ControlState) -> Result<(), AppError> {
+    let mut ignored = Vec::new();
+    project_all_with_claimed(state, &HashSet::new(), &mut ignored)
+}
+
+fn project_all_with_claimed(
+    state: &ControlState,
+    claimed_field_links: &HashSet<PathBuf>,
+    replaced_links: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), AppError> {
     for token_s in &state.in_use_agents {
         let token = AgentToken::parse(token_s)?;
         let root = token.projection_root()?;
@@ -1492,7 +1514,7 @@ fn project_all(state: &ControlState) -> Result<(), AppError> {
         for skill in &state.library {
             let dest = root.join(&skill.name);
             let src = library_skill_dir(&skill.name)?;
-            replace_with_symlink(&dest, &src)?;
+            replace_with_symlink_inner(&dest, &src, claimed_field_links, replaced_links)?;
         }
     }
     Ok(())
@@ -1727,7 +1749,20 @@ fn restore_snapshot(db: &Database, snapshot: LibrarySnapshot) -> Result<(), AppE
     Ok(())
 }
 
-fn rollback_open(db: &Database, selected: &[SkillCandidate]) -> Result<(), AppError> {
+fn rollback_open(
+    db: &Database,
+    selected: &[SkillCandidate],
+    replaced_links: &[(PathBuf, PathBuf)],
+) -> Result<(), AppError> {
+    for (dest, original_target) in replaced_links {
+        if dest
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            let _ = remove_dir_symlink(dest);
+        }
+        let _ = symlink_dir(original_target, dest);
+    }
     for cand in selected {
         if let Ok(dir) = library_skill_dir(&cand.name) {
             if dir.exists() {
@@ -1865,7 +1900,12 @@ fn copy_dir(src: &Path, dest: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-fn replace_with_symlink(dest: &Path, src: &Path) -> Result<(), AppError> {
+fn replace_with_symlink_inner(
+    dest: &Path,
+    src: &Path,
+    claimed_field_links: &HashSet<PathBuf>,
+    replaced_links: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), AppError> {
     if !src.is_dir() {
         return Err(AppError::InvalidInput(format!(
             "投影源目录缺失，拒绝处理目标: {}",
@@ -1878,8 +1918,22 @@ fn replace_with_symlink(dest: &Path, src: &Path) -> Result<(), AppError> {
             // A link is owned only when its stored target is the exact library
             // path this projection is meant to contain. Wrong and broken links
             // are foreign: never unlink them and then hope the target was safe.
+            // During first open, a field symlink explicitly chosen as an
+            // ingestion candidate may be adopted once its target still matches
+            // the ingested library copy.
             if fs::read_link(dest).is_ok_and(|target| target == src) {
                 return Ok(());
+            }
+            if claimed_field_links.contains(dest) && dest.is_dir() {
+                let dest_hash = content_hash(dest)?;
+                let src_hash = content_hash(src)?;
+                if dest_hash == src_hash {
+                    let original_target = fs::read_link(dest).map_err(|e| AppError::io(dest, e))?;
+                    remove_dir_symlink(dest)?;
+                    symlink_dir(src, dest)?;
+                    replaced_links.push((dest.to_path_buf(), original_target));
+                    return Ok(());
+                }
             }
             return Err(AppError::InvalidInput(format!(
                 "投影 symlink 不是当前库拥有的目标，拒绝替换: {}",

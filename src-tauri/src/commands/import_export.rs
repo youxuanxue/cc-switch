@@ -11,7 +11,7 @@ use crate::database::Database;
 use crate::error::AppError;
 use crate::services::provider::ProviderService;
 use crate::services::skill::skill_state_write_guard;
-use crate::services::sync_protocol::{ensure_snapshot_restore_allowed, run_with_sync_lock};
+use crate::services::sync_protocol::run_with_sync_lock;
 use crate::store::AppState;
 
 async fn run_with_database_restore_lock<T, Start, Fut>(
@@ -21,11 +21,7 @@ where
     Start: FnOnce() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    run_with_sync_lock(async {
-        ensure_snapshot_restore_allowed()?;
-        Ok(start_operation().await)
-    })
-    .await
+    run_with_sync_lock(async { Ok(start_operation().await) }).await
 }
 
 // ─── File import/export ──────────────────────────────────────
@@ -108,6 +104,17 @@ pub async fn sync_current_providers_live(state: State<'_, AppState>) -> Result<V
 
 const SQL_DIALOG_EXTENSIONS: &[&str] = &["sql"];
 const PORTABLE_PROFILE_DIALOG_EXTENSIONS: &[&str] = &["json"];
+const PORTABLE_PROFILE_DIALOG_FILTER: &str = "Portable Profile (JSON)";
+
+fn resolve_json_dialog_filter(filter_title: Option<&str>) -> &str {
+    match filter_title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        Some(title) => title,
+        None => PORTABLE_PROFILE_DIALOG_FILTER,
+    }
+}
 
 #[tauri::command]
 pub async fn save_file_dialog<R: tauri::Runtime>(
@@ -137,18 +144,19 @@ pub async fn open_file_dialog<R: tauri::Runtime>(
     Ok(result.map(|p| p.to_string()))
 }
 
-/// Open only portable-profile JSON; deliberately separate from the SQL picker.
+/// Open a platform JSON artifact (portable profile by default, or an explicit
+/// caller-specified filter title such as frozen catalog); deliberately separate
+/// from the SQL picker.
 #[tauri::command]
 pub async fn open_portable_profile_dialog<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
+    #[allow(non_snake_case)] filterTitle: Option<String>,
 ) -> Result<Option<String>, String> {
+    let filter_name = resolve_json_dialog_filter(filterTitle.as_deref());
     let result = app
         .dialog()
         .file()
-        .add_filter(
-            "Portable Profile (JSON)",
-            PORTABLE_PROFILE_DIALOG_EXTENSIONS,
-        )
+        .add_filter(filter_name, PORTABLE_PROFILE_DIALOG_EXTENSIONS)
         .blocking_pick_file();
     Ok(result.map(|path| path.to_string()))
 }
@@ -304,8 +312,8 @@ pub async fn reveal_backup_location(handle: tauri::AppHandle, id: String) -> Res
 #[cfg(test)]
 mod tests {
     use super::{
-        import_config_from_file_inner, restore_db_backup_inner, run_with_database_restore_lock,
-        PORTABLE_PROFILE_DIALOG_EXTENSIONS, SQL_DIALOG_EXTENSIONS,
+        import_config_from_file_inner, resolve_json_dialog_filter, restore_db_backup_inner,
+        run_with_database_restore_lock, PORTABLE_PROFILE_DIALOG_EXTENSIONS, SQL_DIALOG_EXTENSIONS,
     };
     use crate::database::Database;
     use crate::platform::transaction::{
@@ -435,6 +443,15 @@ mod tests {
         assert!(PORTABLE_PROFILE_DIALOG_EXTENSIONS
             .iter()
             .all(|extension| !SQL_DIALOG_EXTENSIONS.contains(extension)));
+        assert_eq!(resolve_json_dialog_filter(None), "Portable Profile (JSON)");
+        assert_eq!(
+            resolve_json_dialog_filter(Some("   ")),
+            "Portable Profile (JSON)"
+        );
+        assert_eq!(
+            resolve_json_dialog_filter(Some("Frozen Catalog (JSON)")),
+            "Frozen Catalog (JSON)"
+        );
     }
 
     #[tokio::test]
@@ -519,27 +536,39 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn skills_core_ownership_blocks_both_restores_without_changing_database() {
+    async fn skills_core_open_does_not_block_sql_import_or_backup_restore() {
         let home = TestHome::new();
+        let catalog_dir = home.temp.path().join("catalog");
+        std::fs::create_dir_all(&catalog_dir).expect("create catalog dir");
+        std::fs::write(catalog_dir.join("catalog.yaml"), "schema: 1\nskills: []\n")
+            .expect("write minimal catalog");
+        let _catalog_env = EnvVars::new().set("CC_SWITCH_CATALOG", &catalog_dir);
+
         let source = restore_source(&home.config_dir());
         let state = target_state();
-        std::fs::write(
-            crate::skills_core::marker_path(),
-            serde_json::to_vec(&json!({"owner":"cc-switch"})).unwrap(),
-        )
-        .expect("write Skills Core ownership marker");
+        crate::skills_core::open(&state.db, &["codex".into()], &[])
+            .expect("normal Skills Core open should succeed");
+        assert!(
+            crate::skills_core::marker_path().is_file(),
+            "Skills Core open should write ownership marker"
+        );
 
         import_config_from_file_inner(
             source.sql_path.to_string_lossy().into_owned(),
             state.clone(),
         )
         .await
-        .expect_err("Skills Core ownership must block SQL import");
-        assert_marker(&state, "original");
+        .expect("normal Skills Core open must not block SQL import");
+        assert_marker(&state, "restored");
+
+        state
+            .db
+            .set_setting(MARKER_KEY, "original")
+            .expect("reset marker before backup restore");
         restore_db_backup_inner(state.clone(), source.backup_filename)
             .await
-            .expect_err("Skills Core ownership must block backup restore");
-        assert_marker(&state, "original");
+            .expect("normal Skills Core open must not block backup restore");
+        assert_marker(&state, "restored");
     }
 
     #[tokio::test]

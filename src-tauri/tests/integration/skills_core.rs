@@ -126,7 +126,7 @@ fn open_writes_marker_and_rejects_second_open() {
 }
 
 #[test]
-fn legacy_writer_evidence_is_explicit_scoped_and_does_not_promote_runtime_payloads() {
+fn ordinary_doctor_does_not_claim_legacy_writers_stopped_or_promote_runtime_payloads() {
     let (_guard, home, state) = setup();
     let db = &*state.db;
     let runtime = home.join(".codex").join("skills");
@@ -139,14 +139,6 @@ fn legacy_writer_evidence_is_explicit_scoped_and_does_not_promote_runtime_payloa
     let ordinary = skills_core::doctor(db).unwrap();
     assert!(ordinary.legacy_writers_stopped.is_empty());
     assert!(ordinary.library.is_empty());
-
-    let verified = SkillService::doctor_with_legacy_writers_stopped(
-        db,
-        &["codex".into(), "cursor".into(), "codex".into()],
-    )
-    .unwrap();
-    assert_eq!(verified.legacy_writers_stopped, vec!["codex"]);
-    assert!(verified.library.is_empty());
     for name in ["secrets-bundle", "gemini0-launcher"] {
         assert!(runtime.join(name).join("SKILL.md").is_file());
         assert!(!SkillService::resolve_ssot_dir().join(name).exists());
@@ -839,7 +831,7 @@ fn uninstall_rolls_back_members_and_links_when_marker_write_fails() {
 }
 
 #[test]
-fn sync_replaces_existing_projection_symlink() {
+fn sync_keeps_owned_projection_symlink() {
     // Windows: replacing a directory symlink with remove_file is Access Denied.
     let (_guard, home, state) = setup();
     let db = &*state.db;
@@ -854,6 +846,59 @@ fn sync_replaces_existing_projection_symlink() {
         fs::canonicalize(&dest).unwrap(),
         fs::canonicalize(library_dir().join("rec-one")).unwrap()
     );
+}
+
+#[test]
+fn open_adopts_chosen_field_symlink_and_rejects_other_foreign_links() {
+    let (_guard, home, state) = setup();
+    let db = &*state.db;
+    write_catalog(&home, "6".repeat(40).as_str(), &[("rec-one", true, "rec")]);
+
+    let external_checkout = home.join("external-checkout").join("field-linked");
+    write_skill(&external_checkout, "field-linked", "from-external-checkout");
+    let codex_skills = home.join(".codex").join("skills");
+    fs::create_dir_all(&codex_skills).unwrap();
+    let field_link = codex_skills.join("field-linked");
+    symlink_dir(&external_checkout, &field_link);
+
+    // An unselected foreign link in the same directory must remain untouched.
+    let other_external = home.join("external-checkout").join("other-skill");
+    write_skill(&other_external, "other-skill", "untouched-external");
+    let other_link = codex_skills.join("other-skill");
+    symlink_dir(&other_external, &other_link);
+
+    // A broken symlink at another selected agent's projection destination is NOT
+    // a scanned field source and must cause open to fail without unlinking it.
+    let cursor_skills = home.join(".cursor").join("skills");
+    fs::create_dir_all(&cursor_skills).unwrap();
+    let broken_target = home.join("missing-foreign-target");
+    let broken_link = cursor_skills.join("field-linked");
+    symlink_dir(&broken_target, &broken_link);
+
+    let err = skills_core::open(
+        db,
+        &["codex".into(), "cursor".into()],
+        &["field-linked".into()],
+    )
+    .expect_err("foreign broken symlink at another projection destination must be rejected");
+    assert!(err.to_string().contains("投影 symlink"));
+    assert_eq!(read_link(&broken_link), broken_target);
+    assert_eq!(read_link(&field_link), external_checkout);
+
+    // Removing the broken foreign link lets first open adopt the chosen field symlink.
+    remove_dir_link(&broken_link);
+    skills_core::open(
+        db,
+        &["codex".into(), "cursor".into()],
+        &["field-linked".into()],
+    )
+    .expect("first open must adopt chosen field symlink to external checkout");
+
+    let lib_dir = library_dir().join("field-linked");
+    assert_per_skill_link(&field_link, &lib_dir);
+    assert_per_skill_link(&cursor_skills.join("field-linked"), &lib_dir);
+    assert!(external_checkout.join("SKILL.md").is_file());
+    assert_eq!(read_link(&other_link), other_external);
 }
 
 #[test]
