@@ -20,6 +20,10 @@ use super::release::ReleaseEnvelope;
 
 pub const MANAGED_START: &str = "<!-- cc-switch-platform:managed:start -->";
 pub const MANAGED_END: &str = "<!-- cc-switch-platform:managed:end -->";
+const LEGACY_DEV_RULES_START_PREFIX: &str = "<!-- dev-rules:codex BEGIN";
+const LEGACY_DEV_RULES_END: &str = "<!-- dev-rules:codex END -->";
+const GIT_EXCLUDE_START: &str = "# cc-switch-platform:managed:start";
+const GIT_EXCLUDE_END: &str = "# cc-switch-platform:managed:end";
 /// Legacy in-repo state path (no longer written; kept only for regression checks).
 #[cfg(test)]
 pub const PROJECT_STATE_PATH: &str = ".cc-switch/project-state.json";
@@ -607,6 +611,7 @@ fn apply_with_device(
             write_device_state(device_root, &project_root, &plan.expected_state)?;
         }
     }
+    sync_git_local_exclude(&project_root, &plan.expected_state.skills)?;
     Ok(plan.report)
 }
 
@@ -647,6 +652,7 @@ pub(crate) fn apply_approved_with_device(
             write_device_state(device_root, &project_root, &plan.expected_state)?;
         }
     }
+    sync_git_local_exclude(&project_root, &plan.expected_state.skills)?;
     Ok(plan.report)
 }
 
@@ -1200,6 +1206,9 @@ fn replace_managed_block(
             if current.is_empty() {
                 return Ok(block.to_string());
             }
+            if let Some(migrated) = replace_legacy_dev_rules_block(current, block) {
+                return Ok(migrated);
+            }
             let mut result = current.to_string();
             if !result.ends_with('\n') {
                 result.push('\n');
@@ -1264,6 +1273,144 @@ fn replace_managed_block(
             "invalid_agents_marker_order",
         )),
     }
+}
+
+fn replace_legacy_dev_rules_block(current: &str, block: &str) -> Option<String> {
+    let starts: Vec<_> = current
+        .match_indices(LEGACY_DEV_RULES_START_PREFIX)
+        .collect();
+    let ends: Vec<_> = current.match_indices(LEGACY_DEV_RULES_END).collect();
+    if starts.len() != 1 || ends.len() != 1 {
+        return None;
+    }
+    let start = starts[0].0;
+    let end = ends[0].0;
+    if start >= end {
+        return None;
+    }
+    let mut block_end = end + LEGACY_DEV_RULES_END.len();
+    if current[block_end..].starts_with("\r\n") {
+        block_end += 2;
+    } else if current[block_end..].starts_with('\n') {
+        block_end += 1;
+    }
+    let mut result = String::with_capacity(current.len() + block.len());
+    result.push_str(&current[..start]);
+    result.push_str(block);
+    result.push_str(&current[block_end..]);
+    Some(result)
+}
+
+fn resolve_git_common_dir(project_root: &Path) -> Option<PathBuf> {
+    let dot_git = project_root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    let git_dir = if meta.is_dir() {
+        dot_git
+    } else if meta.is_file() {
+        let raw = fs::read_to_string(&dot_git).ok()?;
+        let line = raw.lines().next()?.trim();
+        let target = line.strip_prefix("gitdir:")?.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let candidate = PathBuf::from(target);
+        if candidate.is_absolute() {
+            candidate
+        } else {
+            project_root.join(candidate)
+        }
+    } else {
+        return None;
+    };
+    let commondir_file = git_dir.join("commondir");
+    if let Ok(raw) = fs::read_to_string(&commondir_file) {
+        let rel = raw.trim();
+        if !rel.is_empty() {
+            let candidate = PathBuf::from(rel);
+            return Some(if candidate.is_absolute() {
+                candidate
+            } else {
+                git_dir.join(candidate)
+            });
+        }
+    }
+    Some(git_dir)
+}
+
+/// Keep machine-local `.cursor/skills/<name>` symlinks out of `git status`
+/// without mutating the project's committed `.gitignore`.
+fn sync_git_local_exclude(
+    project_root: &Path,
+    skills: &[ManagedSkill],
+) -> Result<(), ProjectError> {
+    let Some(common_dir) = resolve_git_common_dir(project_root) else {
+        return Ok(());
+    };
+    let info_dir = common_dir.join("info");
+    if !info_dir.exists() {
+        fs::create_dir_all(&info_dir)
+            .map_err(|_| error(ProjectErrorKind::Unavailable, "git_exclude_write_failed"))?;
+    }
+    let exclude_path = info_dir.join("exclude");
+    let existing = match fs::read_to_string(&exclude_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => {
+            return Err(error(
+                ProjectErrorKind::Unavailable,
+                "git_exclude_read_failed",
+            ))
+        }
+    };
+
+    let mut managed = String::new();
+    if !skills.is_empty() {
+        managed.push_str(GIT_EXCLUDE_START);
+        managed.push('\n');
+        for skill in skills {
+            managed.push('/');
+            managed.push_str(SKILLS_OUTPUT);
+            managed.push('/');
+            managed.push_str(&skill.name);
+            managed.push('\n');
+        }
+        managed.push_str(GIT_EXCLUDE_END);
+        managed.push('\n');
+    }
+
+    let updated = match (
+        existing.find(GIT_EXCLUDE_START),
+        existing.find(GIT_EXCLUDE_END),
+    ) {
+        (Some(start), Some(end)) if start < end => {
+            let mut block_end = end + GIT_EXCLUDE_END.len();
+            if existing[block_end..].starts_with("\r\n") {
+                block_end += 2;
+            } else if existing[block_end..].starts_with('\n') {
+                block_end += 1;
+            }
+            let mut out = String::with_capacity(existing.len() + managed.len());
+            out.push_str(&existing[..start]);
+            out.push_str(&managed);
+            out.push_str(&existing[block_end..]);
+            out
+        }
+        _ if managed.is_empty() => existing.clone(),
+        _ => {
+            let mut out = existing.clone();
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&managed);
+            out
+        }
+    };
+
+    if updated != existing {
+        fs::write(&exclude_path, updated)
+            .map_err(|_| error(ProjectErrorKind::Unavailable, "git_exclude_write_failed"))?;
+    }
+    Ok(())
 }
 
 fn device_state_path(device_root: &Path, canonical_project_root: &Path) -> PathBuf {
@@ -2962,5 +3109,69 @@ mod tests {
         assert!(!fixture.project.join(".cursor/rules").exists());
         assert!(!fixture.project.join(".cursor/skills").exists());
         assert!(snapshot.matches_before(&fixture.project).unwrap());
+    }
+
+    #[test]
+    fn migrates_legacy_dev_rules_codex_block_in_place_without_duplication() {
+        let fixture = Fixture::new();
+        let legacy_agents = "\
+# Project Intro
+
+<!-- dev-rules:codex BEGIN — generated, do not edit by hand -->
+
+本节由 `dev-rules/sync.sh` 经 `scripts/gen_codex_agents.py` 确定性生成。
+
+<!-- dev-rules:codex END -->
+
+## Custom Footer
+Keep this user note.
+";
+        fs::write(fixture.project.join("AGENTS.md"), legacy_agents).unwrap();
+
+        let report = apply(&fixture.project, &fixture.package).unwrap();
+        assert!(report.changed);
+        let updated = fs::read_to_string(fixture.project.join("AGENTS.md")).unwrap();
+        assert!(updated.starts_with("# Project Intro\n\n"));
+        assert!(updated.contains(MANAGED_START));
+        assert!(updated.contains(MANAGED_END));
+        assert!(!updated.contains(LEGACY_DEV_RULES_START_PREFIX));
+        assert!(!updated.contains(LEGACY_DEV_RULES_END));
+        assert!(updated.ends_with("## Custom Footer\nKeep this user note.\n"));
+        check(&fixture.project, &fixture.package).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn syncs_managed_skill_symlinks_into_git_info_exclude_for_repo_and_worktree() {
+        let fixture = Fixture::new();
+        // Regular repo layout: .git/info/exclude
+        let git_dir = fixture.project.join(".git");
+        fs::create_dir_all(git_dir.join("info")).unwrap();
+        fs::write(
+            git_dir.join("info/exclude"),
+            "# existing user rule\n*.tmp\n",
+        )
+        .unwrap();
+
+        apply(&fixture.project, &fixture.package).unwrap();
+        let exclude = fs::read_to_string(git_dir.join("info/exclude")).unwrap();
+        assert!(exclude.contains("# existing user rule\n*.tmp\n"));
+        assert!(exclude.contains(GIT_EXCLUDE_START));
+        assert!(exclude.contains("/.cursor/skills/spec-pack\n"));
+        assert!(exclude.contains(GIT_EXCLUDE_END));
+
+        // Worktree layout: .git file -> gitdir -> commondir
+        let wt_temp = tempfile::tempdir().unwrap();
+        let common_git = wt_temp.path().join("common.git");
+        let wt_git = common_git.join("worktrees/pilot");
+        fs::create_dir_all(&wt_git).unwrap();
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::remove_dir_all(&git_dir).unwrap();
+        fs::write(&git_dir, format!("gitdir: {}\n", wt_git.display())).unwrap();
+
+        apply(&fixture.project, &fixture.package).unwrap();
+        let wt_exclude = fs::read_to_string(common_git.join("info/exclude")).unwrap();
+        assert!(wt_exclude.contains("/.cursor/skills/spec-pack\n"));
+        assert_eq!(wt_exclude.matches(GIT_EXCLUDE_START).count(), 1);
     }
 }

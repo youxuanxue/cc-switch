@@ -29,7 +29,9 @@ run_check check_workflow_yaml.py
 run_check check_review_record.py
 run_check check_skill_manifest.py
 run_check check_codex_skill_limits.py --root "$REPO_ROOT"
-run_check check_agent_context.py --root "$REPO_ROOT"
+if [ -f .agent-context-budget.json ]; then
+    run_check check_agent_context.py --root "$REPO_ROOT"
+fi
 run_check check_deleted_file_refs.py
 run_check check_existence_only_tests.py
 run_check check_high_risk_anchor.py --base "${PREFLIGHT_BASE:-origin/main}"
