@@ -1851,6 +1851,7 @@ mod tests {
             fs::write(home.path().join(".profile"), ". \"$HOME/.bashrc\"\n").unwrap();
             fs::write(home.path().join(".shrc"), &export).unwrap();
             let run = |args: &[&str]| {
+                use std::os::unix::process::CommandExt;
                 let mut command = std::process::Command::new("sh");
                 command
                     .args(args)
@@ -1859,6 +1860,15 @@ mod tests {
                     .env("SHELL", shell)
                     .env("PATH", format!("{}:/usr/bin:/bin", base_bin.display()))
                     .stdin(std::process::Stdio::null());
+                // Detach from the caller's controlling TTY so `/bin/dash -lic`
+                // does not receive SIGTTOU when invoked inside a background
+                // process group (e.g. under `cargo nextest` from a terminal).
+                unsafe {
+                    command.pre_exec(|| {
+                        libc::setsid();
+                        Ok(())
+                    });
+                }
                 if shell.ends_with("dash") {
                     command.env("ENV", home.path().join(".shrc"));
                 }
