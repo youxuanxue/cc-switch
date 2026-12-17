@@ -89,6 +89,23 @@ vi.mock("@/lib/api/skillsCore", async (importOriginal) => {
   };
 });
 
+vi.mock("@/lib/api/platform", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api/platform")>();
+  return {
+    ...actual,
+    platformApi: {
+      ...actual.platformApi,
+      doctor: vi.fn().mockResolvedValue({
+        schema: 1,
+        pending_operation: null,
+        checks: [],
+        writer_evidence: [],
+        service: {},
+      }),
+    },
+  };
+});
+
 const renderApp = (AppComponent: ComponentType) => {
   const client = new QueryClient();
   return render(
@@ -118,6 +135,11 @@ describe("App skills route wires SkillsCorePanel", () => {
     expect(
       await within(main as HTMLElement).findByRole("heading", {
         name: "First time: pick in-use agents",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      await within(main as HTMLElement).findByRole("heading", {
+        name: "Production cutover",
       }),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("skills-core-panel")).not.toBeInTheDocument();

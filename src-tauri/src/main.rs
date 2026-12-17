@@ -3,6 +3,14 @@
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("platform") {
+        let code = cc_switch_lib::platform::cli::run_cli(
+            &args[1..],
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        );
+        std::process::exit(code);
+    }
     if args.get(1).map(String::as_str) == Some("skills") {
         let code = cc_switch_lib::skills_core::run_cli(
             &args[1..],

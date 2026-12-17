@@ -19,6 +19,8 @@ mod kimi_commands;
 mod mcode_commands;
 mod mcp_commands;
 mod mcp_discovery;
+mod platform_service;
+mod platform_service_recovery;
 mod profile_roundtrip;
 mod prompt_live_sync;
 mod provider_commands;

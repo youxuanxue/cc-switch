@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Verify Codex CLI egress chain (SOCKS → gost → expected IP + chatgpt.com inference path).
+# Desktop ChatGPT.app → chatgpt0-verify-egress.
+set -euo pipefail
+
+[[ -f "${HOME}/.config/cc0/env" ]] && . "${HOME}/.config/cc0/env"
+
+socks="${CC0_SOCKS5:-127.0.0.1:1097}"
+socks_host="${socks%%:*}"
+socks_port="${socks##*:}"
+gost_host="${CC0_GOST_HTTP_HOST:-127.0.0.1}"
+gost_port="${CC0_GOST_HTTP_PORT:-11800}"
+expect="${CC0_EXPECT_EGRESS_IP:-}"
+gost_url="http://${gost_host}:${gost_port}"
+
+_fail=0
+
+if [[ -z "$expect" ]]; then
+	echo "WARN: CC0_EXPECT_EGRESS_IP not set — cannot verify egress (configure via cc0-set-egress)." >&2
+	_fail=1
+fi
+
+_ipify() { curl -fsS --max-time 8 "$@" https://api.ipify.org | tr -d '[:space:]'; }
+
+echo "=== SOCKS ${socks} ==="
+if ip="$(_ipify --socks5-hostname "${socks_host}:${socks_port}")"; then
+	echo "${ip} (SOCKS)"
+	[[ "$ip" == "$expect" ]] || { echo "FAIL: SOCKS ip ${ip} != expected ${expect}" >&2; _fail=1; }
+else
+	echo "FAIL: SOCKS unreachable at ${socks}" >&2
+	_fail=1
+fi
+
+echo "=== gost ${gost_url} (this is what codex0 uses) ==="
+if ip="$(_ipify --proxy "$gost_url")"; then
+	echo "${ip} (gost)"
+	[[ "$ip" == "$expect" ]] || { echo "FAIL: gost ip ${ip} != expected ${expect}" >&2; _fail=1; }
+else
+	echo "FAIL: gost unreachable at ${gost_url} — start it with: cc0-gost install" >&2
+	_fail=1
+fi
+
+echo "=== gost process ==="
+_gost_line="$(ps aux 2>/dev/null | grep '[g]ost -L' | head -1 || true)"
+if [[ -n "$_gost_line" ]] && [[ "$_gost_line" == *"${gost_port}"* ]] && [[ "$_gost_line" == *"socks5://${socks_host}:${socks_port}"* ]]; then
+	echo "$_gost_line"
+else
+	echo "WARN: no gost listener on ${gost_port} forwarding to socks5://${socks_host}:${socks_port}" >&2
+	[[ -n "$_gost_line" ]] && echo "(found: $_gost_line)" >&2
+	_fail=1
+fi
+
+echo "=== ChatGPT Desktop (if running — use chatgpt0-verify-egress for full GUI check) ==="
+if pid="$(pgrep -x ChatGPT | head -1)"; then
+	echo "PID ${pid} (ChatGPT.app — see chatgpt0-verify-egress)"
+else
+	echo "ChatGPT not running"
+fi
+
+echo "=== OpenAI inference-path egress (chatgpt.com via CLI / system proxy path) ==="
+core_proxy=""; core_src=""
+sys_proxy="$(scutil --proxy 2>/dev/null || true)"
+if [[ "$sys_proxy" == *"HTTPEnable : 1"* ]]; then
+	sp_host="$(awk '$1=="HTTPProxy"{print $3; exit}' <<<"$sys_proxy")"
+	sp_port="$(awk '$1=="HTTPPort"{print $3; exit}' <<<"$sys_proxy")"
+	if [[ -n "${sp_host:-}" && -n "${sp_port:-}" ]]; then
+		core_proxy="http://${sp_host}:${sp_port}"; core_src="macOS system proxy"
+	fi
+fi
+[[ -z "$core_proxy" ]] && { core_proxy="$gost_url"; core_src="inherited HTTP_PROXY (gost)"; }
+echo "native-core path: ${core_proxy} (${core_src})"
+if core_ip="$(curl -fsS --max-time 12 -x "$core_proxy" https://chatgpt.com/cdn-cgi/trace 2>/dev/null | awk -F= '$1=="ip"{print $2; exit}' | tr -d '[:space:]')" && [[ -n "$core_ip" ]]; then
+	echo "chatgpt.com egress: ${core_ip}"
+	if [[ "$core_ip" != "$expect" ]]; then
+		echo "FAIL: chatgpt.com egress ${core_ip} != expected ${expect} — the native core bypasses the fingerprint chain." >&2
+		if [[ "$core_src" == "macOS system proxy" ]]; then
+			echo "       A system proxy (${core_proxy}) carries the core. Route openai.com / chatgpt.com / oaistatic.com / oaiusercontent.com to a node that exits via socks5 ${socks} (the fingerprint exit) in that proxy's rules." >&2
+		fi
+		_fail=1
+	fi
+else
+	echo "WARN: could not probe chatgpt.com egress via ${core_proxy} (transient, or chatgpt.com blocked on this path)" >&2
+fi
+
+echo "=== expected egress IP: ${expect} ==="
+exit "$_fail"

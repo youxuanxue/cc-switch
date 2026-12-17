@@ -29,6 +29,7 @@ jobs:
       # readme / frontend_contracts 默认 false：定时或手动运行时 frontend 已是 true，
       # 会跑全量前端检查与测试，不需要再单独起轻量 job。
       frontend: ${{ steps.filter.outputs.frontend || 'true' }}
+      platform: ${{ steps.filter.outputs.platform || 'true' }}
       backend: ${{ steps.scope.outputs.backend }}
       wsl: ${{ steps.scope.outputs.wsl }}
       macos_full: ${{ steps.scope.outputs.macos_full }}
@@ -57,6 +58,13 @@ jobs:
               - "scripts/check-session-live-ssot.mjs"
               - "scripts/check-skills-core-ssot.mjs"
               - "scripts/preflight.sh"
+              - "scripts/build-platform-release.py"
+              - "scripts/check-platform-content.py"
+              - "scripts/test-platform-content.py"
+              - "scripts/rehearse-platform.py"
+              - "platform/**"
+              - "src-tauri/src/platform/**"
+              - "src-tauri/src/skills_core/platform_doctor.rs"
               - ".preflight/local-lint.conf"
               - "src/**"
               - "index.html"
@@ -72,6 +80,22 @@ jobs:
               - "tailwind.config.cjs"
               - "postcss.config.cjs"
               - "knip.json"
+              - ".github/workflows/ci.yml"
+            platform:
+              - "platform/**"
+              - "scripts/build-platform-release.py"
+              - "scripts/check-platform-content.py"
+              - "scripts/test-platform-content.py"
+              - "scripts/rehearse-platform.py"
+              - "scripts/preflight.sh"
+              - "src-tauri/src/platform/**"
+              - "src-tauri/src/skills_core/platform_doctor.rs"
+              - "src-tauri/src/lib.rs"
+              - "src/lib/api/platform.ts"
+              - "src/components/skills/PlatformPanel.tsx"
+              - "tests/components/PlatformPanel.test.tsx"
+              - "tests/scripts/preflight.test.ts"
+              - "tests/config/ciWorkflow.test.ts"
               - ".github/workflows/ci.yml"
             readme:
               - "README*.md"
@@ -124,6 +148,8 @@ jobs:
               - "src-tauri/src/macos_tray_window.rs"
               - "src-tauri/src/mode/operation.rs"
               - "src-tauri/src/omp_config.rs"
+              - "src-tauri/src/platform/**"
+              - "src-tauri/src/skills_core/platform_doctor.rs"
               - "src-tauri/src/services/*_account/**"
               - "src-tauri/src/services/*_account.rs"
               - "src-tauri/src/services/provider/mod.rs"
@@ -202,7 +228,7 @@ jobs:
           const windows = full || labels.includes('test:windows');
           const nonPr = process.env.EVENT_NAME !== 'pull_request';
           const scope = {
-            backend: matches('backend') || macos || windows,
+            backend: matches('backend') || matches('platform') || macos || windows,
             macos_full: nonPr || matches('macos_full') || macos || process.env.PATCH_TOUCHES_MACOS === 'true',
             macos_clippy: nonPr || full,
             macos_integration: nonPr || full || matches('macos_integration'),
@@ -291,6 +317,31 @@ jobs:
 
       - name: Run frontend and CI contract tests
         run: pnpm test:unit --project=node-unisolated tests/lib/registeredCommands.test.ts tests/config/ompProviderPresets.test.ts tests/components/usageProviderLabel.test.ts tests/config/ciWorkflow.test.ts
+
+  # Content changes and Rust-only platform Core changes both run the real offline
+  # checker, tamper suite, and builder publication tests. No authoring checkout,
+  # package install or network.
+  platform:
+    name: Platform Content (Self-Contained)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.platform == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Verify committed catalog and governance offline
+        env:
+          HOME: ${{ runner.temp }}/cc-switch-platform-home
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: "0"
+          GIT_ALLOW_PROTOCOL: ""
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME"
+          python3 -I -B scripts/check-platform-content.py --self-contained --platform platform
+          python3 -I -B scripts/test-platform-content.py --self-contained --platform platform --builder scripts/build-platform-release.py
 
   # PR/main backend gate is Linux-only. This fork develops and smoke-tests the
   # desktop app on a local Mac; the old multi-OS cargo matrix plus the per-PR
@@ -512,7 +563,7 @@ jobs:
   ci-gate:
     name: CI gate
     runs-on: ubuntu-latest
-    needs: [changes, frontend, readme-parity, frontend-contracts, backend]
+    needs: [changes, frontend, readme-parity, frontend-contracts, platform, backend]
     if: always()
     permissions: {}
     steps:

@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Long-running HTTP proxy -> SOCKS5 (fingerprint browser / AdsPower profile).
+# Keep this running if you use CC0_NO_AUTO_GOST=1 with cc0.
+#
+#   cc0-gost
+#   cc0-gost install    # LaunchAgent on macOS (survives cc0 exit / reboot)
+#   cc0-gost status
+#
+# Env (optional, match cc0):
+#   CC0_SOCKS5          default 127.0.0.1:1080
+#   CC0_GOST_HTTP_HOST  default 127.0.0.1
+#   CC0_GOST_HTTP_PORT  default 11800
+#   CC0_GOST_READ_TIMEOUT  default 2h (gost ResponseHeaderTimeout for long thinking/SSE)
+#
+# cc0 verifies egress IP (CC0_EXPECT_EGRESS_IP, set via cc0-set-egress) through this HTTP listener via curl.
+# Same chain is used by claude0 (Claude.app → cc0).
+#
+# Then: CC0_NO_AUTO_GOST=1 cc0
+
+set -euo pipefail
+
+CC0_SOCKS5="${CC0_SOCKS5:-127.0.0.1:1080}"
+CC0_GOST_HTTP_HOST="${CC0_GOST_HTTP_HOST:-127.0.0.1}"
+CC0_GOST_HTTP_PORT="${CC0_GOST_HTTP_PORT:-11800}"
+CC0_GOST_READ_TIMEOUT="${CC0_GOST_READ_TIMEOUT:-2h}"
+CC0_GOST_LOG="${CC0_GOST_LOG:-$HOME/.claude/debug/gost.log}"
+LABEL="com.cc0.gost"
+PLIST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
+DOMAIN="gui/$(id -u)"
+
+_cc0_gost_listen_url() {
+	printf 'http://%s:%s?readTimeout=%s&keepalive=true' \
+		"$CC0_GOST_HTTP_HOST" "$CC0_GOST_HTTP_PORT" "$CC0_GOST_READ_TIMEOUT"
+}
+
+usage() {
+	sed -n '1,22p' "$0"
+}
+
+_port_open() {
+	local h=$1 p=$2
+	if command -v nc >/dev/null 2>&1; then
+		nc -z -w 2 "$h" "$p" 2>/dev/null
+		return $?
+	fi
+	(command -p bash -c "echo > /dev/tcp/$h/$p" 2>/dev/null) && return 0
+	return 1
+}
+
+_wait_port_open() {
+	local _n
+	for _n in $(seq 1 60); do
+		if _port_open "$CC0_GOST_HTTP_HOST" "$CC0_GOST_HTTP_PORT"; then
+			return 0
+		fi
+		sleep 0.2
+	done
+	return 1
+}
+
+_load_cc0_env() {
+	if [[ -f "${HOME}/.config/cc0/env" ]]; then
+		# shellcheck disable=SC1091
+		. "${HOME}/.config/cc0/env"
+	fi
+	CC0_SOCKS5="${CC0_SOCKS5:-127.0.0.1:1080}"
+	CC0_GOST_HTTP_HOST="${CC0_GOST_HTTP_HOST:-127.0.0.1}"
+	CC0_GOST_HTTP_PORT="${CC0_GOST_HTTP_PORT:-11800}"
+	CC0_GOST_READ_TIMEOUT="${CC0_GOST_READ_TIMEOUT:-2h}"
+}
+
+_cc0_gost_bin_path() {
+	local _bin="${BASH_SOURCE[0]}"
+	if [[ "$_bin" != /* ]]; then
+		_bin="$(cd "$(dirname "$_bin")" && pwd)/$(basename "$_bin")"
+	fi
+	printf '%s' "$_bin"
+}
+
+_launchctl_service_loaded() {
+	launchctl print "${DOMAIN}/${LABEL}" >/dev/null 2>&1
+}
+
+_launchctl_wait_unloaded() {
+	local _n
+	for _n in $(seq 1 50); do
+		_launchctl_service_loaded || return 0
+		sleep 0.2
+	done
+	return 1
+}
+
+_launchctl_bootstrap_with_retry() {
+	local _n _out _rc=1
+	for _n in $(seq 1 12); do
+		if _out="$(launchctl bootstrap "$DOMAIN" "$PLIST" 2>&1)"; then
+			return 0
+		fi
+		_rc=$?
+		if _launchctl_service_loaded; then
+			return 0
+		fi
+		[[ $_n -eq 12 ]] && break
+		sleep 0.5
+	done
+	printf '%s\n' "$_out" >&2
+	return "$_rc"
+}
+
+install_agent() {
+	_load_cc0_env
+	local _cc0_gost_bin
+	_cc0_gost_bin="$(_cc0_gost_bin_path)"
+	mkdir -p "${HOME}/Library/LaunchAgents" "$(dirname "$CC0_GOST_LOG")"
+	cat >"$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>${LABEL}</string>
+<key>ProgramArguments</key><array>
+<string>${_cc0_gost_bin}</string>
+<string>run</string>
+</array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>StandardOutPath</key><string>/tmp/cc0-gost.log</string>
+<key>StandardErrorPath</key><string>/tmp/cc0-gost.log</string>
+<key>EnvironmentVariables</key><dict>
+<key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+<key>HOME</key><string>${HOME}</string>
+<key>CC0_SOCKS5</key><string>${CC0_SOCKS5}</string>
+<key>CC0_GOST_HTTP_HOST</key><string>${CC0_GOST_HTTP_HOST}</string>
+<key>CC0_GOST_HTTP_PORT</key><string>${CC0_GOST_HTTP_PORT}</string>
+<key>CC0_GOST_READ_TIMEOUT</key><string>${CC0_GOST_READ_TIMEOUT}</string>
+</dict>
+</dict></plist>
+EOF
+	if _launchctl_service_loaded; then
+		launchctl bootout "${DOMAIN}/${LABEL}" 2>/dev/null || true
+		_launchctl_wait_unloaded || echo "cc0-gost: WARN launchd still shows ${LABEL}; retrying bootstrap anyway." >&2
+	fi
+	_launchctl_bootstrap_with_retry
+	launchctl enable "${DOMAIN}/${LABEL}" 2>/dev/null || true
+	if ! _wait_port_open; then
+		echo "cc0-gost: LaunchAgent loaded but ${CC0_GOST_HTTP_HOST}:${CC0_GOST_HTTP_PORT} did not become ready." >&2
+		if [[ -s /tmp/cc0-gost.log ]]; then
+			echo "last /tmp/cc0-gost.log lines:" >&2
+			tail -n 10 /tmp/cc0-gost.log | sed 's/^/  /' >&2
+		fi
+		if [[ -s "$CC0_GOST_LOG" ]]; then
+			echo "last ${CC0_GOST_LOG} lines:" >&2
+			tail -n 10 "$CC0_GOST_LOG" | sed 's/^/  /' >&2
+		fi
+		return 1
+	fi
+	echo "LaunchAgent installed: ${PLIST}"
+	echo "Embedded CC0_SOCKS5=${CC0_SOCKS5} CC0_GOST_HTTP_PORT=${CC0_GOST_HTTP_PORT} readTimeout=${CC0_GOST_READ_TIMEOUT}"
+	echo "Re-run cc0-gost install after changing ~/.config/cc0/env to refresh the plist."
+	echo "Add to ~/.config/cc0/env: export CC0_NO_AUTO_GOST=1"
+}
+
+status_agent() {
+	if launchctl print "${DOMAIN}/${LABEL}" >/dev/null 2>&1; then
+		echo "launchd: loaded (${DOMAIN}/${LABEL})"
+	else
+		echo "launchd: not loaded"
+	fi
+	_wait_port_open || true
+	if _port_open "$CC0_GOST_HTTP_HOST" "$CC0_GOST_HTTP_PORT"; then
+		echo "gost HTTP ok on ${CC0_GOST_HTTP_HOST}:${CC0_GOST_HTTP_PORT}"
+		return 0
+	fi
+	echo "gost HTTP not listening on ${CC0_GOST_HTTP_HOST}:${CC0_GOST_HTTP_PORT}"
+	if [[ -s /tmp/cc0-gost.log ]]; then
+		echo "last log lines:"
+		tail -n 5 /tmp/cc0-gost.log | sed 's/^/  /'
+	fi
+	return 1
+}
+
+run_gost() {
+	if ! command -v gost >/dev/null 2>&1; then
+		echo "cc0-gost: install gost first:  brew install gost" >&2
+		exit 1
+	fi
+	mkdir -p "$(dirname "$CC0_GOST_LOG")"
+	exec gost -L "$(_cc0_gost_listen_url)" -F "socks5://${CC0_SOCKS5}" >>"$CC0_GOST_LOG" 2>&1
+}
+
+cmd="${1:-run}"
+case "$cmd" in
+-h | --help | help) usage ;;
+install) install_agent ;;
+status) status_agent ;;
+run) run_gost ;;
+*)
+	echo "cc0-gost: unknown command: $cmd" >&2
+	usage >&2
+	exit 2
+	;;
+esac

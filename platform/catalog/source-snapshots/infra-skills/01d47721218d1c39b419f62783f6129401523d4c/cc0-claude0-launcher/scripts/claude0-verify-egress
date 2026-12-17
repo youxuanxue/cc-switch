@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Verify SOCKS → gost → expected egress IP, and (when Claude is running) proxy argv + connections.
+set -euo pipefail
+
+[[ -f "${HOME}/.config/cc0/env" ]] && . "${HOME}/.config/cc0/env"
+
+socks="${CC0_SOCKS5:-127.0.0.1:1080}"
+socks_host="${socks%%:*}"
+socks_port="${socks##*:}"
+gost_host="${CC0_GOST_HTTP_HOST:-127.0.0.1}"
+gost_port="${CC0_GOST_HTTP_PORT:-11800}"
+expect="${CC0_EXPECT_EGRESS_IP:-}"
+gost_url="http://${gost_host}:${gost_port}"
+
+_fail=0
+
+if [[ -z "$expect" ]]; then
+	echo "WARN: CC0_EXPECT_EGRESS_IP not set — cannot verify egress (configure via cc0-set-egress)." >&2
+	_fail=1
+fi
+
+_ipify() {
+	local via="$1"
+	shift
+	curl -fsS --max-time 8 "$@" https://api.ipify.org | tr -d '[:space:]'
+}
+
+echo "=== SOCKS ${socks} ==="
+if ip="$(_ipify socks --socks5-hostname "${socks_host}:${socks_port}")"; then
+	echo "${ip} (SOCKS)"
+	[[ "$ip" == "$expect" ]] || { echo "FAIL: SOCKS ip ${ip} != expected ${expect}" >&2; _fail=1; }
+else
+	echo "FAIL: SOCKS unreachable at ${socks}" >&2
+	_fail=1
+fi
+
+echo "=== gost ${gost_url} ==="
+if ip="$(_ipify gost --proxy "$gost_url")"; then
+	echo "${ip} (gost)"
+	[[ "$ip" == "$expect" ]] || { echo "FAIL: gost ip ${ip} != expected ${expect}" >&2; _fail=1; }
+else
+	echo "FAIL: gost unreachable at ${gost_url}" >&2
+	_fail=1
+fi
+
+echo "=== gost process ==="
+_gost_line="$(ps aux 2>/dev/null | grep '[g]ost -L' | head -1 || true)"
+if [[ -n "$_gost_line" ]] && [[ "$_gost_line" == *"${gost_port}"* ]] && [[ "$_gost_line" == *"socks5://${socks_host}:${socks_port}"* ]]; then
+	echo "$_gost_line"
+else
+	echo "WARN: no gost listener on ${gost_port} forwarding to socks5://${socks_host}:${socks_port}" >&2
+	[[ -n "$_gost_line" ]] && echo "(found: $_gost_line)" >&2
+	_fail=1
+fi
+
+echo "=== Claude Desktop (if running) ==="
+if pid="$(pgrep -x Claude | head -1)"; then
+	echo "PID ${pid}"
+	ps -p "$pid" -ww -o command= | tr ' ' '\n' | grep -E 'proxy|quic' || {
+		echo "FAIL: Claude running without --proxy-server / --disable-quic (likely not via claude0-here)" >&2
+		_fail=1
+	}
+	conn_count="$(lsof -iTCP:"${gost_port}" -sTCP:ESTABLISHED 2>/dev/null | grep -c Claude || true)"
+	echo "Claude → gost ESTABLISHED: ${conn_count}"
+	[[ "${conn_count:-0}" -gt 0 ]] || {
+		echo "WARN: no active Claude connections to gost (idle or proxy bypass)" >&2
+	}
+	grep -E "Resolved system proxy|oauth|custom-3p|apiHost" "${HOME}/Library/Logs/Claude/main.log" 2>/dev/null | tail -5 || true
+else
+	echo "Claude not running (start with claude0-here to verify runtime proxy)"
+fi
+
+echo "=== expected egress IP: ${expect} ==="
+exit "$_fail"

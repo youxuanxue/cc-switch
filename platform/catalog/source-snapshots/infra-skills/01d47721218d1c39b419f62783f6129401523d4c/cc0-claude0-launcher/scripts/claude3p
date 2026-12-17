@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# Claude Desktop — 3p gateway profile (Claude-3p/), system egress, no cc0 proxy.
+#
+# Guarantees:
+#   - Preflight /v1/models + /v1/messages before launch (fail fast, no silent 1p fallback)
+#   - Preflight uses Desktop Electron User-Agent (claude_code_only relays require it)
+#   - deploymentMode pinned to 3p + disableDeploymentModeChooser on gateway entry
+#   - Mirrors preferences.bypassPermissionsModeEnabled from 1p profile when 3p lacks it
+#   - Post-launch log poll: provider_error or deploymentMode=1p → quit Claude, exit 1
+#
+# Usage:
+#   claude3p
+#
+# Env:
+#   CLAUDE3P_VERIFY_TIMEOUT  seconds to wait for ConfigHealth healthy (default 45)
+#   CLAUDE3P_SKIP_PREFLIGHT  set to 1 to skip relay probe (break-glass only)
+#   CLAUDE3P_DESKTOP_UA      Electron UA for relay preflight (must match Desktop 3p)
+set -euo pipefail
+
+CONFIG_DIR="${HOME}/Library/Application Support/Claude-3p"
+CONFIG_LIBRARY="${CONFIG_DIR}/configLibrary"
+CONFIG_LIBRARY_HIDDEN="${CONFIG_DIR}/configLibrary.claude0-hidden"
+DESKTOP_CONFIG="${CONFIG_DIR}/claude_desktop_config.json"
+LOG="${HOME}/Library/Logs/Claude-3p/main.log"
+VERIFY_TIMEOUT="${CLAUDE3P_VERIFY_TIMEOUT:-45}"
+SKIP_PREFLIGHT="${CLAUDE3P_SKIP_PREFLIGHT:-0}"
+# Must match sub2api IsClaudeDesktopGatewayUserAgent (Electron + Claude/<semver>).
+CLAUDE3P_DESKTOP_UA="${CLAUDE3P_DESKTOP_UA:-Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Claude/1.8555.2 Chrome/146.0.7680.216 Electron/41.6.1 Safari/537.36}"
+
+_die() {
+	echo "claude3p: $*" >&2
+	exit 1
+}
+
+_quit_claude() {
+	osascript -e 'tell application "Claude" to quit' 2>/dev/null || true
+	for _ in $(seq 1 20); do
+		pgrep -x Claude >/dev/null || break
+		sleep 1
+	done
+}
+
+_load_gateway() {
+	python3 - "$CONFIG_LIBRARY" <<'PY'
+import json, sys
+from pathlib import Path
+
+lib = Path(sys.argv[1])
+meta_path = lib / "_meta.json"
+if not meta_path.is_file():
+    sys.exit("configLibrary missing at %s (see cc0-claude0-launcher SKILL.md)" % lib)
+
+meta = json.loads(meta_path.read_text())
+applied = meta.get("appliedId", "")
+if not applied:
+    sys.exit("configLibrary/_meta.json missing appliedId")
+
+entry_path = lib / f"{applied}.json"
+if not entry_path.is_file():
+    sys.exit("gateway entry missing: %s" % entry_path)
+
+entry = json.loads(entry_path.read_text())
+base = entry.get("inferenceGatewayBaseUrl", "").rstrip("/")
+token = entry.get("inferenceGatewayApiKey", "")
+scheme = entry.get("inferenceGatewayAuthScheme", "bearer")
+if not base or not token:
+    sys.exit("gateway entry missing inferenceGatewayBaseUrl or inferenceGatewayApiKey")
+
+print("\t".join([applied, base, token, scheme, str(entry_path)]))
+PY
+}
+
+_restore_config_library_if_hidden() {
+	if [[ -d "$CONFIG_LIBRARY_HIDDEN" && ! -e "$CONFIG_LIBRARY" ]]; then
+		mv "$CONFIG_LIBRARY_HIDDEN" "$CONFIG_LIBRARY"
+		echo "claude3p: restored Claude-3p/configLibrary from claude0 hidden state." >&2
+	fi
+}
+
+_prepare_profile() {
+	local applied base token scheme entry_path
+	_restore_config_library_if_hidden
+	IFS=$'\t' read -r applied base token scheme entry_path < <(_load_gateway)
+
+	python3 - "$entry_path" "$DESKTOP_CONFIG" <<'PY'
+import json, os, sys, tempfile
+from pathlib import Path
+
+entry_path = Path(sys.argv[1])
+desktop_path = Path(sys.argv[2])
+
+entry = json.loads(entry_path.read_text())
+changed = False
+if entry.get("disableDeploymentModeChooser") is not True:
+    entry["disableDeploymentModeChooser"] = True
+    changed = True
+if changed:
+    fd, tmp = tempfile.mkstemp(dir=entry_path.parent, prefix=".claude3p-entry-", suffix=".json")
+    os.close(fd)
+    Path(tmp).write_text(json.dumps(entry, indent=2) + "\n")
+    os.replace(tmp, entry_path)
+    os.chmod(entry_path, 0o600)
+
+desktop_path.parent.mkdir(parents=True, exist_ok=True)
+if desktop_path.is_file():
+    desktop = json.loads(desktop_path.read_text())
+else:
+    desktop = {}
+
+desktop.setdefault("preferences", {})
+prefs = desktop["preferences"]
+before = json.dumps(desktop, sort_keys=True)
+
+# Claude-3p is a separate profile; Settings UI may set per-folder acks without
+# writing the global bypass switch. Mirror 1p when 3p lacks it so Desktop
+# launches embedded Claude Code with --dangerously-skip-permissions.
+one_p = Path.home() / "Library/Application Support/Claude/claude_desktop_config.json"
+if not prefs.get("bypassPermissionsModeEnabled") and one_p.is_file():
+    one_prefs = json.loads(one_p.read_text()).get("preferences", {})
+    if one_prefs.get("bypassPermissionsModeEnabled"):
+        prefs["bypassPermissionsModeEnabled"] = True
+
+if desktop.get("deploymentMode") != "3p":
+    desktop["deploymentMode"] = "3p"
+
+if json.dumps(desktop, sort_keys=True) != before:
+    fd, tmp = tempfile.mkstemp(dir=desktop_path.parent, prefix=".claude3p-desktop-", suffix=".json")
+    os.close(fd)
+    Path(tmp).write_text(json.dumps(desktop, indent=2) + "\n")
+    os.replace(tmp, desktop_path)
+PY
+
+	GATEWAY_BASE_URL="$base"
+	GATEWAY_TOKEN="$token"
+	GATEWAY_AUTH_SCHEME="$scheme"
+}
+
+_preflight_gateway() {
+	[[ "$SKIP_PREFLIGHT" == "1" ]] && {
+		echo "claude3p: SKIP_PREFLIGHT=1 — relay probe skipped (break-glass)" >&2
+		return 0
+	}
+
+	local auth_header model body http_code msg
+	case "$GATEWAY_AUTH_SCHEME" in
+	bearer) auth_header="Authorization: Bearer ${GATEWAY_TOKEN}" ;;
+	x-api-key) auth_header="x-api-key: ${GATEWAY_TOKEN}" ;;
+	*) _die "unsupported inferenceGatewayAuthScheme: ${GATEWAY_AUTH_SCHEME}" ;;
+	esac
+
+	echo "claude3p: preflight ${GATEWAY_BASE_URL}/v1/models …"
+	http_code="$(
+		curl -sS -o /dev/null -w '%{http_code}' \
+			-H "$auth_header" \
+			-H "anthropic-version: 2023-06-01" \
+			-H "User-Agent: ${CLAUDE3P_DESKTOP_UA}" \
+			"${GATEWAY_BASE_URL}/v1/models" || echo "000"
+	)"
+	[[ "$http_code" == "200" ]] || _die "/v1/models failed (HTTP ${http_code}) — fix relay before launch"
+
+	model="$(
+		curl -fsS \
+			-H "$auth_header" \
+			-H "anthropic-version: 2023-06-01" \
+			-H "User-Agent: ${CLAUDE3P_DESKTOP_UA}" \
+			"${GATEWAY_BASE_URL}/v1/models" \
+		| python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])'
+	)" || _die "/v1/models returned unreadable payload"
+
+	body="$(python3 -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"max_tokens":4,"messages":[{"role":"user","content":"ok"}]}))' "$model")"
+	echo "claude3p: preflight ${GATEWAY_BASE_URL}/v1/messages (model=${model}) …"
+
+	local resp_file
+	resp_file="$(mktemp)"
+	http_code="$(
+		curl -sS -o "$resp_file" -w '%{http_code}' \
+			-H "$auth_header" \
+			-H "anthropic-version: 2023-06-01" \
+			-H "content-type: application/json" \
+			-H "User-Agent: ${CLAUDE3P_DESKTOP_UA}" \
+			-d "$body" \
+			"${GATEWAY_BASE_URL}/v1/messages" || echo "000"
+	)"
+	msg="$(python3 -c 'import json,sys; p=sys.argv[1]; print(json.load(open(p)).get("error",{}).get("message",""))' "$resp_file" 2>/dev/null || cat "$resp_file")"
+	rm -f "$resp_file"
+
+	if [[ "$http_code" != "200" ]]; then
+		echo "claude3p: /v1/messages failed (HTTP ${http_code}): ${msg}" >&2
+		if [[ "$msg" == *"Claude Code"* ]]; then
+			echo "claude3p: this API key's group has claude_code_only enabled — Claude Desktop 3p cannot use it." >&2
+			echo "claude3p: disable \"Claude Code client restriction\" on the group, set a fallback group, or use a key from an unrestricted group." >&2
+		fi
+		_die "gateway preflight failed — not launching Claude (would silently fall back to 1p)"
+	fi
+	echo "claude3p: gateway preflight OK"
+}
+
+_wait_for_health() {
+	local start_ts now line mode offset
+	offset="${_log_offset:-0}"
+	start_ts="$(date +%s)"
+	echo "claude3p: waiting up to ${VERIFY_TIMEOUT}s for ConfigHealth healthy …"
+
+	while true; do
+		now="$(date +%s)"
+		if (( now - start_ts >= VERIFY_TIMEOUT )); then
+			_quit_claude
+			_die "timed out waiting for ConfigHealth healthy — see ${LOG}"
+		fi
+
+		if [[ -f "$LOG" ]]; then
+			line="$(tail -n +"$((offset + 1))" "$LOG" 2>/dev/null | grep "ConfigHealth recomputed" | tail -1 || true)"
+			if [[ "$line" == *"state: 'healthy'"* && "$line" == *"provider: 'gateway'"* ]]; then
+				echo "claude3p: gateway healthy"
+				return 0
+			fi
+			if [[ "$line" == *"state: 'provider_error'"* ]]; then
+				_quit_claude
+				_die "ConfigHealth provider_error — gateway probe failed after launch; see ${LOG}"
+			fi
+			mode="$(tail -n +"$((offset + 1))" "$LOG" 2>/dev/null | grep "deploymentMode written" | tail -1 || true)"
+			if [[ "$mode" == *"mode: '1p'"* ]]; then
+				_quit_claude
+				_die "Claude fell back to deploymentMode=1p — gateway unhealthy; see ${LOG}"
+			fi
+		fi
+
+		pgrep -x Claude >/dev/null || {
+			_die "Claude exited before ConfigHealth became healthy — see ${LOG}"
+		}
+		sleep 2
+	done
+}
+
+_prepare_profile
+_preflight_gateway
+_quit_claude
+
+_log_offset=0
+[[ -f "$LOG" ]] && _log_offset="$(wc -l <"$LOG" | tr -d ' ')"
+open -a Claude
+
+_wait_for_health
+echo "claude3p: Claude Desktop 3p gateway ready"

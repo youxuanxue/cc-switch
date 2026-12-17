@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# chatgpt0-install: install/refresh the chatgpt0 launcher scripts into ~/.local/bin from this repo.
+#
+#   chatgpt0-install           # installs to ~/.local/bin (override with CC0_BIN_DIR)
+#
+# Self-locating: copies the canonical scripts that sit next to this file (copies, not symlinks).
+# Re-run after editing the repo so the installed copies don't drift. Egress params + the gost daemon
+# are shared with cc0 — install/refresh those via cc0-claude0-launcher (cc0-install, cc0-gost).
+set -euo pipefail
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+dest="${CC0_BIN_DIR:-$HOME/.local/bin}"
+mkdir -p "$dest"
+
+	scripts=(
+	chatgpt0
+	chatgpt0-here
+	chatgpt0-login-here
+	chatgpt0-codex-home-init
+	chatgpt0-verify-egress
+	chatgpt0-clash-openai-rules
+	chatgpt0-oauth-open
+	chatgpt0-oauth-browser-install
+	chatgpt0-install
+)
+
+installed=0
+for s in "${scripts[@]}"; do
+	if [[ -f "$src/$s" ]]; then
+		install -m 0755 "$src/$s" "$dest/$s"
+		installed=$((installed + 1))
+	else
+		echo "chatgpt0-install: WARN missing source ${src}/${s}" >&2
+	fi
+done
+
+echo "chatgpt0-install: installed ${installed} script(s) to ${dest}"
+case ":$PATH:" in
+*":$dest:"*) ;;
+*) echo "chatgpt0-install: note — ${dest} is not on PATH; add it to use chatgpt0 directly." >&2 ;;
+esac

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { FolderOpen } from "lucide-react";
 import type { SessionMeta } from "@/types";
@@ -82,10 +82,15 @@ export function NewSessionDialog({
   const [isGitRepo, setIsGitRepo] = useState<boolean | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
+  const initialized = useRef(false);
   useEffect(() => {
     if (!open) {
+      initialized.current = false;
       return;
     }
+    // Session refreshes must not overwrite edits, including an explicitly cleared path.
+    if (initialized.current) return;
+    initialized.current = true;
     setProviderId(defaultNewSessionProvider(providerFilter, selectedSession));
     setProjectDir(
       defaultNewSessionProjectDir(

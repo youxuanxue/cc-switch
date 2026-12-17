@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Claude **desktop** (single Claude.app) with the same guarantees as ~/.local/bin/cc0:
+#   - /login OAuth only: ANTHROPIC_* API keys never enter the child env; settings merge uses
+#     CC0_USER_OVERLAY (default ~/.cache/cc0/claude-user-overlay). Source ~/.claude is never modified.
+#   - Traffic: HTTP_PROXY → gost → SOCKS (CC0_SOCKS5, default 127.0.0.1:1080); egress must match
+#     CC0_EXPECT_EGRESS_IP (no built-in default — set it via cc0-set-egress). gost lifecycle matches cc0 (CLI: EXIT kills only
+#     gost this run started; GUI via claude0: gost kept running for the desktop session).
+#   - 1p profile only: temporarily hides Claude-3p/configLibrary so Desktop does not auto-enter 3p
+#     gateway mode (disableDeploymentModeChooser would otherwise skip the login profile).
+#
+# Only one app bundle: official Claude.app (no second .app). Override with CLAUDE_APP if needed.
+#
+# Usage:
+#   claude0-here                 # preferred (sources ~/.config/cc0/env)
+#   claude0                      # also sources ~/.config/cc0/env when present
+#
+# CC0_GUI_IF_RUNNING: focus (default when cc0 proxy active) | restart | fail
+
+set -euo pipefail
+
+[[ -f "${HOME}/.config/cc0/env" ]] && . "${HOME}/.config/cc0/env"
+
+CC0_BIN="${CC0_BIN:-$HOME/.local/bin/cc0}"
+CC0_GOST_HTTP_HOST="${CC0_GOST_HTTP_HOST:-127.0.0.1}"
+CC0_GOST_HTTP_PORT="${CC0_GOST_HTTP_PORT:-11800}"
+CC0_GUI_IF_RUNNING="${CC0_GUI_IF_RUNNING:-focus}"
+
+CLAUDE_APP_SUPPORT="${CLAUDE_APP_SUPPORT:-${HOME}/Library/Application Support/Claude}"
+CLAUDE_INDEXEDDB_LOCK="${CLAUDE_APP_SUPPORT}/IndexedDB/https_claude.ai_0.indexeddb.leveldb/LOCK"
+CLAUDE_3P_DIR="${HOME}/Library/Application Support/Claude-3p"
+CLAUDE_3P_CONFIG_LIBRARY="${CLAUDE_3P_DIR}/configLibrary"
+CLAUDE_3P_CONFIG_LIBRARY_HIDDEN="${CLAUDE_3P_DIR}/configLibrary.claude0-hidden"
+CLAUDE_1P_LOG="${HOME}/Library/Logs/Claude/main.log"
+CLAUDE_3P_LOG="${HOME}/Library/Logs/Claude-3p/main.log"
+
+_claude0_gost_proxy_url() {
+	printf 'http://%s:%s' "$CC0_GOST_HTTP_HOST" "$CC0_GOST_HTTP_PORT"
+}
+
+_claude0_focus() {
+	osascript -e 'tell application "Claude" to activate' 2>/dev/null || true
+}
+
+# After the main Claude process exits, its Electron helpers (network/renderer) keep the
+# claude.ai IndexedDB LOCK held for a brief window. Relaunching into that window spams
+# "LOCK: File currently in use" until the old helper dies. Gate the relaunch on the lock
+# actually being free (lsof reports a holder via the open fd; none → exit 1, lock free).
+_claude0_wait_indexeddb_unlocked() {
+	[[ -e "$CLAUDE_INDEXEDDB_LOCK" ]] || return 0
+	command -v lsof >/dev/null 2>&1 || return 0
+	for _ in $(seq 1 40); do
+		lsof -- "$CLAUDE_INDEXEDDB_LOCK" >/dev/null 2>&1 || return 0
+		sleep 0.25
+	done
+	echo "claude0: claude.ai IndexedDB LOCK still held after 10s; launching anyway (Electron will retry)." >&2
+}
+
+_claude0_any_claude_app_process() {
+	pgrep -x Claude >/dev/null 2>&1 && return 0
+	pgrep -f "/Applications/Claude.app/Contents/" >/dev/null 2>&1
+}
+
+_claude0_quit_existing() {
+	osascript -e 'tell application "Claude" to quit' 2>/dev/null || true
+	for _ in $(seq 1 30); do
+		pgrep -x Claude >/dev/null || break
+		sleep 1
+	done
+	# Electron helpers (network/renderer) can outlive the main Claude PID and keep IndexedDB LOCK.
+	for _ in $(seq 1 40); do
+		_claude0_any_claude_app_process || break
+		sleep 0.25
+	done
+	if _claude0_any_claude_app_process; then
+		echo "claude0: Claude did not exit cleanly; refusing to spawn a second instance." >&2
+		echo "claude0: quit Claude manually, then retry claude0-here." >&2
+		exit 1
+	fi
+	_claude0_wait_indexeddb_unlocked
+}
+
+_claude0_restore_3p_config_library() {
+	if [[ "${_claude0_hidden_config_library:-}" == "1" \
+		&& -d "$CLAUDE_3P_CONFIG_LIBRARY_HIDDEN" \
+		&& ! -e "$CLAUDE_3P_CONFIG_LIBRARY" ]]; then
+		mv "$CLAUDE_3P_CONFIG_LIBRARY_HIDDEN" "$CLAUDE_3P_CONFIG_LIBRARY"
+	fi
+}
+
+_claude0_hide_3p_config_library() {
+	if [[ -d "$CLAUDE_3P_CONFIG_LIBRARY" && ! -e "$CLAUDE_3P_CONFIG_LIBRARY_HIDDEN" ]]; then
+		mv "$CLAUDE_3P_CONFIG_LIBRARY" "$CLAUDE_3P_CONFIG_LIBRARY_HIDDEN"
+		_claude0_hidden_config_library=1
+		echo "claude0: hid Claude-3p/configLibrary for 1p OAuth launch." >&2
+	elif [[ -d "$CLAUDE_3P_CONFIG_LIBRARY_HIDDEN" && ! -e "$CLAUDE_3P_CONFIG_LIBRARY" ]]; then
+		_claude0_hidden_config_library=1
+	fi
+}
+
+_claude0_preflight_shipit() {
+	local cache="${HOME}/Library/Caches/com.anthropic.claudefordesktop.ShipIt"
+	local fix="${HOME}/.local/bin/claude0-fix-shipit"
+	[[ -e "$cache" ]] || return 0
+	if ls "$cache" >/dev/null 2>&1; then
+		return 0
+	fi
+	local owner
+	owner="$(stat -f '%Su' "$cache" 2>/dev/null || echo unknown)"
+	echo "claude0: ShipIt cache not readable (owner: ${owner}). Run: ${fix}" >&2
+}
+
+_claude0_note_quiet_stderr() {
+	if [[ "${CC0_GUI_QUIET_STDERR:-1}" == "1" ]]; then
+		return 0
+	fi
+	echo "claude0: CC0_GUI_QUIET_STDERR=0 — showing full Claude Desktop stderr (debug only)." >&2
+}
+
+_claude0_running_in_3p_profile() {
+	pgrep -x Claude >/dev/null || return 1
+	[[ -f "$CLAUDE_3P_LOG" ]] || return 1
+	if [[ -f "$CLAUDE_1P_LOG" && "$CLAUDE_1P_LOG" -nt "$CLAUDE_3P_LOG" ]]; then
+		return 1
+	fi
+	tail -n 40 "$CLAUDE_3P_LOG" 2>/dev/null | grep -q "3P mode active"
+}
+
+_claude0_main_has_cc0_proxy() {
+	local pid="$1" expected="$2"
+	ps -p "$pid" -ww -o command= 2>/dev/null | grep -Fq -- "--proxy-server=${expected}"
+}
+
+_claude0_handle_existing() {
+	local pid expected action
+	pid="$(pgrep -x Claude 2>/dev/null | head -1 || true)"
+	[[ -n "$pid" ]] || return 0
+
+	expected="$(_claude0_gost_proxy_url)"
+	action="$CC0_GUI_IF_RUNNING"
+
+	if _claude0_main_has_cc0_proxy "$pid" "$expected"; then
+		if _claude0_running_in_3p_profile; then
+			echo "claude0: Claude is running in 3p gateway profile with cc0 proxy; quitting for 1p relaunch." >&2
+			_claude0_quit_existing
+			return 0
+		fi
+		case "$action" in
+		restart)
+			echo "claude0: restarting Claude (cc0 proxy already active)." >&2
+			_claude0_quit_existing
+			;;
+		fail)
+			echo "claude0: Claude already running with cc0 proxy (${expected})." >&2
+			exit 1
+			;;
+		focus | *)
+			echo "claude0: Claude already running with cc0 proxy (${expected}); focusing window." >&2
+			_claude0_focus
+			exit 0
+			;;
+		esac
+		return 0
+	fi
+
+	case "$action" in
+	fail)
+		echo "claude0: Claude already running without cc0 proxy (PID ${pid})." >&2
+		echo "claude0: quit Dock Claude or set CC0_GUI_IF_RUNNING=restart." >&2
+		exit 1
+		;;
+	restart | focus | *)
+		echo "claude0: Claude already running without cc0 proxy (PID ${pid}); quitting and relaunching." >&2
+		_claude0_quit_existing
+		;;
+	esac
+}
+
+_resolve_official_claude() {
+	local p=""
+	if [[ -n "${CLAUDE_APP:-}" ]]; then
+		p="$CLAUDE_APP"
+		if [[ "$p" == *.app && "$p" != */Contents/MacOS/Claude ]]; then
+			p="${p%/}/Contents/MacOS/Claude"
+		fi
+		if [[ -x "$p" ]]; then
+			echo "$p"
+			return 0
+		fi
+		echo "claude0: CLAUDE_APP is not an executable Claude binary: $CLAUDE_APP" >&2
+		return 1
+	fi
+	for p in \
+		"/Applications/Claude.app/Contents/MacOS/Claude" \
+		"$HOME/Applications/Claude.app/Contents/MacOS/Claude"; do
+		if [[ -x "$p" ]]; then
+			echo "$p"
+			return 0
+		fi
+	done
+	return 1
+}
+
+if ! CLAUDE_BIN="$(_resolve_official_claude)"; then
+	cat >&2 <<'EOF'
+claude0: Claude.app not found.
+
+Install Claude to /Applications/Claude.app (or ~/Applications/Claude.app), or set CLAUDE_APP to the
+executable path inside the .app bundle.
+
+This launcher uses the same binary as native Claude; cc0-style overlay + proxy apply at launch.
+EOF
+	exit 1
+fi
+
+_claude0_handle_existing
+_claude0_note_quiet_stderr
+_claude0_preflight_shipit
+_claude0_hide_3p_config_library
+trap _claude0_restore_3p_config_library EXIT
+
+export CLAUDE_BIN
+export CC0_GUI_APP_LAUNCH=1
+export CC0_SUPPRESS_STRIP_NOTICE=1
+
+exec "$CC0_BIN" "$@"

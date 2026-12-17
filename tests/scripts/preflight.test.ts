@@ -24,7 +24,7 @@ function runPreflight(area?: string, failCommand?: string) {
   );
   const log = resolve(root, "commands.log");
   writeFileSync(log, "");
-  for (const name of ["git", "pnpm", "node", "cargo"]) {
+  for (const name of ["git", "pnpm", "node", "cargo", "python3"]) {
     writeFileSync(
       resolve(root, "bin", name),
       '#!/bin/bash\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$PREFLIGHT_TEST_LOG"\n' +
@@ -61,6 +61,10 @@ describe("preflight exit gate", () => {
     expect(result.commands).toContain("pnpm test:e2e");
     expect(result.commands).toContain("fork-contracts=1");
     expect(result.commands).toContain(
+      "python3 -I -B scripts/check-platform-content.py --self-contained --platform platform",
+    );
+    expect(result.commands).not.toContain("build-platform-release.py");
+    expect(result.commands).toContain(
       "cargo test --manifest-path src-tauri/Cargo.toml",
     );
     expect(result.output).not.toContain("FAIL:");
@@ -78,11 +82,32 @@ describe("preflight exit gate", () => {
     expect(frontend.status).toBe(0);
     expect(frontend.commands).toContain("pnpm test:unit");
     expect(frontend.commands).toContain("fork-contracts=1");
+    expect(frontend.commands.match(/check-platform-content\.py/g)).toHaveLength(
+      1,
+    );
     expect(frontend.commands).not.toContain("cargo ");
     const backend = runPreflight("backend");
     expect(backend.status).toBe(0);
     expect(backend.commands).toContain("cargo clippy");
+    expect(backend.commands.match(/check-platform-content\.py/g)).toHaveLength(
+      1,
+    );
     expect(backend.commands).not.toContain("pnpm ");
+  });
+
+  it("fails closed when the self-contained platform gate fails", () => {
+    const result = runPreflight(
+      "backend",
+      "python3 -I -B scripts/check-platform-content.py --self-contained --platform platform",
+    );
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("FAIL: platform-content");
+    expect(result.output).toContain("PASS: rust-tests");
+    expect(result.commands.match(/check-platform-content\.py/g)).toHaveLength(
+      1,
+    );
+    expect(result.commands).not.toContain("--skills");
+    expect(result.commands).not.toContain("build-platform-release.py");
   });
 
   it("rejects an unknown area without silently skipping checks", () => {

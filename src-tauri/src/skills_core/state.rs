@@ -60,6 +60,13 @@ pub struct LibraryEntry {
     pub content_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_revision: Option<String>,
+    /// Installation identity introduced by portable-profile-v1. Older ledgers
+    /// deserialize with `None` and require an explicit frozen catalog at export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::platform::profile::SkillSource>,
+    /// The installed tree's sha256-tree-v1 proof, not the legacy content_hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,4 +182,28 @@ pub fn require_open(db: &Database) -> Result<ControlState, AppError> {
         ));
     }
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_library_json_has_no_source_or_proof() {
+        let raw = r#"{
+            "name":"old-self",
+            "provenance":"catalog-managed",
+            "content_hash":"legacy-hash",
+            "catalog_revision":"1111111111111111111111111111111111111111"
+        }"#;
+        let entry: LibraryEntry = serde_json::from_str(raw).unwrap();
+        assert_eq!(entry.source, None);
+        assert_eq!(entry.proof, None);
+        let state: ControlState = serde_json::from_str(&format!(
+            r#"{{"in_use_agents":["codex"],"follow_catalog":true,"catalog_ref":{{"repo":"https://github.com/youxuanxue/agent-skills.git","revision":"1111111111111111111111111111111111111111"}},"library":[{raw}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(state.library.len(), 1);
+        assert!(state.is_open());
+    }
 }

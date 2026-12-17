@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# codex0-install: install/refresh the codex0 CLI launcher scripts into ~/.local/bin.
+#
+# Desktop ChatGPT/Codex GUI → chatgpt0-launcher (codex0-app* removed; OpenAI merged into ChatGPT.app).
+set -euo pipefail
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+dest="${CC0_BIN_DIR:-$HOME/.local/bin}"
+mkdir -p "$dest"
+
+scripts=(
+	codex0
+	codex0-verify-egress
+	codex0-install
+)
+
+installed=0
+for s in "${scripts[@]}"; do
+	if [[ -f "$src/$s" ]]; then
+		install -m 0755 "$src/$s" "$dest/$s"
+		installed=$((installed + 1))
+	else
+		echo "codex0-install: WARN missing source ${src}/${s}" >&2
+	fi
+done
+
+echo "codex0-install: installed ${installed} script(s) to ${dest}"
+case ":$PATH:" in
+*":$dest:"*) ;;
+*) echo "codex0-install: note — ${dest} is not on PATH; add it to use codex0 directly." >&2 ;;
+esac

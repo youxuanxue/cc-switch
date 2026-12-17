@@ -21,6 +21,8 @@ check() {
 }
 
 check whitespace git diff --check
+# Cheap, deterministic release verification: no source checkout, rebuild or network.
+check platform-content python3 -I -B scripts/check-platform-content.py --self-contained --platform platform
 if [[ "$area" == all || "$area" == frontend ]]; then
   check typecheck pnpm typecheck
   check formatting pnpm format:check

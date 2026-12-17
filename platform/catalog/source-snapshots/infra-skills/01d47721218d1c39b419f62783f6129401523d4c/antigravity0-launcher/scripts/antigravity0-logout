@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# antigravity0-logout: clear Antigravity Desktop OAuth / session storage for a fresh login.
+#
+# Use when antigravity0-app-here shows oauth2 invalid_grant on loadCodeAssist after proxy is fixed.
+# Preserves User/settings.json http.proxy (antigravity0-app re-applies on next launch anyway).
+#
+# Usage:
+#   antigravity0-logout              # quit app + clear auth
+#   antigravity0-logout --dry-run    # print actions only
+
+set -euo pipefail
+
+APP_SUPPORT="${HOME}/Library/Application Support/Antigravity"
+DRY_RUN=0
+[[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
+
+_run() {
+	if [[ "$DRY_RUN" == "1" ]]; then
+		echo "[dry-run] $*"
+	else
+		"$@"
+	fi
+}
+
+_quit_antigravity() {
+	echo "antigravity0-logout: quitting Antigravity…"
+	if [[ "$DRY_RUN" != "1" ]]; then
+		osascript -e 'tell application "Antigravity" to quit' 2>/dev/null || true
+		for _ in $(seq 1 30); do
+			pgrep -x Antigravity >/dev/null || break
+			sleep 1
+		done
+		for _ in $(seq 1 40); do
+			pgrep -f 'language_server.*antigravity' >/dev/null || break
+			sleep 0.25
+		done
+		if pgrep -x Antigravity >/dev/null || pgrep -f 'language_server.*antigravity' >/dev/null; then
+			echo "antigravity0-logout: Antigravity still running; quit manually and retry." >&2
+			exit 1
+		fi
+	fi
+}
+
+_backup_proxy_settings() {
+	local src="${APP_SUPPORT}/User/settings.json" dst=""
+	[[ -f "$src" ]] || return 0
+	dst="${src}.bak.antigravity0-logout-$(date +%Y%m%d%H%M%S)"
+	echo "antigravity0-logout: backing up User/settings.json -> $(basename "$dst")"
+	if [[ "$DRY_RUN" != "1" ]]; then
+		cp "$src" "$dst"
+	fi
+	PROXY_SETTINGS_BACKUP="$dst"
+}
+
+_restore_proxy_settings() {
+	local src="${PROXY_SETTINGS_BACKUP:-}" dst="${APP_SUPPORT}/User/settings.json"
+	[[ -n "$src" && -f "$src" ]] || return 0
+	echo "antigravity0-logout: restoring http.proxy settings"
+	if [[ "$DRY_RUN" != "1" ]]; then
+		mkdir -p "${APP_SUPPORT}/User"
+		cp "$src" "$dst"
+	fi
+}
+
+_clear_keychain() {
+	echo "antigravity0-logout: removing Keychain OAuth entries"
+	_run security delete-generic-password -s "Antigravity Safe Storage" 2>/dev/null || true
+	_run security delete-generic-password -s "gemini" -a "antigravity" 2>/dev/null || true
+}
+
+_clear_web_storage() {
+	local rel
+	echo "antigravity0-logout: clearing Electron web session under Application Support/Antigravity"
+	for rel in \
+		Cookies Cookies-journal \
+		"Local Storage" "Session Storage" \
+		Cache "Code Cache" blob_storage \
+		GPUCache "Shared Dictionary" SharedStorage \
+		"DIPS" "Network Persistent State" "TransportSecurity" \
+		"Trust Tokens" "Trust Tokens-journal"; do
+		if [[ -e "${APP_SUPPORT}/${rel}" ]]; then
+			_run rm -rf "${APP_SUPPORT}/${rel}"
+		fi
+	done
+}
+
+PROXY_SETTINGS_BACKUP=""
+_quit_antigravity
+_backup_proxy_settings
+_clear_keychain
+_clear_web_storage
+_restore_proxy_settings
+
+cat <<EOF
+antigravity0-logout: done.
+
+Next:
+  ANTIGRAVITY0_GUI_IF_RUNNING=restart antigravity0-app-here
+
+Then sign in again in the Antigravity window (or "Continue with different account").
+EOF

@@ -2,14 +2,21 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useRef,
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "@/lib/toast";
 import { useSkillsResync } from "./useSkillsResync";
 import { Loader2 } from "lucide-react";
+import PlatformPanel, {
+  createSkillsInteractionGuard,
+  type SkillsInteractionGuard,
+  type SkillsInteractionOwner,
+} from "./PlatformPanel";
 
 import { Badge } from "@/components/ui/badge";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -46,53 +53,87 @@ const SkillsCorePanel = React.forwardRef<
   const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [installName, setInstallName] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [interactionOwner, setInteractionOwner] =
+    useState<SkillsInteractionOwner | null>(null);
+  const interactionGuardRef = useRef<SkillsInteractionGuard | null>(null);
+  if (!interactionGuardRef.current) {
+    interactionGuardRef.current =
+      createSkillsInteractionGuard(setInteractionOwner);
+  }
+  const interactionGuard = interactionGuardRef.current;
+  const interactionBlocked = interactionOwner !== null;
+  const [doctorLoading, setDoctorLoading] = useState(true);
+  const [doctorError, setDoctorError] = useState<string | null>(null);
 
   const loadDoctor = useCallback(async () => {
-    const report = await skillsCoreApi.doctor();
-    setDoctor(report);
-    return report;
+    setDoctorLoading(true);
+    setDoctorError(null);
+    try {
+      const report = await skillsCoreApi.doctor();
+      setDoctor(report);
+      setDoctorError(null);
+      return report;
+    } catch (error) {
+      setDoctorError(String(error));
+      throw error;
+    } finally {
+      setDoctorLoading(false);
+    }
   }, []);
 
   useEffect(() => {
-    loadDoctor().catch((err) => {
-      toast.error(String(err));
-    });
+    void loadDoctor().catch(() => undefined);
   }, [loadDoctor]);
 
   useEffect(() => {
-    onInteractionBlockedChange?.(busy);
-  }, [busy, onInteractionBlockedChange]);
+    onInteractionBlockedChange?.(interactionBlocked);
+  }, [interactionBlocked, onInteractionBlockedChange]);
 
-  const refreshPreview = useCallback(async (agents: string[]) => {
-    if (agents.length === 0) {
-      setPreview(null);
-      setSelectedSkills([]);
-      return;
-    }
-    const next = await skillsCoreApi.previewOpen(agents);
-    setPreview(next);
-    setSelectedSkills([]);
-  }, []);
+  const refreshPreview = useCallback(
+    async (agents: string[]) => {
+      const lease = interactionGuard.acquire("legacy");
+      if (!lease) return;
+      try {
+        setSelectedAgents(agents);
+        if (agents.length === 0) {
+          setPreview(null);
+          setSelectedSkills([]);
+          return;
+        }
+        const next = await skillsCoreApi.previewOpen(agents);
+        setPreview(next);
+        setSelectedSkills([]);
+      } catch (err) {
+        toast.error(String(err));
+      } finally {
+        interactionGuard.release(lease);
+      }
+    },
+    [interactionGuard],
+  );
 
   const run = useCallback(
-    async (action: () => Promise<SkillsCoreDoctor | void>) => {
-      setBusy(true);
+    async (
+      action: () => Promise<SkillsCoreDoctor | void>,
+      refreshAfterVoid = true,
+    ) => {
+      const lease = interactionGuard.acquire("legacy");
+      if (!lease) return;
       try {
         const report = await action();
         if (report) {
           setDoctor(report);
-        } else {
+        } else if (refreshAfterVoid) {
           await loadDoctor();
         }
       } catch (err) {
         toast.error(String(err));
         await loadDoctor().catch(() => undefined);
       } finally {
-        setBusy(false);
+        interactionGuard.release(lease);
       }
     },
-    [loadDoctor],
+    [interactionGuard, loadDoctor],
   );
 
   const handleOpen = useCallback(() => {
@@ -101,7 +142,7 @@ const SkillsCorePanel = React.forwardRef<
 
   const handleImport = useCallback(
     (archive = false) => {
-      if (busy) return;
+      if (interactionBlocked) return;
       void run(async () => {
         const path = archive
           ? await skillsApi.openZipFileDialog()
@@ -116,13 +157,23 @@ const SkillsCorePanel = React.forwardRef<
         }
       });
     },
-    [busy, run, t],
+    [interactionBlocked, run, t],
   );
 
   const resync = useSkillsResync();
   const handleSync = useCallback(() => {
-    if (!busy) void run(resync);
-  }, [busy, run, resync]);
+    if (!interactionBlocked) void run(resync);
+  }, [interactionBlocked, run, resync]);
+
+  const handleDoctorRetry = useCallback(async () => {
+    const lease = interactionGuard.acquire("legacy");
+    if (!lease) return;
+    try {
+      await loadDoctor().catch(() => undefined);
+    } finally {
+      interactionGuard.release(lease);
+    }
+  }, [interactionGuard, loadDoctor]);
 
   useImperativeHandle(
     ref,
@@ -137,25 +188,44 @@ const SkillsCorePanel = React.forwardRef<
   );
 
   const toggleAgent = (token: string, checked: boolean) => {
+    if (interactionBlocked) return;
     const next = checked
       ? [...selectedAgents, token]
       : selectedAgents.filter((a) => a !== token);
-    setSelectedAgents(next);
-    void refreshPreview(next).catch((err) => toast.error(String(err)));
+    void refreshPreview(next);
   };
-
-  if (!doctor) {
-    return (
-      <div className="flex h-full items-center justify-center text-muted-foreground">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-        {t("skills.core.loading")}
-      </div>
-    );
-  }
 
   return (
     <div className="flex h-full flex-col gap-4 overflow-auto p-4">
-      {!doctor.open ? (
+      {doctorError && (
+        <Alert variant="destructive" role="alert">
+          <AlertTitle>{t("common.error")}</AlertTitle>
+          <AlertDescription className="flex flex-wrap items-center gap-3">
+            <span className="break-all">{doctorError}</span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={doctorLoading || interactionBlocked}
+              onClick={() => void handleDoctorRetry()}
+            >
+              {t("common.retry")}
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {!doctor ? (
+        <Card aria-busy={doctorLoading}>
+          <CardContent className="flex items-center justify-center py-8 text-muted-foreground">
+            {doctorLoading && (
+              <p role="status">
+                <Loader2 className="mr-2 inline h-4 w-4 animate-spin" />
+                {t("skills.core.loading")}
+              </p>
+            )}
+          </CardContent>
+        </Card>
+      ) : !doctor.open ? (
         <Card>
           <CardHeader>
             <CardTitle>{t("skills.core.firstOpenTitle")}</CardTitle>
@@ -167,14 +237,18 @@ const SkillsCorePanel = React.forwardRef<
             <p className="text-sm text-muted-foreground">
               {t("skills.core.candidatesHint")}
             </p>
-            <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+            <div
+              role="group"
+              aria-label={t("skills.core.firstOpenTitle")}
+              className="grid grid-cols-2 gap-2 md:grid-cols-4"
+            >
               {SKILLS_CORE_AGENTS.map((token) => (
                 <label key={token} className="flex items-start gap-2 text-sm">
                   <Checkbox
                     className="mt-0.5"
                     checked={selectedAgents.includes(token)}
                     onCheckedChange={(checked) => toggleAgent(token, checked)}
-                    disabled={busy}
+                    disabled={interactionBlocked}
                   />
                   <span>
                     {t(`skills.core.agents.${token}`, {
@@ -217,7 +291,9 @@ const SkillsCorePanel = React.forwardRef<
                               : cur.filter((n) => n !== cand.name),
                           )
                         }
-                        disabled={busy || preview.conflicts.length > 0}
+                        disabled={
+                          interactionBlocked || preview.conflicts.length > 0
+                        }
                       />
                       <div className="min-w-0 space-y-1">
                         <span className="font-medium">{cand.name}</span>
@@ -232,7 +308,7 @@ const SkillsCorePanel = React.forwardRef<
             )}
             <Button
               onClick={handleOpen}
-              disabled={busy || selectedAgents.length === 0}
+              disabled={interactionBlocked || selectedAgents.length === 0}
             >
               {t("skills.core.open")}
             </Button>
@@ -247,7 +323,7 @@ const SkillsCorePanel = React.forwardRef<
                 <span>{t("skills.core.followCatalog")}</span>
                 <Switch
                   checked={doctor.follow_catalog}
-                  disabled={busy}
+                  disabled={interactionBlocked}
                   onCheckedChange={(on) =>
                     void run(() => skillsCoreApi.followCatalog(on))
                   }
@@ -264,7 +340,7 @@ const SkillsCorePanel = React.forwardRef<
                     <button
                       type="button"
                       className="text-xs underline"
-                      disabled={busy}
+                      disabled={interactionBlocked}
                       onClick={() =>
                         void run(() => skillsCoreApi.agentsRemove(token))
                       }
@@ -282,7 +358,7 @@ const SkillsCorePanel = React.forwardRef<
                     key={token}
                     size="sm"
                     variant="outline"
-                    disabled={busy}
+                    disabled={interactionBlocked}
                     onClick={() =>
                       void run(() => skillsCoreApi.agentsAdd(token))
                     }
@@ -305,7 +381,7 @@ const SkillsCorePanel = React.forwardRef<
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={busy}
+                  disabled={interactionBlocked}
                   onClick={() => handleImport(true)}
                 >
                   {t("skills.installFromZip.button")}
@@ -336,11 +412,12 @@ const SkillsCorePanel = React.forwardRef<
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={busy}
+                        disabled={interactionBlocked}
                         onClick={() =>
-                          void skillsApi
-                            .openSkillDir(skill.name)
-                            .catch((err) => toast.error(String(err)))
+                          void run(
+                            () => skillsApi.openSkillDir(skill.name),
+                            false,
+                          )
                         }
                       >
                         {t("skillsPage.openDir")}
@@ -349,7 +426,7 @@ const SkillsCorePanel = React.forwardRef<
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={busy}
+                          disabled={interactionBlocked}
                           onClick={() =>
                             void run(() => skillsCoreApi.upgrade(skill.name))
                           }
@@ -360,7 +437,7 @@ const SkillsCorePanel = React.forwardRef<
                       <Button
                         size="sm"
                         variant="ghost"
-                        disabled={busy}
+                        disabled={interactionBlocked}
                         onClick={() =>
                           void run(() => skillsCoreApi.uninstall([skill.name]))
                         }
@@ -375,7 +452,7 @@ const SkillsCorePanel = React.forwardRef<
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={busy}
+                  disabled={interactionBlocked}
                   onClick={() => void run(() => skillsCoreApi.upgrade())}
                 >
                   {t("skills.core.upgradeAll")}
@@ -386,10 +463,11 @@ const SkillsCorePanel = React.forwardRef<
                   className="h-9 flex-1 rounded-md border bg-background px-3 text-sm"
                   placeholder={t("skills.core.installPlaceholder")}
                   value={installName}
+                  disabled={interactionBlocked}
                   onChange={(e) => setInstallName(e.target.value)}
                 />
                 <Button
-                  disabled={busy || !installName.trim()}
+                  disabled={interactionBlocked || !installName.trim()}
                   onClick={() =>
                     void run(() =>
                       skillsCoreApi.install(
@@ -434,6 +512,11 @@ const SkillsCorePanel = React.forwardRef<
           </Card>
         </>
       )}
+
+      <PlatformPanel
+        interactionGuard={interactionGuard}
+        interactionOwner={interactionOwner}
+      />
     </div>
   );
 });

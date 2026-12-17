@@ -100,8 +100,52 @@ pub(crate) async fn run_with_sync_lock<T, Fut>(operation: Fut) -> Result<T, AppE
 where
     Fut: Future<Output = Result<T, AppError>>,
 {
+    // Lock order is process-local sync mutex -> OS Platform lock -> Skills state
+    // -> database mutex. Platform apply/recovery owns the same OS lock around
+    // its Skills writes, so desktop, CLI and cloud restores cannot interleave.
     let _guard = sync_mutex().lock().await;
+    let device_root = crate::config::get_app_config_dir().join("platform/device");
+    let lock_root = device_root.clone();
+    let _platform_lock = tokio::task::spawn_blocking(move || {
+        crate::platform::transaction::LockSet::acquire(vec![
+            crate::platform::transaction::ProcessLock::new(
+                lock_root.join("locks/platform.lock"),
+                crate::platform::transaction::LockRole::CloudSync,
+            ),
+        ])
+    })
+    .await
+    .map_err(|error| AppError::Lock(format!("Platform lock task failed: {error}")))?
+    .map_err(|error| AppError::Lock(error.to_string()))?;
+    // A crash can release flock while leaving an unrecovered machine state.
+    // Pending operations therefore remain a hard stop after process death.
+    crate::platform::transaction::OperationStore::open(&device_root)
+        .ensure_no_pending()
+        .map_err(|error| AppError::Conflict(error.to_string()))?;
     operation.await
+}
+
+/// Legacy WebDAV/S3 snapshot restore is a notification consumer, not proof of
+/// writer state. Once the new Core owns Skills, its marker tells old restore
+/// entry points to stay stopped; actual handoff evidence is independently
+/// checked by platform::legacy before this marker can be produced.
+pub(crate) fn ensure_snapshot_restore_allowed() -> Result<(), AppError> {
+    let marker = crate::skills_core::marker_path();
+    let bytes = match fs::read(&marker) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(AppError::io(&marker, error)),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| AppError::Conflict("Skills ownership marker is invalid".into()))?;
+    if value.get("owner").and_then(serde_json::Value::as_str) == Some("cc-switch") {
+        return Err(AppError::Conflict(
+            "Skills Core owns this machine; legacy snapshot restore remains stopped".into(),
+        ));
+    }
+    Err(AppError::Conflict(
+        "Skills ownership marker has an unknown owner".into(),
+    ))
 }
 
 /// Tables whose changes make the remote configuration snapshot stale.

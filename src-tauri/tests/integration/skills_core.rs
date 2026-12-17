@@ -117,8 +117,56 @@ fn open_writes_marker_and_rejects_second_open() {
     assert!(report.open);
     assert_eq!(report.in_use_agents, vec!["codex"]);
     assert!(report.library.is_empty());
+    assert!(
+        report.legacy_writers_stopped.is_empty(),
+        "marker presence is not discover/quiesce/verify evidence"
+    );
 
     assert!(skills_core::open(db, &["codex".into()], &[]).is_err());
+}
+
+#[test]
+fn legacy_writer_evidence_is_explicit_scoped_and_does_not_promote_runtime_payloads() {
+    let (_guard, home, state) = setup();
+    let db = &*state.db;
+    let runtime = home.join(".codex").join("skills");
+    for name in ["secrets-bundle", "gemini0-launcher"] {
+        write_skill(&runtime.join(name), name, "operational-only");
+    }
+
+    skills_core::open(db, &["codex".into()], &[]).unwrap();
+    assert!(marker_path(&home).is_file());
+    let ordinary = skills_core::doctor(db).unwrap();
+    assert!(ordinary.legacy_writers_stopped.is_empty());
+    assert!(ordinary.library.is_empty());
+
+    let verified = SkillService::doctor_with_legacy_writers_stopped(
+        db,
+        &["codex".into(), "cursor".into(), "codex".into()],
+    )
+    .unwrap();
+    assert_eq!(verified.legacy_writers_stopped, vec!["codex"]);
+    assert!(verified.library.is_empty());
+    for name in ["secrets-bundle", "gemini0-launcher"] {
+        assert!(runtime.join(name).join("SKILL.md").is_file());
+        assert!(!SkillService::resolve_ssot_dir().join(name).exists());
+    }
+}
+
+#[test]
+fn doctor_does_not_create_ssot_or_missing_projection_roots() {
+    let (_guard, _home, state) = setup();
+    let db = &*state.db;
+    skills_core::open(db, &["codex".into()], &[]).unwrap();
+    let projection = SkillService::get_app_skills_dir(&AppType::Codex).unwrap();
+    fs::remove_dir_all(&projection).unwrap();
+    let ssot = SkillService::resolve_ssot_dir();
+    assert!(!ssot.exists());
+
+    let report = skills_core::doctor(db).unwrap();
+    assert!(report.open);
+    assert!(!projection.exists());
+    assert!(!ssot.exists());
 }
 
 #[test]
@@ -320,6 +368,13 @@ fn symlink_dir(src: &Path, dest: &Path) {
     std::os::windows::fs::symlink_dir(src, dest).expect("symlink dir");
 }
 
+fn remove_dir_link(path: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(path).expect("remove directory symlink");
+    #[cfg(windows)]
+    fs::remove_dir(path).expect("remove directory symlink");
+}
+
 fn assert_per_skill_link(dest: &Path, lib: &Path) {
     let meta = fs::symlink_metadata(dest).unwrap();
     assert!(
@@ -448,6 +503,54 @@ fn historical_claude_dir_symlink_is_uncoupled_when_opening_claude() {
         !cursor_meta.file_type().is_symlink(),
         "opening Claude must not rewrite Cursor"
     );
+}
+
+#[test]
+fn unrecognized_projection_root_symlinks_are_rejected_and_preserved() {
+    let (_guard, home, state) = setup();
+    let db = &*state.db;
+    let foreign = home.join("foreign-root");
+    write_skill(&foreign.join("sentinel"), "sentinel", "keep-root-target");
+    let codex_root = SkillService::get_app_skills_dir(&AppType::Codex).unwrap();
+    symlink_dir(&foreign, &codex_root);
+
+    assert!(skills_core::open(db, &["codex".into()], &[]).is_err());
+    assert_eq!(read_link(&codex_root), foreign);
+    assert!(foreign.join("sentinel").join("SKILL.md").is_file());
+    assert!(!marker_path(&home).exists());
+}
+
+#[test]
+fn claude_root_symlink_to_non_cursor_target_is_rejected_and_preserved() {
+    let (_guard, home, state) = setup();
+    let db = &*state.db;
+    let foreign = home.join("not-cursor");
+    write_skill(&foreign.join("sentinel"), "sentinel", "keep-claude-target");
+    let claude_root = SkillService::get_app_skills_dir(&AppType::Claude).unwrap();
+    symlink_dir(&foreign, &claude_root);
+
+    assert!(skills_core::open(db, &["claude".into()], &[]).is_err());
+    assert_eq!(read_link(&claude_root), foreign);
+    assert!(foreign.join("sentinel").join("SKILL.md").is_file());
+}
+
+#[test]
+fn opening_cursor_does_not_touch_unselected_claude_root_symlink() {
+    let (_guard, home, state) = setup();
+    let db = &*state.db;
+    let foreign = home.join("unselected-claude-target");
+    write_skill(&foreign.join("sentinel"), "sentinel", "keep-unselected");
+    let claude_root = SkillService::get_app_skills_dir(&AppType::Claude).unwrap();
+    symlink_dir(&foreign, &claude_root);
+    write_skill(
+        &home.join(".cursor").join("skills").join("cursor-only"),
+        "cursor-only",
+        "cursor",
+    );
+
+    skills_core::open(db, &["cursor".into()], &["cursor-only".into()]).unwrap();
+    assert_eq!(read_link(&claude_root), foreign);
+    assert!(foreign.join("sentinel").join("SKILL.md").is_file());
 }
 
 #[test]
@@ -754,6 +857,56 @@ fn sync_replaces_existing_projection_symlink() {
 }
 
 #[test]
+fn sync_rejects_wrong_broken_and_foreign_projection_targets_without_deleting_them() {
+    let (_guard, home, state) = setup();
+    let db = &*state.db;
+    write_catalog(&home, &"a".repeat(40), &[("rec-one", true, "library")]);
+    skills_core::open(db, &["codex".into()], &["rec-one".into()]).unwrap();
+    let dest = home.join(".codex").join("skills").join("rec-one");
+    let outside = home.join("outside-sentinel");
+    write_skill(&outside, "outside", "do-not-delete");
+
+    remove_dir_link(&dest);
+    symlink_dir(&outside, &dest);
+    assert!(skills_core::sync(db, false).is_err());
+    assert_eq!(read_link(&dest), outside);
+    assert!(outside.join("SKILL.md").is_file());
+
+    remove_dir_link(&dest);
+    let missing = home.join("missing-sentinel");
+    symlink_dir(&missing, &dest);
+    assert!(skills_core::sync(db, false).is_err());
+    assert_eq!(read_link(&dest), missing);
+    assert!(!missing.exists());
+
+    remove_dir_link(&dest);
+    write_skill(&dest, "rec-one", "foreign-copy");
+    assert!(skills_core::sync(db, false).is_err());
+    assert!(fs::read_to_string(dest.join("SKILL.md"))
+        .unwrap()
+        .contains("foreign-copy"));
+    assert!(outside.join("SKILL.md").is_file());
+}
+
+#[test]
+fn sync_rejects_a_broken_link_even_when_it_names_the_current_library_path() {
+    let (_guard, home, state) = setup();
+    let db = &*state.db;
+    write_catalog(&home, &"b".repeat(40), &[("rec-one", true, "library")]);
+    skills_core::open(db, &["codex".into()], &["rec-one".into()]).unwrap();
+    let library = SkillService::resolve_ssot_dir().join("rec-one");
+    let backup = home.join("library-backup");
+    fs::rename(&library, &backup).unwrap();
+    let dest = home.join(".codex").join("skills").join("rec-one");
+    assert!(!dest.exists());
+
+    assert!(skills_core::sync(db, false).is_err());
+    assert_eq!(read_link(&dest), library);
+    assert!(!dest.exists());
+    assert!(backup.join("SKILL.md").is_file());
+}
+
+#[test]
 fn doctor_json_fields_are_stable() {
     let (_guard, home, state) = setup();
     let db = &*state.db;
@@ -780,6 +933,7 @@ fn doctor_json_fields_are_stable() {
     assert_eq!(v["library"][0]["provenance"], "catalog-managed");
     assert!(v["library"][0].get("behind_catalog").is_some());
     assert_eq!(v["projections"][0]["agent"], "codex");
+    assert_eq!(v["legacy_writers_stopped"], serde_json::json!([]));
 }
 
 // Exercise the real pre-DB dispatch without setup(), which creates a DB itself.
