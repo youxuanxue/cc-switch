@@ -345,6 +345,7 @@ mod tests {
     async fn download_suppression_starts_after_lock_acquisition<B: SyncBackend>(
         is_suppressed: fn() -> bool,
     ) {
+        use_test_home::<B>("download-lock");
         assert!(!is_suppressed());
         let guard = sync_mutex().lock().await;
         let download_entered = AtomicBool::new(false);
@@ -385,6 +386,27 @@ mod tests {
         assert!(download_entered.load(Ordering::SeqCst));
         assert!(projection_entered.load(Ordering::SeqCst));
         assert!(!is_suppressed());
+    }
+
+    async fn core_marker_does_not_block_download<B: SyncBackend>() {
+        use_test_home::<B>("core-marker");
+        let marker = crate::config::get_app_config_dir().join("skills-control.json");
+        std::fs::write(
+            &marker,
+            serde_json::to_vec(&json!({"owner":"cc-switch"})).unwrap(),
+        )
+        .expect("write ownership marker");
+        let download_entered = AtomicBool::new(false);
+        let result = run_download_with_lock::<B, _, _, _, _, _>(
+            async {
+                download_entered.store(true, Ordering::SeqCst);
+                Ok::<(), AppError>(())
+            },
+            |_| async { Ok::<(), AppError>(()) },
+        )
+        .await;
+        assert!(result.is_ok(), "Skills Core marker must not block download");
+        assert!(download_entered.load(Ordering::SeqCst));
     }
 
     /// `secret_field` is the JSON name of the field the frontend sends empty
@@ -504,6 +526,12 @@ mod tests {
                     .await;
                 }
 
+                #[tokio::test]
+                #[serial]
+                async fn core_marker_does_not_block_download() {
+                    super::core_marker_does_not_block_download::<$backend>().await;
+                }
+
                 #[test]
                 fn resolve_secret_for_request_honours_preserve_flag() {
                     super::resolve_secret_for_request_honours_preserve_flag::<$backend>(
@@ -552,7 +580,61 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn cloud_sync_waits_for_the_platform_cross_process_lock() {
+        use_test_home::<WebDavBackend>("platform-lock");
+        let path = crate::config::get_app_config_dir().join("platform/device/locks/platform.lock");
+        let platform = crate::platform::transaction::ProcessLock::new(
+            path,
+            crate::platform::transaction::LockRole::Desktop,
+        )
+        .acquire()
+        .expect("hold Platform lock");
+        let cloud_entered = AtomicBool::new(false);
+        let cloud = run_with_sync_lock(async {
+            cloud_entered.store(true, Ordering::SeqCst);
+            Ok::<(), AppError>(())
+        });
+        tokio::pin!(cloud);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), cloud.as_mut())
+                .await
+                .is_err()
+        );
+        assert!(!cloud_entered.load(Ordering::SeqCst));
+        drop(platform);
+        tokio::time::timeout(Duration::from_secs(1), cloud.as_mut())
+            .await
+            .expect("cloud should start after Platform unlock")
+            .expect("cloud operation should succeed");
+        assert!(cloud_entered.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn abandoned_platform_operation_blocks_cloud_after_lock_release() {
+        use_test_home::<WebDavBackend>("pending-operation");
+        let pending = crate::config::get_app_config_dir()
+            .join("platform/device/operations")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&pending).expect("create abandoned operation fixture");
+        let entered = AtomicBool::new(false);
+        let result = run_with_sync_lock(async {
+            entered.store(true, Ordering::SeqCst);
+            Ok::<(), AppError>(())
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::Conflict(_))));
+        assert!(!entered.load(Ordering::SeqCst));
+        std::fs::remove_dir_all(&pending).unwrap();
+        run_with_sync_lock(async { Ok::<(), AppError>(()) })
+            .await
+            .expect("verified cleanup permits later cloud operations");
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn map_sync_result_runs_error_handler_after_lock_release() {
+        use_test_home::<WebDavBackend>("map-result");
         let result =
             run_with_sync_lock(async { Err::<(), AppError>(AppError::Config("boom".to_string())) })
                 .await;

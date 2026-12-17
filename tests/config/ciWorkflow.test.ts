@@ -22,8 +22,11 @@ const workflow = parse(
   on: { pull_request: { types?: string[] } };
   jobs: {
     changes: { outputs: Record<string, string>; steps: Step[] };
+    frontend: { if: string; steps: Step[] };
     backend: { if: string; steps: Step[] };
     "frontend-contracts": { if: string; steps: Step[] };
+    platform: { if: string; steps: Step[] };
+    "ci-gate": { needs: string[] };
   };
 };
 const filterStep = workflow.jobs.changes.steps.find((s) => s.id === "filter")!;
@@ -398,6 +401,51 @@ function rustFiles(dir: string): string[] {
 }
 
 describe("CI platform path coverage", () => {
+  it.each([
+    "platform/catalog/skills.yaml",
+    "scripts/build-platform-release.py",
+    "src-tauri/src/platform/release.rs",
+    "src-tauri/src/skills_core/platform_doctor.rs",
+  ])(
+    "routes %s to offline content, backend, and real browser checks",
+    (file) => {
+      expect(picomatch(filters.platform, { dot: true })(file)).toBe(true);
+      expect(picomatch(filters.frontend, { dot: true })(file)).toBe(true);
+      expect(scopeFor([file]).backend).toBe(true);
+      expect(workflow.jobs.changes.outputs.platform).toBe(
+        "${{ steps.filter.outputs.platform || 'true' }}",
+      );
+      expect(workflow.jobs.frontend.if).toBe(
+        "needs.changes.outputs.frontend == 'true'",
+      );
+      expect(workflow.jobs.frontend.steps.map((step) => step.run)).toContain(
+        "bash scripts/preflight.sh frontend",
+      );
+      expect(
+        readFileSync(path.join(root, "scripts/preflight.sh"), "utf8"),
+      ).toContain("check browser-acceptance pnpm test:e2e");
+    },
+  );
+
+  it("runs offline content and real builder publication tests without authoring checkouts", () => {
+    const job = workflow.jobs.platform;
+    expect(job.if).toBe("needs.changes.outputs.platform == 'true'");
+    expect(workflow.jobs["ci-gate"].needs).toContain("platform");
+    const commands = job.steps.map((step) => step.run ?? "").join("\n");
+    expect(commands).toContain(
+      "python3 -I -B scripts/check-platform-content.py --self-contained --platform platform",
+    );
+    expect(commands).toContain(
+      "python3 -I -B scripts/test-platform-content.py --self-contained --platform platform --builder scripts/build-platform-release.py",
+    );
+    expect(commands).not.toContain("--skills");
+    expect(commands).not.toContain("--rules");
+    expect(commands).not.toContain("--infra");
+    expect(job.steps.filter((step) => step.name === "Checkout")).toHaveLength(
+      1,
+    );
+  });
+
   const sources = [
     ...rustFiles("src-tauri/src"),
     ...rustFiles("src-tauri/tests"),

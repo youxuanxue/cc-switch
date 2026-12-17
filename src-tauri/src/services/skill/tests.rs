@@ -3642,6 +3642,21 @@ fn get_app_skills_dir_honors_test_home_override() {
 }
 
 #[test]
+#[serial_test::serial]
+fn ssot_path_resolution_is_read_only_until_a_write_api_is_requested() {
+    let temp = tempdir().expect("tempdir");
+    let home = TestHomeGuard::set(temp.path());
+    let _location = StorageLocationGuard::set(&home, SkillStorageLocation::CcSwitch);
+    let path = SkillService::resolve_ssot_dir();
+    assert!(!path.exists());
+
+    assert_eq!(SkillService::resolve_ssot_dir(), path);
+    assert!(!path.exists(), "path calculation must not create SSOT");
+    assert_eq!(SkillService::get_ssot_dir().unwrap(), path);
+    assert!(path.is_dir(), "write API retains create-on-demand behavior");
+}
+
+#[test]
 fn resolve_skill_source_dir_returns_repo_root_for_root_level_skill() {
     let temp = tempdir().expect("tempdir");
     write_skill(temp.path(), "Root Skill");

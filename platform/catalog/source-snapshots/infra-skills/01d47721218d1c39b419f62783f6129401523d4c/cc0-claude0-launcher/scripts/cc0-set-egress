@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# cc0-set-egress: switch the cc0/claude0 egress in one deterministic step.
+#
+#   cc0-set-egress <socks_host:port> <expected_egress_ip>
+#
+# Idempotently upserts CC0_SOCKS5 + CC0_EXPECT_EGRESS_IP into ~/.config/cc0/env, refreshes the
+# persistent gost LaunchAgent (when installed) so it forwards to the new SOCKS, then verifies the
+# full chain with claude0-verify-egress. Non-zero exit = the new egress did not verify.
+#
+# This is the codified form of the manual switch-over (edit env → cc0-gost install → verify).
+set -euo pipefail
+
+socks="${1:-}"
+expect="${2:-}"
+if [[ -z "$socks" || -z "$expect" ]]; then
+	echo "usage: cc0-set-egress <socks_host:port> <expected_egress_ip>" >&2
+	exit 2
+fi
+if [[ "$socks" != *:* || "${socks##*:}" == "$socks" || -z "${socks##*:}" ]]; then
+	echo "cc0-set-egress: <socks_host:port> must be host:port (got: ${socks})" >&2
+	exit 2
+fi
+
+env_file="${HOME}/.config/cc0/env"
+mkdir -p "$(dirname "$env_file")"
+[[ -e "$env_file" ]] || : >"$env_file"
+
+# Upsert "export KEY=\"VAL\"" — replace the line if the key exists, else append.
+_upsert() {
+	local key="$1" val="$2" tmp
+	tmp="$(mktemp)"
+	if grep -q "^export ${key}=" "$env_file"; then
+		# Replace via awk (no sed -i portability concerns); literal val, no interpolation.
+		awk -v k="$key" -v v="$val" '
+			$0 ~ "^export " k "=" { print "export " k "=\"" v "\""; next }
+			{ print }
+		' "$env_file" >"$tmp"
+	else
+		cat "$env_file" >"$tmp"
+		printf 'export %s="%s"\n' "$key" "$val" >>"$tmp"
+	fi
+	mv "$tmp" "$env_file"
+}
+
+_upsert CC0_SOCKS5 "$socks"
+_upsert CC0_EXPECT_EGRESS_IP "$expect"
+echo "cc0-set-egress: ${env_file} → CC0_SOCKS5=${socks} CC0_EXPECT_EGRESS_IP=${expect}"
+
+# Refresh the persistent gost LaunchAgent so it forwards to the new SOCKS (reads the env we just wrote).
+if [[ -f "${HOME}/Library/LaunchAgents/com.cc0.gost.plist" ]]; then
+	echo "cc0-set-egress: refreshing persistent gost (cc0-gost install) …"
+	if command -v cc0-gost >/dev/null 2>&1; then
+		cc0-gost install
+	else
+		"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cc0-gost" install
+	fi
+else
+	echo "cc0-set-egress: no persistent gost LaunchAgent (com.cc0.gost) — skipping refresh." >&2
+fi
+
+echo "cc0-set-egress: verifying egress …"
+if command -v claude0-verify-egress >/dev/null 2>&1; then
+	exec claude0-verify-egress
+fi
+exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/claude0-verify-egress"

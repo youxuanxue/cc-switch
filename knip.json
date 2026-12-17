@@ -2,6 +2,6 @@
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": ["scripts/check-*-ssot.mjs"],
   "ignoreExportsUsedInFile": true,
-  "ignore": ["src/components/ui/**"],
+  "ignore": ["src/components/ui/**", "platform/**"],
   "ignoreDependencies": ["@vitest/coverage-v8"]
 }

@@ -100,7 +100,28 @@ pub(crate) async fn run_with_sync_lock<T, Fut>(operation: Fut) -> Result<T, AppE
 where
     Fut: Future<Output = Result<T, AppError>>,
 {
+    // Lock order is process-local sync mutex -> OS Platform lock -> Skills state
+    // -> database mutex. Platform apply/recovery owns the same OS lock around
+    // its Skills writes, so desktop, CLI and cloud restores cannot interleave.
     let _guard = sync_mutex().lock().await;
+    let device_root = crate::config::get_app_config_dir().join("platform/device");
+    let lock_root = device_root.clone();
+    let _platform_lock = tokio::task::spawn_blocking(move || {
+        crate::platform::transaction::LockSet::acquire(vec![
+            crate::platform::transaction::ProcessLock::new(
+                lock_root.join("locks/platform.lock"),
+                crate::platform::transaction::LockRole::CloudSync,
+            ),
+        ])
+    })
+    .await
+    .map_err(|error| AppError::Lock(format!("Platform lock task failed: {error}")))?
+    .map_err(|error| AppError::Lock(error.to_string()))?;
+    // A crash can release flock while leaving an unrecovered machine state.
+    // Pending operations therefore remain a hard stop after process death.
+    crate::platform::transaction::OperationStore::open(&device_root)
+        .ensure_no_pending()
+        .map_err(|error| AppError::Conflict(error.to_string()))?;
     operation.await
 }
 

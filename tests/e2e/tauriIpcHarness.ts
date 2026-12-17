@@ -1,6 +1,13 @@
 import type { Page } from "@playwright/test";
 import type { Provider } from "../../src/types";
 import type { PiCurrentState } from "../../src/lib/api/pi";
+import type {
+  PlatformDoctor,
+  PlatformExportResponse,
+  PlatformGrant,
+  PlatformOperationResult,
+  PlatformPlan,
+} from "../../src/lib/api/platform";
 
 type CursorAuthMode = "login" | "userApiKey";
 type CursorRuntimeState =
@@ -54,6 +61,17 @@ export interface RecordedInvoke {
   payload: Record<string, unknown>;
 }
 
+export interface PlatformIpcFixture {
+  doctor: PlatformDoctor;
+  /** Returned in order for successive plan requests; the last plan is reusable. */
+  plans?: PlatformPlan[];
+  applyResult?: PlatformOperationResult;
+  exportResult?: PlatformExportResponse;
+  exportError?: string;
+  recoveryPlan?: PlatformPlan;
+  recoveryResult?: PlatformOperationResult;
+}
+
 export interface TauriIpcHarnessOptions {
   worktrees?: { removable: unknown[]; skipped: unknown[] };
   view?: "sessions" | "settings" | "auth" | "providers";
@@ -74,6 +92,13 @@ export interface TauriIpcHarnessOptions {
   cursorIndexStatus?: CursorIndexStatus;
   resumeContext?: CursorResumeContext;
   pickedDirectories?: Array<string | null>;
+  pickedFiles?: Array<string | null>;
+  pickedProfiles?: Array<string | null>;
+  pickedProfileOutputs?: Array<string | null>;
+  skillsCoreDoctorError?: string;
+  /** Hold these IPC commands until releaseDeferredInvoke is called. */
+  deferredCommands?: string[];
+  platform?: PlatformIpcFixture;
   canonicalWorkspaces?: Record<string, string>;
   sessionMessages?: Record<string, SessionMessageFixture[]>;
 }
@@ -126,6 +151,20 @@ export async function installTauriIpcHarness(
       workspace: "/work/acme/default",
     },
     pickedDirectories: options.pickedDirectories ?? [],
+    pickedFiles: options.pickedFiles ?? [],
+    pickedProfiles: options.pickedProfiles ?? [],
+    pickedProfileOutputs: options.pickedProfileOutputs ?? [],
+    skillsCoreDoctorError: options.skillsCoreDoctorError,
+    deferredCommands: options.deferredCommands ?? [],
+    platform: options.platform ?? {
+      doctor: {
+        schema: 1,
+        pending_operation: null,
+        checks: [],
+        writer_evidence: [],
+        service: {},
+      },
+    },
     canonicalWorkspaces: options.canonicalWorkspaces ?? {},
     sessionMessages: options.sessionMessages ?? {},
     piProviders: options.piProviders ?? {},
@@ -150,6 +189,7 @@ export async function installTauriIpcHarness(
       __TAURI_EVENT_PLUGIN_INTERNALS__?: Record<string, unknown>;
       __CC_SWITCH_E2E__?: {
         calls: BrowserCall[];
+        release: (command: string) => number;
       };
     };
 
@@ -187,14 +227,31 @@ export async function installTauriIpcHarness(
       cursorIndexStatus: { ...fixture.cursorIndexStatus },
       resumeContext: fixture.resumeContext,
       pickedDirectories: [...fixture.pickedDirectories],
+      pickedFiles: [...fixture.pickedFiles],
+      pickedProfiles: [...fixture.pickedProfiles],
+      pickedProfileOutputs: [...fixture.pickedProfileOutputs],
+      platformDoctor: { ...fixture.platform.doctor },
+      grants: [] as PlatformGrant[],
+      nextPlanIndex: 0,
+      nextGrantNonce: 1,
       canonicalWorkspaces: { ...fixture.canonicalWorkspaces },
       sessionMessages: { ...fixture.sessionMessages },
       piProviders: fixture.piProviders,
       piCurrentState: { ...fixture.piCurrentState },
+      deferredCommands: new Set(fixture.deferredCommands),
+      deferredReleases: new Map<string, Array<() => void>>(),
       calls: [] as BrowserCall[],
     };
 
-    browserWindow.__CC_SWITCH_E2E__ = { calls: state.calls };
+    browserWindow.__CC_SWITCH_E2E__ = {
+      calls: state.calls,
+      release(command) {
+        const releases = state.deferredReleases.get(command) ?? [];
+        state.deferredReleases.delete(command);
+        for (const release of releases) release();
+        return releases.length;
+      },
+    };
 
     const callbacks = new Map<
       number,
@@ -246,11 +303,57 @@ export async function installTauriIpcHarness(
       state.calls.push({ command, payloadKeys, payload });
     };
 
+    const issueGrant = (plan: PlatformPlan): PlatformGrant => {
+      const nonce = `grant-${state.nextGrantNonce++}`;
+      const grant: PlatformGrant = {
+        id: nonce,
+        plan_digest: plan.plan_digest,
+        device: plan.device,
+        action:
+          plan.action === "recover"
+            ? "recover"
+            : (plan.steps[0]?.operation ?? "cutover"),
+        prestate_digest: plan.prestate_digest,
+        implementation_digest: plan.implementation_digest,
+        expires_at: "2026-12-17T23:59:00.000Z",
+        nonce,
+      };
+      state.grants.push(grant);
+      return grant;
+    };
+
+    const consumeGrant = (planDigest: string, grant: PlatformGrant) => {
+      const index = state.grants.findIndex(
+        (candidate) =>
+          candidate.id === grant.id &&
+          candidate.nonce === grant.nonce &&
+          candidate.device === grant.device &&
+          candidate.action === grant.action &&
+          candidate.prestate_digest === grant.prestate_digest &&
+          candidate.implementation_digest === grant.implementation_digest &&
+          candidate.expires_at === grant.expires_at &&
+          candidate.plan_digest === planDigest &&
+          candidate.plan_digest === grant.plan_digest,
+      );
+      if (index < 0) throw new Error("grant_binding_mismatch");
+      state.grants.splice(index, 1);
+    };
+
+    const waitForDeferred = async (command: string) => {
+      if (!state.deferredCommands.has(command)) return;
+      await new Promise<void>((resolve) => {
+        const releases = state.deferredReleases.get(command) ?? [];
+        releases.push(resolve);
+        state.deferredReleases.set(command, releases);
+      });
+    };
+
     const invoke = async (
       command: string,
       rawPayload: Record<string, unknown> = {},
     ): Promise<unknown> => {
       record(command, rawPayload);
+      await waitForDeferred(command);
 
       switch (command) {
         case "copy_text_to_clipboard":
@@ -309,6 +412,138 @@ export async function installTauriIpcHarness(
           return false;
         case "get_skills_migration_result":
           return null;
+        case "skills_core_doctor":
+          if (fixture.skillsCoreDoctorError) {
+            throw new Error(fixture.skillsCoreDoctorError);
+          }
+          return {
+            schema: 1,
+            open: true,
+            follow_catalog: true,
+            catalog_ref: { repo: "fixture/catalog", revision: "fixture" },
+            in_use_agents: ["claude"],
+            library: [],
+            projections: [
+              {
+                agent: "claude",
+                aligned: true,
+                skill_count: 0,
+                description_chars: 0,
+              },
+            ],
+            foreign: [],
+            broken: [],
+            duplicate: [],
+            legacy_writers_stopped: [],
+            reload: [],
+          };
+        case "platform_doctor":
+          return { ...state.platformDoctor };
+        case "platform_export": {
+          const request = rawPayload.request as {
+            output: string;
+            frozen_catalogs: string[];
+            approved: boolean;
+          };
+          if (!request.approved) throw new Error("export_approval_required");
+          if (fixture.platform.exportError) {
+            throw new Error(fixture.platform.exportError);
+          }
+          return {
+            ...(fixture.platform.exportResult ?? {
+              profile: {
+                id: "portable-profile-v1",
+                digest: "exported-e2e-digest",
+                path: request.output,
+              },
+            }),
+          };
+        }
+        case "platform_plan": {
+          const plans = fixture.platform.plans ?? [];
+          if (plans.length === 0) {
+            throw new Error("platform_plan fixture is not configured");
+          }
+          const plan = plans[Math.min(state.nextPlanIndex, plans.length - 1)];
+          state.nextPlanIndex += 1;
+          return { ...plan };
+        }
+        case "platform_approve": {
+          const request = rawPayload.request as { plan_digest: string };
+          const plan = [
+            ...(fixture.platform.plans ?? []),
+            ...(fixture.platform.recoveryPlan
+              ? [fixture.platform.recoveryPlan]
+              : []),
+          ].find((candidate) => candidate.plan_digest === request.plan_digest);
+          if (!plan) throw new Error("plan_not_found");
+          return { grant: issueGrant(plan) };
+        }
+        case "platform_apply": {
+          const request = rawPayload.request as {
+            plan_digest: string;
+            grant: PlatformGrant;
+          };
+          consumeGrant(request.plan_digest, request.grant);
+          state.platformDoctor = {
+            ...state.platformDoctor,
+            pending_operation: null,
+          };
+          return {
+            ...(fixture.platform.applyResult ?? {
+              status: "applied",
+              operation_id: "operation-applied",
+              verification: [
+                {
+                  id: "target",
+                  status: "passed",
+                  summary: "PlatformService verified the exact target state.",
+                },
+              ],
+            }),
+            plan_digest: request.plan_digest,
+          };
+        }
+        case "platform_recover": {
+          const request = rawPayload.request as {
+            operation_id: string;
+            direction: string;
+            plan_digest?: string;
+            grant?: PlatformGrant;
+          };
+          const preview = fixture.platform.recoveryPlan;
+          if (
+            !preview?.recovery ||
+            preview.recovery.operation_id !== request.operation_id ||
+            preview.recovery.direction !== request.direction
+          ) {
+            throw new Error("recovery_direction_blocked");
+          }
+          if (!request.plan_digest && !request.grant) return { ...preview };
+          if (request.plan_digest !== preview.plan_digest || !request.grant) {
+            throw new Error("recovery_requires_plan_and_grant");
+          }
+          consumeGrant(request.plan_digest, request.grant);
+          state.platformDoctor = {
+            ...state.platformDoctor,
+            pending_operation: null,
+          };
+          return {
+            ...(fixture.platform.recoveryResult ?? {
+              status: "recovered",
+              operation_id: request.operation_id,
+              verification: [
+                {
+                  id: "recovery",
+                  status: "passed",
+                  summary:
+                    "PlatformService verified the selected recovery direction.",
+                },
+              ],
+            }),
+            plan_digest: preview.plan_digest,
+          };
+        }
         case "get_installed_skills":
         case "list_profiles":
         case "scan_unmanaged_skills":
@@ -440,6 +675,12 @@ export async function installTauriIpcHarness(
         }
         case "pick_directory":
           return state.pickedDirectories.shift() ?? null;
+        case "open_file_dialog":
+          return state.pickedFiles.shift() ?? null;
+        case "open_portable_profile_dialog":
+          return state.pickedProfiles.shift() ?? null;
+        case "save_portable_profile_dialog":
+          return state.pickedProfileOutputs.shift() ?? null;
         case "plugin:window|is_maximized":
         case "plugin:window|is_minimized":
         case "plugin:window|is_fullscreen":
@@ -496,6 +737,18 @@ export async function installTauriIpcHarness(
     };
     browserWindow.isTauri = true;
   }, initialState);
+}
+
+export async function releaseDeferredInvoke(
+  page: Page,
+  command: string,
+): Promise<number> {
+  return await page.evaluate((commandToRelease) => {
+    const browserWindow = window as typeof window & {
+      __CC_SWITCH_E2E__?: { release: (command: string) => number };
+    };
+    return browserWindow.__CC_SWITCH_E2E__?.release(commandToRelease) ?? 0;
+  }, command);
 }
 
 export async function getRecordedInvokes(

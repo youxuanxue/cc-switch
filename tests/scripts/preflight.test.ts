@@ -23,7 +23,7 @@ interface RunOptions {
 function createFakeToolchain(root: string, withNextest: boolean) {
   const binDir = resolve(root, "bin");
   mkdirSync(binDir, { recursive: true });
-  const tools = ["git", "pnpm", "node", "cargo"];
+  const tools = ["git", "pnpm", "node", "cargo", "python3"];
   if (withNextest) {
     tools.push("cargo-nextest");
   }
@@ -111,7 +111,14 @@ function createGitFixture() {
   // Fake only pnpm, node, cargo, rustc (keep real git + shasum/sha256sum)
   const binDir = resolve(root, "bin");
   mkdirSync(binDir, { recursive: true });
-  for (const name of ["pnpm", "node", "cargo", "rustc", "cargo-nextest"]) {
+  for (const name of [
+    "pnpm",
+    "node",
+    "cargo",
+    "rustc",
+    "cargo-nextest",
+    "python3",
+  ]) {
     writeFileSync(
       resolve(binDir, name),
       "#!/bin/bash\n" +
@@ -170,6 +177,10 @@ describe("preflight exit gate", () => {
     expect(result.commands).toContain("pnpm test:e2e");
     expect(result.commands).toContain("fork-contracts=1");
     expect(result.commands).toContain(
+      "python3 -I -B scripts/check-platform-content.py --self-contained --platform platform",
+    );
+    expect(result.commands).not.toContain("build-platform-release.py");
+    expect(result.commands).toContain(
       "cargo test --manifest-path src-tauri/Cargo.toml",
     );
     expect(result.output).not.toContain("FAIL:");
@@ -200,11 +211,33 @@ describe("preflight exit gate", () => {
     expect(frontend.status).toBe(0);
     expect(frontend.commands).toContain("pnpm test:unit");
     expect(frontend.commands).toContain("fork-contracts=1");
+    expect(frontend.commands.match(/check-platform-content\.py/g)).toHaveLength(
+      1,
+    );
     expect(frontend.commands).not.toContain("cargo ");
     const backend = runPreflight({ area: "backend" });
     expect(backend.status).toBe(0);
     expect(backend.commands).toContain("cargo clippy");
+    expect(backend.commands.match(/check-platform-content\.py/g)).toHaveLength(
+      1,
+    );
     expect(backend.commands).not.toContain("pnpm ");
+  });
+
+  it("fails closed when the self-contained platform gate fails", () => {
+    const result = runPreflight({
+      area: "backend",
+      failCommand:
+        "python3 -I -B scripts/check-platform-content.py --self-contained --platform platform",
+    });
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("FAIL: platform-content");
+    expect(result.output).toContain("PASS: rust-tests");
+    expect(result.commands.match(/check-platform-content\.py/g)).toHaveLength(
+      1,
+    );
+    expect(result.commands).not.toContain("--skills");
+    expect(result.commands).not.toContain("build-platform-release.py");
   });
 
   it("rejects an unknown area without silently skipping checks", () => {

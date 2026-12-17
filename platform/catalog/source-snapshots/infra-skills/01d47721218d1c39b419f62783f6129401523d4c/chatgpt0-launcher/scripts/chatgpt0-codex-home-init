@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Materialize an isolated CODEX_HOME for chatgpt0 — same role as cc0 stripping ANTHROPIC_* from
+# ~/.claude/settings.json for claude0-here:
+#
+#   native codex / Dock ChatGPT  → full ~/.codex/config.toml (TokenKey, etc.)
+#   chatgpt0-here                → stripped copy under CHATGPT0_CODEX_HOME (native OpenAI / ChatGPT auth)
+#
+# Usage:
+#   chatgpt0-codex-home-init           # create/refresh stripped config if missing
+#   chatgpt0-codex-home-init --check   # fail if home/config missing or still pinned to tokenkey
+
+set -euo pipefail
+
+CHATGPT0_CODEX_HOME="${CHATGPT0_CODEX_HOME:-${HOME}/.config/chatgpt0/codex}"
+SOURCE_CONFIG="${CHATGPT0_CODEX_SOURCE:-${HOME}/.codex/config.toml}"
+CONFIG="${CHATGPT0_CODEX_HOME}/config.toml"
+
+_write_minimal_native_config() {
+	mkdir -p "$CHATGPT0_CODEX_HOME"
+	cat >"$CONFIG" <<EOF
+# Managed by chatgpt0-codex-home-init — native OpenAI / ChatGPT subscription auth.
+# Source ~/.codex/config.toml is never modified; relay providers stay there for Codex CLI.
+
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+
+[desktop]
+conversationDetailMode = "STEPS_PROSE"
+EOF
+}
+
+_materialize_stripped_config() {
+	local _src="$1" _dst="$2" _home="$3"
+	mkdir -p "$_home"
+	if ! python3 - "$_src" "$_dst" "$_home" <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+src, dst, codex_home = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+suppress = os.environ.get("CHATGPT0_SUPPRESS_STRIP_NOTICE") == "1"
+
+FORB_TOP = frozenset({"model_provider", "model"})
+
+
+def rewrite_codex_home_env(text: str, codex_home: str) -> str:
+    return re.sub(
+        r'(CODEX_HOME\s*=\s*")([^"]*)(")',
+        rf'\1{codex_home}\3',
+        text,
+    )
+
+
+def strip_provider_toml(text: str, codex_home: str) -> tuple[str, bool]:
+    removed = False
+    out: list[str] = []
+    skip_section = False
+    for line in text.splitlines():
+        raw = line
+        s = line.strip()
+        if s.startswith("[model_providers.") or s.startswith("[[model_providers."):
+            skip_section = True
+            removed = True
+            continue
+        if s.startswith("[") and not s.startswith("[model_providers."):
+            skip_section = False
+        if skip_section:
+            removed = True
+            continue
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*=", s)
+        if m and m.group(1) in FORB_TOP:
+            removed = True
+            continue
+        out.append(raw)
+    body = "\n".join(out).rstrip() + "\n"
+    body = rewrite_codex_home_env(body, codex_home)
+    return body, removed
+
+
+if src.is_file():
+    text = src.read_text(encoding="utf-8")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    stripped, removed = strip_provider_toml(text, codex_home)
+    if not stripped.strip():
+        sys.exit(2)
+    header = (
+        "# Managed by chatgpt0-codex-home-init — provider stripped from "
+        f"{src} for native OpenAI / ChatGPT auth.\n"
+    )
+    dst.write_text(header + stripped, encoding="utf-8")
+    if removed and not suppress:
+        print(
+            f"chatgpt0-codex-home-init: omitted model_provider / model_providers.* from {src} "
+            f"(source unchanged). Continuing.",
+            file=sys.stderr,
+        )
+    sys.exit(0)
+
+sys.exit(1)
+PY
+	then
+		return 1
+	fi
+}
+
+_config_has_tokenkey() {
+	[[ -f "$CONFIG" ]] || return 1
+	grep -Eq '^\s*model_provider\s*=\s*"tokenkey"' "$CONFIG" && return 0
+	grep -q '^\[model_providers\.tokenkey\]' "$CONFIG" && return 0
+	return 1
+}
+
+if [[ "${1:-}" == "--check" ]]; then
+	if [[ ! -f "$CONFIG" ]]; then
+		echo "chatgpt0-codex-home-init: missing ${CONFIG} (run chatgpt0-here once)" >&2
+		exit 1
+	fi
+	if _config_has_tokenkey; then
+		echo "chatgpt0-codex-home-init: ${CONFIG} still points at tokenkey; run CHATGPT0_CODEX_HOME_RESET=1 chatgpt0-codex-home-init" >&2
+		exit 1
+	fi
+	exit 0
+fi
+
+if [[ -f "$CONFIG" && "${CHATGPT0_CODEX_HOME_RESET:-}" != "1" ]]; then
+	if _config_has_tokenkey; then
+		echo "chatgpt0-codex-home-init: WARN ${CONFIG} contains tokenkey; reset with CHATGPT0_CODEX_HOME_RESET=1" >&2
+	fi
+	exit 0
+fi
+
+if [[ -f "$SOURCE_CONFIG" ]]; then
+	if _materialize_stripped_config "$SOURCE_CONFIG" "$CONFIG" "$CHATGPT0_CODEX_HOME"; then
+		echo "chatgpt0-codex-home-init: stripped provider from ${SOURCE_CONFIG} → ${CONFIG}" >&2
+	else
+		echo "chatgpt0-codex-home-init: could not strip ${SOURCE_CONFIG}; writing minimal native config" >&2
+		_write_minimal_native_config
+	fi
+else
+	_write_minimal_native_config
+	echo "chatgpt0-codex-home-init: no ${SOURCE_CONFIG}; wrote minimal native config → ${CONFIG}" >&2
+fi

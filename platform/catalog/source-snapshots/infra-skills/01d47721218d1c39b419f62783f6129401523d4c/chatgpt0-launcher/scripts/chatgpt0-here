@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Daily desktop entry: source shared egress params, then chatgpt0.
+# Like claude0-here vs native claude — full ~/.codex/config.toml stays for Codex CLI; chatgpt0 strips provider.
+set -euo pipefail
+[[ -f "${HOME}/.config/cc0/env" ]] && . "${HOME}/.config/cc0/env"
+exec "${HOME}/.local/bin/chatgpt0" "$@"

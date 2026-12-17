@@ -1,0 +1,15 @@
+spec-pack skill（最初为懿起训练营 · FDE × OPC · AI 服务实践课编写）
+
+Portions adapted from:
+- github/spec-kit (MIT License, Copyright GitHub, Inc.)
+  clarify 命令的覆盖分类扫描、一次一题、给推荐选项、答案写回 spec 的做法；spec-template 的 Given/When/Then 验收写法；constitution 的概念。
+  https://github.com/github/spec-kit
+- obra/superpowers (MIT License)
+  brainstorming skill 的"先读材料再提问、一次一问"。
+  https://github.com/obra/superpowers
+- anthropics/skills (Apache License 2.0)
+  doc-coauthoring skill 的"换一个没有上下文的读者测试"，本 skill 的阶段 E 冷读由此改造。
+  https://github.com/anthropics/skills
+
+EARS 需求句式（Mavin 等，2009）为公开写法。
+其余内容（七个文件的分层、宪法只写业务约束的判别法、【代选】规则、七类追问、冷读停止条件、"不负责""缺失时""不允许出现"、规则/AI/人分工、自检清单）为原创。

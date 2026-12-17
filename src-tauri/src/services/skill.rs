@@ -770,15 +770,22 @@ impl SkillService {
 
     // ========== 路径管理 ==========
 
-    /// 获取 SSOT 目录（根据设置返回 ~/.cc-switch/skills/ 或 ~/.agents/skills/）
-    pub fn get_ssot_dir() -> Result<PathBuf> {
-        let location = crate::settings::get_skill_storage_location();
-        let dir = match location {
+    /// Resolve the SSOT directory without touching the filesystem.
+    ///
+    /// Read-only doctor/plan callers must use this method. Write commands use
+    /// `get_ssot_dir`, which retains the historical create-on-demand behavior.
+    pub fn resolve_ssot_dir() -> PathBuf {
+        match crate::settings::get_skill_storage_location() {
             SkillStorageLocation::CcSwitch => get_app_config_dir().join("skills"),
             SkillStorageLocation::Unified => {
                 crate::config::get_home_dir().join(".agents").join("skills")
             }
-        };
+        }
+    }
+
+    /// 获取 SSOT 目录（根据设置返回 ~/.cc-switch/skills/ 或 ~/.agents/skills/）
+    pub fn get_ssot_dir() -> Result<PathBuf> {
+        let dir = Self::resolve_ssot_dir();
         fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -2094,6 +2101,12 @@ fn save_repos_from_lock(
     }
 }
 
+fn legacy_startup_migration_allowed(directory: &str) -> bool {
+    // These are operational payloads, not portable Skills. Neither a runtime
+    // directory scan nor a cloud-restored migration snapshot may promote them.
+    !matches!(directory, "secrets-bundle" | "gemini0-launcher")
+}
+
 /// 首次启动迁移：扫描应用目录，重建数据库
 pub fn migrate_skills_to_ssot(db: &Arc<Database>) -> Result<usize> {
     let _state_guard = skill_state_write_guard();
@@ -2122,6 +2135,10 @@ pub fn migrate_skills_to_ssot(db: &Arc<Database>) -> Result<usize> {
             // snapshot 存在 settings 表里，而 settings 在同步范围内、可被远端快照
             // 覆盖。下面 discovered 的每个 key 都会被 join 成路径并写回 skills 表，
             // 所以脏值必须在进入 discovered 之前就滤掉。
+            if !legacy_startup_migration_allowed(&row.directory) {
+                log::warn!("跳过生产契约禁止自动迁移的 directory: {:?}", row.directory);
+                continue;
+            }
             if SkillService::require_valid_directory(&row.directory).is_err() {
                 log::warn!("跳过 SSOT 迁移快照中非法的 directory: {:?}", row.directory);
                 continue;
@@ -2154,7 +2171,7 @@ pub fn migrate_skills_to_ssot(db: &Arc<Database>) -> Result<usize> {
             }
 
             let dir_name = entry.file_name().to_string_lossy().to_string();
-            if dir_name.starts_with('.') {
+            if dir_name.starts_with('.') || !legacy_startup_migration_allowed(&dir_name) {
                 continue;
             }
             if !path.join("SKILL.md").exists() {

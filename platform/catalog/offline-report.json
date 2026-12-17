@@ -1,0 +1,306 @@
+{
+  "external_packages_not_read_count": 28,
+  "git_package_count": 36,
+  "git_packages_verified": false,
+  "infra_source_snapshots_only_count": 8,
+  "not_offline_verified_count": 36,
+  "packages": [
+    {
+      "name": "antigravity0-launcher",
+      "offline_package_verified": false,
+      "path": "antigravity0-launcher",
+      "reason": "filtered-or-inert-source-snapshot-only",
+      "repo": "https://github.com/youxuanxue/infra-skills.git",
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c",
+      "source_snapshot": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/antigravity0-launcher"
+    },
+    {
+      "name": "brainstorming",
+      "offline_package_verified": false,
+      "path": "skills/brainstorming",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "cc0-claude0-launcher",
+      "offline_package_verified": false,
+      "path": "cc0-claude0-launcher",
+      "reason": "filtered-or-inert-source-snapshot-only",
+      "repo": "https://github.com/youxuanxue/infra-skills.git",
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c",
+      "source_snapshot": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/cc0-claude0-launcher"
+    },
+    {
+      "name": "chatgpt0-launcher",
+      "offline_package_verified": false,
+      "path": "chatgpt0-launcher",
+      "reason": "filtered-or-inert-source-snapshot-only",
+      "repo": "https://github.com/youxuanxue/infra-skills.git",
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c",
+      "source_snapshot": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/chatgpt0-launcher"
+    },
+    {
+      "name": "citation-management",
+      "offline_package_verified": false,
+      "path": "skills/citation-management",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "clash-overlay",
+      "offline_package_verified": false,
+      "path": "clash-overlay",
+      "reason": "filtered-or-inert-source-snapshot-only",
+      "repo": "https://github.com/youxuanxue/infra-skills.git",
+      "revision": "45f1b015a4145de2849ba4c73c6390e2baa36881",
+      "source_snapshot": "catalog/source-snapshots/infra-skills/45f1b015a4145de2849ba4c73c6390e2baa36881/clash-overlay"
+    },
+    {
+      "name": "codex0-launcher",
+      "offline_package_verified": false,
+      "path": "codex0-launcher",
+      "reason": "filtered-or-inert-source-snapshot-only",
+      "repo": "https://github.com/youxuanxue/infra-skills.git",
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c",
+      "source_snapshot": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/codex0-launcher"
+    },
+    {
+      "name": "dispatching-parallel-agents",
+      "offline_package_verified": false,
+      "path": "skills/dispatching-parallel-agents",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "executing-plans",
+      "offline_package_verified": false,
+      "path": "skills/executing-plans",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "experimental-design",
+      "offline_package_verified": false,
+      "path": "skills/experimental-design",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "exploratory-data-analysis",
+      "offline_package_verified": false,
+      "path": "skills/exploratory-data-analysis",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "finishing-a-development-branch",
+      "offline_package_verified": false,
+      "path": "skills/finishing-a-development-branch",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "host-clean",
+      "offline_package_verified": false,
+      "path": "host-clean",
+      "reason": "filtered-or-inert-source-snapshot-only",
+      "repo": "https://github.com/youxuanxue/infra-skills.git",
+      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2",
+      "source_snapshot": "catalog/source-snapshots/infra-skills/83e3275635dfbd80e90b6a5a8be01e91f468c4d2/host-clean"
+    },
+    {
+      "name": "hypothesis-generation",
+      "offline_package_verified": false,
+      "path": "skills/hypothesis-generation",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "lightsail-fingerprint-proxy",
+      "offline_package_verified": false,
+      "path": "lightsail-fingerprint-proxy",
+      "reason": "filtered-or-inert-source-snapshot-only",
+      "repo": "https://github.com/youxuanxue/infra-skills.git",
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c",
+      "source_snapshot": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/lightsail-fingerprint-proxy"
+    },
+    {
+      "name": "paper-lookup",
+      "offline_package_verified": false,
+      "path": "skills/paper-lookup",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "peer-review",
+      "offline_package_verified": false,
+      "path": "skills/peer-review",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "receiving-code-review",
+      "offline_package_verified": false,
+      "path": "skills/receiving-code-review",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "requesting-code-review",
+      "offline_package_verified": false,
+      "path": "skills/requesting-code-review",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "scholar-evaluation",
+      "offline_package_verified": false,
+      "path": "skills/scholar-evaluation",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "scientific-brainstorming",
+      "offline_package_verified": false,
+      "path": "skills/scientific-brainstorming",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "scientific-critical-thinking",
+      "offline_package_verified": false,
+      "path": "skills/scientific-critical-thinking",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "scientific-schematics",
+      "offline_package_verified": false,
+      "path": "skills/scientific-schematics",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "scientific-visualization",
+      "offline_package_verified": false,
+      "path": "skills/scientific-visualization",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "statistical-analysis",
+      "offline_package_verified": false,
+      "path": "skills/statistical-analysis",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "statistical-power",
+      "offline_package_verified": false,
+      "path": "skills/statistical-power",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/K-Dense-AI/scientific-agent-skills.git",
+      "revision": "4d97e293dc6f604fb6b63dcd49b9028df413d65b"
+    },
+    {
+      "name": "subagent-driven-development",
+      "offline_package_verified": false,
+      "path": "skills/subagent-driven-development",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "systematic-debugging",
+      "offline_package_verified": false,
+      "path": "skills/systematic-debugging",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "test-driven-development",
+      "offline_package_verified": false,
+      "path": "skills/test-driven-development",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "twin",
+      "offline_package_verified": false,
+      "path": "skills/twin",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/youxuanxue/twin.git",
+      "revision": "1b8f7c9598c891ebd177a953b4b27c075d65c8d5"
+    },
+    {
+      "name": "using-git-worktrees",
+      "offline_package_verified": false,
+      "path": "skills/using-git-worktrees",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "using-superpowers",
+      "offline_package_verified": false,
+      "path": "skills/using-superpowers",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "verification-before-completion",
+      "offline_package_verified": false,
+      "path": "skills/verification-before-completion",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "wechat-multiopen",
+      "offline_package_verified": false,
+      "path": "wechat-multiopen",
+      "reason": "filtered-or-inert-source-snapshot-only",
+      "repo": "https://github.com/youxuanxue/infra-skills.git",
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c",
+      "source_snapshot": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/wechat-multiopen"
+    },
+    {
+      "name": "writing-plans",
+      "offline_package_verified": false,
+      "path": "skills/writing-plans",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/obra/superpowers.git",
+      "revision": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797"
+    },
+    {
+      "name": "writing-skills",
+      "offline_package_verified": false,
+      "path": "src-tauri/experts/skills/writing-skills",
+      "reason": "external-repository-not-read",
+      "repo": "https://github.com/youxuanxue/codeg.git",
+      "revision": "a80ba0c4ee59c9faa9eb0e20148e068204fc95fd"
+    }
+  ],
+  "schema": "platform-offline-verification-v1"
+}

@@ -9,6 +9,8 @@ export const REQUIRED_FORK_CONTRACTS = [
   "@fork-session-projects",
   "@fork-session-cursor-resume",
   "@fork-session-codex-resume-provider",
+  "@fork-platform-cutover",
+  "@fork-platform-recovery",
 ] as const;
 
 export default class ForkContractReporter implements Reporter {

@@ -427,3 +427,42 @@ fn migration_snapshot_overrides_multi_source_directory_inference() {
         "migration should no longer infer OpenCode enablement from a duplicate directory alone"
     );
 }
+
+#[test]
+fn startup_migration_never_promotes_operational_payloads_from_scan_or_snapshot() {
+    let _guard = test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    reset_test_fs();
+    let home = ensure_test_home();
+    let runtime = home.join(".claude").join("skills");
+    for name in ["allowed-skill", "secrets-bundle", "gemini0-launcher"] {
+        write_skill(&runtime.join(name), name);
+    }
+
+    let state = create_test_state().expect("create test state");
+    state
+        .db
+        .set_setting(
+            "skills_ssot_migration_snapshot",
+            r#"[
+                {"directory":"allowed-skill","app_type":"claude"},
+                {"directory":"secrets-bundle","app_type":"claude"},
+                {"directory":"gemini0-launcher","app_type":"claude"}
+            ]"#,
+        )
+        .expect("seed migration snapshot");
+
+    let count = migrate_skills_to_ssot(&state.db).expect("migrate allowed skills");
+    assert_eq!(count, 1);
+    let skills = state.db.get_all_installed_skills().expect("read skills");
+    assert_eq!(skills.len(), 1);
+    assert!(skills
+        .values()
+        .all(|skill| skill.directory == "allowed-skill"));
+
+    let ssot = SkillService::resolve_ssot_dir();
+    assert!(ssot.join("allowed-skill").join("SKILL.md").is_file());
+    for name in ["secrets-bundle", "gemini0-launcher"] {
+        assert!(!ssot.join(name).exists());
+        assert!(runtime.join(name).join("SKILL.md").is_file());
+    }
+}

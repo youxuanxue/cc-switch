@@ -1,0 +1,208 @@
+{
+  "allowlist": "catalog/allowlist.json",
+  "catalog": {
+    "git_packages_verified": false,
+    "not_offline_verified_count": 36,
+    "path": "catalog/skills.yaml",
+    "schema": 1,
+    "self_packages": [
+      {
+        "name": "git-worktree-submodule",
+        "path": "catalog/git-worktree-submodule",
+        "proof": {
+          "algorithm": "sha256-tree-v1",
+          "digest": "0913223be1eb96ab2f090a0afb2d7773ba360d0f12364d9f3bc215bc92684c40",
+          "file_count": 4,
+          "size": 228340
+        }
+      },
+      {
+        "name": "spec-pack",
+        "path": "catalog/spec-pack",
+        "proof": {
+          "algorithm": "sha256-tree-v1",
+          "digest": "614ad84651576bdd6172acfd388fa85b022f8969cf0118743b6ae71b24ba95f7",
+          "file_count": 13,
+          "size": 22008
+        }
+      },
+      {
+        "name": "upstream-merge",
+        "path": "catalog/upstream-merge",
+        "proof": {
+          "algorithm": "sha256-tree-v1",
+          "digest": "175582b719a6891894f840c13e2f257529f544a422621397fa6953e59fb056a2",
+          "file_count": 2,
+          "size": 13262
+        }
+      },
+      {
+        "name": "xj-review",
+        "path": "catalog/xj-review",
+        "proof": {
+          "algorithm": "sha256-tree-v1",
+          "digest": "109f5980a07ccb2488a5a518d45bd6b9da5011de49eef0a15ca9afc4899140b0",
+          "file_count": 7,
+          "size": 53333
+        }
+      }
+    ],
+    "sha256": "82a13ae4d9d472daf2f0449dd94f9d46eb819629872dca3163636bd67e328bf7",
+    "size": 9057,
+    "skill_count": 40
+  },
+  "digest": "62983a2af57f314a120d8f750920641834f9782d3732570660a4085e7c98b43f",
+  "digest_algorithm": "sha256-tree-v1",
+  "exclusions": "catalog/exclusions.json",
+  "execution_enabled": false,
+  "governance": {
+    "generator_contract": "platform-generator-v1",
+    "legacy_gitlink": "2a653460a02c23a3be652c9418db1cd5a3bb0e50",
+    "path": "governance",
+    "proof": {
+      "algorithm": "sha256-tree-v1",
+      "digest": "c8f4b77b4c7edbac4d3a7e1c2a6765630395733b471ae34cf2552c8eff8a2002",
+      "file_count": 33,
+      "size": 249411
+    },
+    "version": "2026-12-16-production.1"
+  },
+  "infra_source_snapshots": [
+    {
+      "complete_source_tree": true,
+      "excluded_source_paths": [],
+      "execution_enabled": false,
+      "package": "antigravity0-launcher",
+      "path": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/antigravity0-launcher",
+      "proof": {
+        "algorithm": "sha256-tree-v1",
+        "digest": "789cdbe51b0002de0dcb13c3d45b59fc5f8d2cf251c653126cec905a0e1619ee",
+        "file_count": 7,
+        "size": 27656
+      },
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c"
+    },
+    {
+      "complete_source_tree": true,
+      "excluded_source_paths": [],
+      "execution_enabled": false,
+      "package": "cc0-claude0-launcher",
+      "path": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/cc0-claude0-launcher",
+      "proof": {
+        "algorithm": "sha256-tree-v1",
+        "digest": "84d61056abfaad9f70886da0b58e3b04b1f002da07bfc4a57546da4023ae92e2",
+        "file_count": 11,
+        "size": 81021
+      },
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c"
+    },
+    {
+      "complete_source_tree": true,
+      "excluded_source_paths": [],
+      "execution_enabled": false,
+      "package": "chatgpt0-launcher",
+      "path": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/chatgpt0-launcher",
+      "proof": {
+        "algorithm": "sha256-tree-v1",
+        "digest": "35bd0d45369e995212be0f42b48769d3d8d7fce48150686b0fe3676d9ff23b81",
+        "file_count": 11,
+        "size": 47816
+      },
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c"
+    },
+    {
+      "complete_source_tree": true,
+      "excluded_source_paths": [],
+      "execution_enabled": false,
+      "package": "codex0-launcher",
+      "path": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/codex0-launcher",
+      "proof": {
+        "algorithm": "sha256-tree-v1",
+        "digest": "4e0ba9a7290999074bc78821a85de642b1b8f68e95814f4a9f9ca4c728dca520",
+        "file_count": 4,
+        "size": 12435
+      },
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c"
+    },
+    {
+      "complete_source_tree": true,
+      "excluded_source_paths": [],
+      "execution_enabled": false,
+      "package": "lightsail-fingerprint-proxy",
+      "path": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/lightsail-fingerprint-proxy",
+      "proof": {
+        "algorithm": "sha256-tree-v1",
+        "digest": "9e887129a4f668ee9e6bccc736fbe540a4b1e215bb358d9fd3ae3d095a96eb69",
+        "file_count": 5,
+        "size": 53891
+      },
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c"
+    },
+    {
+      "complete_source_tree": true,
+      "excluded_source_paths": [],
+      "execution_enabled": false,
+      "package": "wechat-multiopen",
+      "path": "catalog/source-snapshots/infra-skills/01d47721218d1c39b419f62783f6129401523d4c/wechat-multiopen",
+      "proof": {
+        "algorithm": "sha256-tree-v1",
+        "digest": "6b085bf22a575cbf48aa0fc6a04121725969721e0ab33e162558a9b6eeaf1a53",
+        "file_count": 3,
+        "size": 8180
+      },
+      "revision": "01d47721218d1c39b419f62783f6129401523d4c"
+    },
+    {
+      "complete_source_tree": false,
+      "excluded_source_paths": [
+        "clash-overlay/bootstrap.sh",
+        "clash-overlay/custom/overlay.yaml",
+        "clash-overlay/scripts/install-clash-agents.sh"
+      ],
+      "execution_enabled": false,
+      "package": "clash-overlay",
+      "path": "catalog/source-snapshots/infra-skills/45f1b015a4145de2849ba4c73c6390e2baa36881/clash-overlay",
+      "proof": {
+        "algorithm": "sha256-tree-v1",
+        "digest": "7aa150f7150e3786ed01991f7a3f574b642827be59b83ae41242e02e08b73b51",
+        "file_count": 8,
+        "size": 22925
+      },
+      "revision": "45f1b015a4145de2849ba4c73c6390e2baa36881"
+    },
+    {
+      "complete_source_tree": false,
+      "excluded_source_paths": [
+        "host-clean/scripts/cargo_boundary/cli.py",
+        "host-clean/scripts/cargo_boundary/schedule.py",
+        "host-clean/scripts/go_boundary/install.py",
+        "host-clean/scripts/go_boundary/launchagent.py",
+        "host-clean/scripts/host_clean.py",
+        "host-clean/scripts/test_cargo_gc.py",
+        "host-clean/scripts/test_go_boundary.py",
+        "host-clean/scripts/test_host.py"
+      ],
+      "execution_enabled": false,
+      "package": "host-clean",
+      "path": "catalog/source-snapshots/infra-skills/83e3275635dfbd80e90b6a5a8be01e91f468c4d2/host-clean",
+      "proof": {
+        "algorithm": "sha256-tree-v1",
+        "digest": "135e3c81f354ea5b096d4286ea237c2e687072a337737ad73ded6fd55cd53326",
+        "file_count": 57,
+        "size": 908429
+      },
+      "revision": "83e3275635dfbd80e90b6a5a8be01e91f468c4d2"
+    }
+  ],
+  "proof_file_count": 171,
+  "proof_scope": {
+    "exclude": [
+      "catalog/release.json"
+    ],
+    "root": "platform"
+  },
+  "proof_size": 1853839,
+  "provenance": "catalog/provenance.json",
+  "schema": "platform-release-envelope-v1",
+  "version": "2026-12-16-production.1"
+}

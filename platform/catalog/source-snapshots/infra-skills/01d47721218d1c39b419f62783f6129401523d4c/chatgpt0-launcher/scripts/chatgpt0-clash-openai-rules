@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Patch ClashX active config so OpenAI / ChatGPT domains route to the cc0 fingerprint SOCKS
+# (127.0.0.1:CC0_SOCKS5 port) instead of the subscription's generic Proxy group.
+#
+# Usage:
+#   chatgpt0-clash-openai-rules              # patch selectConfigName from ClashX prefs
+#   chatgpt0-clash-openai-rules --reload    # patch + reload via Clash REST API
+#
+# Re-run after subscription refresh overwrites ~/.config/clash/*.yaml.
+
+set -euo pipefail
+
+[[ -f "${HOME}/.config/cc0/env" ]] && . "${HOME}/.config/cc0/env"
+
+CC0_SOCKS5="${CC0_SOCKS5:-127.0.0.1:1114}"
+PROXY_NAME="${CHATGPT0_CLASH_PROXY_NAME:-cc0-fingerprint-oh3}"
+CLASH_DIR="${CHATGPT0_CLASH_DIR:-${HOME}/.config/clash}"
+RELOAD=0
+CONFIG_NAME=""
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	--reload) RELOAD=1; shift ;;
+	--config) CONFIG_NAME="${2:?}"; shift 2 ;;
+	-h | --help)
+		sed -n '1,12p' "$0"
+		exit 0
+		;;
+	*) echo "chatgpt0-clash-openai-rules: unknown arg: $1" >&2; exit 2 ;;
+	esac
+done
+
+_socks_host="${CC0_SOCKS5%:*}"
+_socks_port="${CC0_SOCKS5##*:}"
+if [[ "$_socks_host" == "$CC0_SOCKS5" || -z "$_socks_port" ]]; then
+	echo "chatgpt0-clash-openai-rules: CC0_SOCKS5 must be host:port (got: ${CC0_SOCKS5})" >&2
+	exit 1
+fi
+
+if [[ -z "$CONFIG_NAME" ]]; then
+	if command -v defaults >/dev/null 2>&1; then
+		CONFIG_NAME="$(defaults read com.west2online.ClashX selectConfigName 2>/dev/null || true)"
+	fi
+fi
+if [[ -z "$CONFIG_NAME" ]]; then
+	echo "chatgpt0-clash-openai-rules: set --config <name> or select a config in ClashX first." >&2
+	exit 1
+fi
+
+CONFIG_PATH="${CLASH_DIR}/${CONFIG_NAME}.yaml"
+[[ -f "$CONFIG_PATH" ]] || CONFIG_PATH="${CLASH_DIR}/${CONFIG_NAME}"
+[[ -f "$CONFIG_PATH" ]] || {
+	echo "chatgpt0-clash-openai-rules: config not found: ${CONFIG_PATH}" >&2
+	exit 1
+}
+
+if ! command -v nc >/dev/null 2>&1 || ! nc -z -w 2 "$_socks_host" "$_socks_port" 2>/dev/null; then
+	echo "chatgpt0-clash-openai-rules: fingerprint SOCKS not reachable at ${CC0_SOCKS5}" >&2
+	exit 1
+fi
+
+python3 - "$CONFIG_PATH" "$PROXY_NAME" "$_socks_host" "$_socks_port" <<'PY'
+import os, re, sys, tempfile
+from pathlib import Path
+
+path = Path(sys.argv[1])
+proxy_name, host, port = sys.argv[2], sys.argv[3], sys.argv[4]
+text = path.read_text(encoding="utf-8")
+
+proxy_block = f"""  - 
+    name: {proxy_name}
+    type: socks5
+    server: {host}
+    port: {port}
+    udp: true
+"""
+
+if proxy_name not in text:
+    if "proxy-groups:" not in text:
+        print(f"chatgpt0-clash-openai-rules: no proxy-groups: in {path}", file=sys.stderr)
+        sys.exit(1)
+    text = text.replace("proxy-groups:", proxy_block + "proxy-groups:", 1)
+    print(f"added proxy {proxy_name} -> socks5://{host}:{port}")
+else:
+    new_text, n = re.subn(
+        rf"(name: {re.escape(proxy_name)}\n(?:    .*\n)*?    port: )\d+",
+        rf"\g<1>{port}",
+        text,
+        count=1,
+    )
+    if n:
+        text = new_text
+        print(f"updated proxy {proxy_name} port -> {port}")
+    else:
+        print(f"proxy {proxy_name} already present (port unchanged)")
+
+rules = [
+    ("chatgpt.com", f"DOMAIN-SUFFIX,chatgpt.com,{proxy_name}"),
+    ("openai.com", f"DOMAIN-SUFFIX,openai.com,{proxy_name}"),
+    ("oaistatic.com", f"DOMAIN-SUFFIX,oaistatic.com,{proxy_name}"),
+    ("oaiusercontent.com", f"DOMAIN-SUFFIX,oaiusercontent.com,{proxy_name}"),
+]
+for label, new_line in rules:
+    patched = False
+    for old_proxy in ("Proxy", proxy_name):
+        old_line = f"DOMAIN-SUFFIX,{label},{old_proxy}"
+        if old_line in text and old_line != new_line:
+            text = text.replace(old_line, new_line, 1)
+            print(f"rule {label} -> {proxy_name}")
+            patched = True
+            break
+    if not patched and new_line.split(",", 2)[-1] in text:
+        print(f"rule {label} already -> {proxy_name}")
+
+fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".yaml")
+os.close(fd)
+Path(tmp).write_text(text, encoding="utf-8")
+os.replace(tmp, path)
+print(f"patched {path}")
+PY
+
+if [[ "$RELOAD" -eq 1 ]]; then
+	_api_port="$(defaults read com.west2online.ClashX apiPort 2>/dev/null || echo 49730)"
+	_secret="$(defaults read com.west2online.ClashX api-secret 2>/dev/null || true)"
+	_hdr=()
+	[[ -n "$_secret" ]] && _hdr=(-H "Authorization: Bearer ${_secret}")
+	if curl -fsS "${_hdr[@]}" -X PUT -H "Content-Type: application/json" \
+		-d "{\"path\":\"${CONFIG_PATH}\"}" \
+		"http://127.0.0.1:${_api_port}/configs" >/dev/null; then
+		echo "chatgpt0-clash-openai-rules: reloaded ClashX (${CONFIG_NAME})"
+	else
+		echo "chatgpt0-clash-openai-rules: patch OK; reload ClashX manually (Config -> Reload)" >&2
+		exit 1
+	fi
+fi

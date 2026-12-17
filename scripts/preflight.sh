@@ -258,6 +258,8 @@ parallel_enabled() {
 }
 
 check whitespace git diff --check
+# Cheap, deterministic release verification: no source checkout, rebuild or network.
+check platform-content python3 -I -B scripts/check-platform-content.py --self-contained --platform platform
 
 if [[ "$run_frontend" -eq 1 && "$run_backend" -eq 1 ]] && parallel_enabled; then
   log_dir="$(mktemp -d "${TMPDIR:-/tmp}/cc-switch-preflight-XXXXXX")"

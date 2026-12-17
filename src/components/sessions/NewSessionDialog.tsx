@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { FolderOpen } from "lucide-react";
 import type { SessionMeta } from "@/types";
@@ -82,23 +82,42 @@ export function NewSessionDialog({
   const [isGitRepo, setIsGitRepo] = useState<boolean | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
+  const initialized = useRef(false);
+  const projectDirDirty = useRef(false);
   useEffect(() => {
     if (!open) {
+      initialized.current = false;
+      projectDirDirty.current = false;
       return;
     }
-    setProviderId(defaultNewSessionProvider(providerFilter, selectedSession));
-    setProjectDir(
-      defaultNewSessionProjectDir(
-        selectedSession,
-        sessions,
-        projectIdentityOptions,
-      ),
+    const defaultDir = defaultNewSessionProjectDir(
+      selectedSession,
+      sessions,
+      projectIdentityOptions,
     );
-    setWorkspaceChoice(MAIN_WORKSPACE);
-    setCustomSlug("");
-    setIsGitRepo(null);
-    setWorkspaceError(null);
-  }, [open, projectIdentityOptions, providerFilter, selectedSession, sessions]);
+    if (!initialized.current) {
+      initialized.current = true;
+      setProviderId(defaultNewSessionProvider(providerFilter, selectedSession));
+      setProjectDir(defaultDir);
+      setWorkspaceChoice(MAIN_WORKSPACE);
+      setCustomSlug("");
+      setIsGitRepo(null);
+      setWorkspaceError(null);
+      return;
+    }
+    // If sessions arrived after opening and the user has not edited the path,
+    // populate the default project directory without overwriting user edits.
+    if (!projectDirDirty.current && !projectDir.trim() && defaultDir) {
+      setProjectDir(defaultDir);
+    }
+  }, [
+    open,
+    projectDir,
+    projectIdentityOptions,
+    providerFilter,
+    selectedSession,
+    sessions,
+  ]);
 
   useEffect(() => {
     if (!open || !projectDir.trim()) {
@@ -237,6 +256,7 @@ export function NewSessionDialog({
                 value={matchingKnownProject?.dir ?? "__custom__"}
                 onValueChange={(value) => {
                   if (value !== "__custom__") {
+                    projectDirDirty.current = true;
                     setProjectDir(value);
                     setWorkspaceChoice(MAIN_WORKSPACE);
                     setCustomSlug("");
@@ -267,7 +287,10 @@ export function NewSessionDialog({
               <Input
                 id="new-session-project"
                 value={projectDir}
-                onChange={(event) => setProjectDir(event.target.value)}
+                onChange={(event) => {
+                  projectDirDirty.current = true;
+                  setProjectDir(event.target.value);
+                }}
                 placeholder="/Users/you/Codes/repo"
               />
               <Button
@@ -283,6 +306,7 @@ export function NewSessionDialog({
                     .pickDirectory(projectDir || undefined)
                     .then((selected) => {
                       if (selected) {
+                        projectDirDirty.current = true;
                         setProjectDir(selected);
                         setWorkspaceChoice(MAIN_WORKSPACE);
                         setCustomSlug("");
