@@ -1578,7 +1578,9 @@
       "git_busy": "Git işlemi veya korunan dal",
       "unknown": "Etkinlik doğrulanamadı",
       "unmerged": "Birleştirme doğrulanamadı",
-      "confirm": "Temizliği onayla"
+      "confirm": "Temizliği onayla",
+      "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
+      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."
     },
     "searchPlaceholder": "Başlıkları, klasörleri, ilk/son mesajları veya oturum kimliklerini arayın",
     "searchPlaceholderContent": "Başlıkları, klasörleri, mesaj metnini veya oturum kimliklerini arayın",
@@ -3973,7 +3975,6 @@
         "xj-review": "Run the checks, then review until the change is ready to merge.",
         "upstream-merge": "Align with an upstream repository while preserving fork history and core invariants.",
         "spec-pack": "Refine ideas through Socratic questioning into a layered spec pack ready for implementation.",
-        "host-clean": "Isolate and safely recycle stale Go / Cargo build caches by age.",
         "clash-overlay": "Deterministically merge a Clash subscription with custom local routing rules.",
         "secrets-bundle": "Encrypt, archive, and restore secrets and configs across machines.",
         "egress-launcher": "Launch CLI or desktop apps pinned to a fixed proxy egress and verify the exit IP.",

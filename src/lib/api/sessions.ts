@@ -78,6 +78,19 @@ export interface RemoveStaleRegisteredWtsResult {
   failed: Array<{ path: string; error: string }>;
 }
 
+export interface BuildCacheScanReport {
+  cacheRoot: string;
+  days: number;
+  staleEntries: number;
+  reclaimableBytes: number;
+}
+
+export interface BuildCachePruneReport {
+  removedEntries: number;
+  reclaimedBytes: number;
+  errors: string[];
+}
+
 /** get_session_block_content 的返回：按字符分页取工具输出 / 参数 / 思考 / diff 全文 */
 export interface BlockContent {
   text: string;
@@ -168,6 +181,14 @@ export const sessionsApi = {
 
   async pruneSessionStorage(): Promise<number> {
     return await invoke("prune_session_storage");
+  },
+
+  async scanStaleBuildCaches(days?: number): Promise<BuildCacheScanReport> {
+    return await invoke("scan_stale_build_caches", { days });
+  },
+
+  async pruneStaleBuildCaches(days?: number): Promise<BuildCachePruneReport> {
+    return await invoke("prune_stale_build_caches", { days });
   },
 
   async classifyStaleRegisteredWtsWorktrees(): Promise<ClassifyStaleRegisteredWtsResult> {

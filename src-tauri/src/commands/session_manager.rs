@@ -396,6 +396,28 @@ pub async fn prune_session_storage() -> Result<u32, String> {
 }
 
 #[tauri::command]
+pub async fn scan_stale_build_caches(
+    days: Option<u32>,
+) -> Result<session_manager::build_cache::BuildCacheScanReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        session_manager::build_cache::scan_stale_build_caches(days)
+    })
+    .await
+    .map_err(|e| format!("Failed to scan build caches: {e}"))?
+}
+
+#[tauri::command]
+pub async fn prune_stale_build_caches(
+    days: Option<u32>,
+) -> Result<session_manager::build_cache::BuildCachePruneReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        session_manager::build_cache::prune_stale_build_caches(days)
+    })
+    .await
+    .map_err(|e| format!("Failed to prune build caches: {e}"))?
+}
+
+#[tauri::command]
 pub async fn classify_stale_registered_wts_worktrees(
 ) -> Result<session_manager::wts::ClassifyStaleRegisteredWtsResult, String> {
     tauri::async_runtime::spawn_blocking(|| {

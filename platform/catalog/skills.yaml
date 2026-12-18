@@ -15,11 +15,6 @@ skills:
     source:
       kind: self
       path: git-worktree-submodule
-  - name: host-clean
-    recommended: false
-    source:
-      kind: self
-      path: host-clean
   - name: lightsail-socks
     recommended: false
     source:

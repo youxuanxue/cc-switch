@@ -37,16 +37,6 @@
         }
       },
       {
-        "name": "host-clean",
-        "path": "catalog/host-clean",
-        "proof": {
-          "algorithm": "sha256-tree-v1",
-          "digest": "9a630ea221091e95b7c2bae813993b89daf322a9bbaa6109443723b2726314d0",
-          "file_count": 2,
-          "size": 9438
-        }
-      },
-      {
         "name": "lightsail-socks",
         "path": "catalog/lightsail-socks",
         "proof": {
@@ -97,11 +87,11 @@
         }
       }
     ],
-    "sha256": "82460c52dda4e8d01eae18c9002f1734b4383476a46729a8bddea57d14d3033e",
-    "size": 942,
-    "skill_count": 9
+    "sha256": "6f32fdbb41fd89a250bf3a911d601481918a9d3823fbbfa49815dd0fe8b06c2b",
+    "size": 846,
+    "skill_count": 8
   },
-  "digest": "4496e560a0c3c626e151ee53facbb9e758a8f746fee230ecb6ea08da45179a4c",
+  "digest": "c0a924be3a399416af95352dd8cf93d3b408bc4afad98cac1d2bdcef4d74ed33",
   "digest_algorithm": "sha256-tree-v1",
   "exclusions": "catalog/exclusions.json",
   "execution_enabled": false,
@@ -110,22 +100,22 @@
     "path": "governance",
     "proof": {
       "algorithm": "sha256-tree-v1",
-      "digest": "550ee486c83464160c3477e1d1354d9440683dcdab610ca78213eabe3891b987",
+      "digest": "96943188525894544e37ad9c778b1b612001665f2a24a4c7615af4801f53a2c7",
       "file_count": 14,
       "size": 74421
     },
-    "version": "2026-12-18-production.3"
+    "version": "2026-12-18-production.4"
   },
   "infra_source_snapshots": [],
-  "proof_file_count": 55,
+  "proof_file_count": 53,
   "proof_scope": {
     "exclude": [
       "catalog/release.json"
     ],
     "root": "platform"
   },
-  "proof_size": 283473,
+  "proof_size": 272950,
   "provenance": "catalog/provenance.json",
   "schema": "platform-release-envelope-v1",
-  "version": "2026-12-18-production.3"
+  "version": "2026-12-18-production.4"
 }

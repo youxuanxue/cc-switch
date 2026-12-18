@@ -1665,7 +1665,9 @@
       "git_busy": "Git 操作中或分支受保護",
       "unknown": "無法確認使用狀態",
       "unmerged": "尚未確認合併",
-      "confirm": "確認清理"
+      "confirm": "確認清理",
+      "buildCaches": "過期建置快取（Go / Cargo，超過 {{days}} 天，可回收 {{size}}）",
+      "buildCachesSummary": "已回收 Go / Cargo 建置快取 {{size}}。"
     },
     "searchPlaceholder": "搜尋標題、目錄、首末訊息或工作階段 ID",
     "searchPlaceholderContent": "搜尋標題、目錄、訊息內文或工作階段 ID",
@@ -4049,7 +4051,6 @@
         "xj-review": "合入前先過檢查，再審到可以合。",
         "upstream-merge": "標準化對齊外部上游倉庫，保留 fork 歷史與核心不變量。",
         "spec-pack": "透過蘇格拉底式追問，把想法整理成可直接開發的分層 spec 包。",
-        "host-clean": "隔離並按天安全回收 Go / Cargo 建置快取目錄。",
         "clash-overlay": "將 Clash 訂閱與本機自訂分流規則做確定性合併。",
         "secrets-bundle": "加密打包與還原跨機金鑰與設定。",
         "egress-launcher": "強制 CLI 或桌面應用經固定代理出口啟動並驗證出口 IP。",

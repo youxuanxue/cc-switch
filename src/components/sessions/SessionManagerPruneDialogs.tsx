@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import type { SessionMeta } from "@/types";
 import {
   sessionsApi,
+  type BuildCacheScanReport,
   type ClassifyStaleRegisteredWtsResult,
 } from "@/lib/api/sessions";
 import type { useSessionPrune } from "./useSessionPrune";
@@ -26,6 +27,20 @@ import {
   summarizeCleanupCandidates,
   type SessionCleanupMode,
 } from "./sessionCapabilities";
+
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return idx === 0
+    ? `${Math.round(value)} B`
+    : `${value.toFixed(1)} ${units[idx]}`;
+}
 
 function parseDaysInput(value: string): number | null {
   const trimmed = value.trim();
@@ -58,6 +73,9 @@ export function SessionManagerPruneDialogs({
   const [directories, setDirectories] = useState(true);
   const [branches, setBranches] = useState(true);
   const [storage, setStorage] = useState(true);
+  const [includeBuildCaches, setIncludeBuildCaches] = useState(false);
+  const [buildCacheScan, setBuildCacheScan] =
+    useState<BuildCacheScanReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
   const [report, setReport] =
@@ -221,7 +239,36 @@ export function SessionManagerPruneDialogs({
     [candidateSummary.candidates, liveKeys],
   );
   const isProbingLive = verified !== candidateSummary.candidates;
+  const buildCacheDays =
+    mode === "stale" ? (normalizedDays ?? initialDays) : initialDays;
+
+  useEffect(() => {
+    if (selected || report || busy) {
+      return;
+    }
+    let cancelled = false;
+    void sessionsApi
+      .scanStaleBuildCaches(buildCacheDays)
+      .then((scan) => {
+        if (!cancelled) {
+          setBuildCacheScan(scan);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setBuildCacheScan(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected, report, busy, buildCacheDays]);
+
   const cleanStorage = !selected && storage;
+  const cleanBuildCaches =
+    !selected &&
+    includeBuildCaches &&
+    (buildCacheScan?.reclaimableBytes ?? 0) > 0;
   const count = directories ? removable.length : 0;
   const canConfirm =
     plan &&
@@ -230,7 +277,10 @@ export function SessionManagerPruneDialogs({
     !isProbingLive &&
     !liveProbeError &&
     (mode === "inactive" || normalizedDays !== null) &&
-    ((includeSessions && targets.length > 0) || count > 0 || cleanStorage);
+    ((includeSessions && targets.length > 0) ||
+      count > 0 ||
+      cleanStorage ||
+      cleanBuildCaches);
   const close = () => {
     if (!busy) prune.setStaleCleanupOpen(false);
   };
@@ -247,6 +297,7 @@ export function SessionManagerPruneDialogs({
       cleanStorage,
       setProgress,
       onDeleted,
+      cleanBuildCaches ? buildCacheDays : null,
     );
     setReport(result);
     setBusy(false);
@@ -284,6 +335,13 @@ export function SessionManagerPruneDialogs({
                   "已删除 {{sessions}} 个会话、{{removed}} 个工作目录、{{branchesRemoved}} 个本地分支，清理 {{storage}} 项缓存。",
                 ...report,
               })}
+              {report.buildCacheReclaimedBytes > 0 && (
+                <p className="text-muted-foreground">
+                  {t("sessionManager.cleanup.buildCachesSummary", {
+                    size: formatBytes(report.buildCacheReclaimedBytes),
+                  })}
+                </p>
+              )}
               {report.errors.map((err, i) => (
                 <p role="alert" className="break-all text-destructive" key={i}>
                   {err}
@@ -388,14 +446,35 @@ export function SessionManagerPruneDialogs({
                 </>
               )}
               {!selected && (
-                <label className="flex gap-2">
-                  <input
-                    type="checkbox"
-                    checked={storage}
-                    onChange={(e) => setStorage(e.target.checked)}
-                  />
-                  {t("sessionManager.cleanup.cache", "空目录和失效缓存")}
-                </label>
+                <>
+                  <label className="flex gap-2">
+                    <input
+                      type="checkbox"
+                      checked={storage}
+                      onChange={(e) => setStorage(e.target.checked)}
+                    />
+                    {t("sessionManager.cleanup.cache", "空目录和失效缓存")}
+                  </label>
+                  {buildCacheScan && (
+                    <label className="flex gap-2">
+                      <input
+                        type="checkbox"
+                        checked={
+                          includeBuildCaches &&
+                          buildCacheScan.reclaimableBytes > 0
+                        }
+                        disabled={buildCacheScan.reclaimableBytes === 0}
+                        onChange={(e) =>
+                          setIncludeBuildCaches(e.target.checked)
+                        }
+                      />
+                      {t("sessionManager.cleanup.buildCaches", {
+                        days: buildCacheScan.days,
+                        size: formatBytes(buildCacheScan.reclaimableBytes),
+                      })}
+                    </label>
+                  )}
+                </>
               )}
               <label className="flex gap-2">
                 <input

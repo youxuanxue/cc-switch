@@ -1721,17 +1721,17 @@ mod tests {
     fn verifies_committed_real_platform_content() {
         let root = real_platform();
         let report = verify(&root, &envelope_path(&root)).unwrap();
-        assert_eq!(report.version, "2026-12-18-production.3");
+        assert_eq!(report.version, "2026-12-18-production.4");
         assert_eq!(
             report.digest,
-            "4496e560a0c3c626e151ee53facbb9e758a8f746fee230ecb6ea08da45179a4c"
+            "c0a924be3a399416af95352dd8cf93d3b408bc4afad98cac1d2bdcef4d74ed33"
         );
-        assert_eq!(report.self_packages, 9);
+        assert_eq!(report.self_packages, 8);
         assert_eq!(report.git_packages, 0);
         assert_eq!(report.not_offline_verified, 0);
         assert_eq!(report.external_packages_not_read, 0);
         assert_eq!(report.infra_source_snapshots, 0);
-        assert_eq!(report.provenance_files_checked, 49);
+        assert_eq!(report.provenance_files_checked, 47);
         assert!(!report.git_packages_verified);
         assert_eq!(report.license_conclusion, "NOASSERTION");
         assert_eq!(report.distribution_clearance, "not_granted");
@@ -1965,7 +1965,7 @@ mod tests {
             ("--Users-alice-Codes--", "private_home_path_present"),
             ("alice@corp.com", "private_email_present"),
         ];
-        let target_rel = "catalog/host-clean/scripts/host_clean.py";
+        let target_rel = "catalog/clash-overlay/scripts/merge_clash_config.py";
         for (payload, expected_code) in cases {
             let fixture = RealFixture::new();
             let target_path = fixture.root.join(target_rel);
