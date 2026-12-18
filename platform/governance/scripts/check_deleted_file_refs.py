@@ -5,7 +5,7 @@ Trigger: a commit/diff deletes file X, but build-config or doc frontmatter still
 references X by path. preflight passes locally won't catch this — the wheel
 builder / package manager will at CI / install time.
 
-Rationale: see dev-rules/global/CLAUDE.md §5 hardening principle.
+Rationale: mechanical preflight hardening for consumer projects.
 """
 from __future__ import annotations
 

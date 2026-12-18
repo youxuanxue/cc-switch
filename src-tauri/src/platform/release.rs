@@ -1719,14 +1719,14 @@ mod tests {
         assert_eq!(report.version, "2026-12-17-production.2");
         assert_eq!(
             report.digest,
-            "79e56856e1b9087ac34f6c4a77bdbf7d1b4ae0a8725bcfbca2c99d1e52ad88b3"
+            "fa26676fa86bb69600a07a958515f907c7da5b26d46bb80ab53649fa9ff0a580"
         );
         assert_eq!(report.self_packages, 9);
         assert_eq!(report.git_packages, 0);
         assert_eq!(report.not_offline_verified, 0);
         assert_eq!(report.external_packages_not_read, 0);
         assert_eq!(report.infra_source_snapshots, 0);
-        assert_eq!(report.provenance_files_checked, 50);
+        assert_eq!(report.provenance_files_checked, 49);
         assert!(!report.git_packages_verified);
         assert_eq!(report.license_conclusion, "NOASSERTION");
         assert_eq!(report.distribution_clearance, "not_granted");

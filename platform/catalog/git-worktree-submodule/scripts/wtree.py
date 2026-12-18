@@ -26,49 +26,6 @@ class WtreeError(RuntimeError):
     pass
 
 
-def _host_clean_script() -> Path | None:
-    """Prefer installed host-clean; fall back to sibling Codes/infra-skills checkout."""
-    candidates = [
-        Path.home() / ".agents" / "skills" / "host-clean" / "scripts" / "host_clean.py",
-        Path.home() / "Codes" / "infra-skills" / "host-clean" / "scripts" / "host_clean.py",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
-
-
-def cargo_reclaim_before_remove(paths: list[Path]) -> None:
-    """Best-effort pre-delete Cargo Bound reclaim while worktree paths still exist.
-
-    host-clean owns DevCache lifecycle; failures here must not block Git removal
-    when cargo is unavailable, but incomplete reclaim is surfaced via stderr.
-    """
-    script = _host_clean_script()
-    if script is None or not paths:
-        return
-    cmd = [
-        sys.executable,
-        str(script),
-        "cargo",
-        "reclaim-paths",
-        "--before",
-        "--json",
-        *[str(path) for path in paths],
-    ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    except OSError as exc:
-        print(f"wtree: cargo reclaim-before skipped: {exc}", file=sys.stderr)
-        return
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        print(
-            f"wtree: cargo reclaim-before incomplete (continuing remove): {detail}",
-            file=sys.stderr,
-        )
-
-
 @dataclass
 class Worktree:
     path: Path
@@ -1172,7 +1129,6 @@ def _remove_worktree_locked(
     paths = submodule_paths(target)
     for submodule_path in paths:
         remove_submodule_before_super_remove(ctx, target, submodule_path, force)
-    cargo_reclaim_before_remove([target])
     command = ["worktree", "remove"]
     if force:
         command.append("--force")

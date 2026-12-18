@@ -21,8 +21,7 @@ def import_module(name: str, path: Path):
     return module
 
 
-def run_checker(checker: Path, platform: Path, args: argparse.Namespace,
-                cwd: Path, expected: int = 0, offline: bool = False,
+def run_checker(checker: Path, platform: Path, cwd: Path, expected: int = 0,
                 explicit: bool = True) -> subprocess.CompletedProcess:
     cwd.mkdir(parents=True, exist_ok=True)
     home = cwd / "home"
@@ -35,19 +34,15 @@ def run_checker(checker: Path, platform: Path, args: argparse.Namespace,
                 "ALL_PROXY": "http://127.0.0.1:9", "NO_PROXY": ""})
     command = [sys.executable, "-I", "-B", str(checker), "--platform", str(platform)]
     blocked_marker = cwd / "blocked-tool-invoked"
-    if offline:
-        blocked = cwd / "blocked-bin"
-        blocked.mkdir(exist_ok=True)
-        for tool in ("git", "curl", "wget"):
-            path = blocked / tool
-            path.write_text(f"#!/bin/sh\ntouch '{blocked_marker}'\nexit 97\n", encoding="utf-8")
-            path.chmod(0o755)
-        env["PATH"] = str(blocked) + os.pathsep + os.environ.get("PATH", "")
-        if explicit:
-            command.append("--self-contained")
-    else:
-        command.extend(["--builder", str(args.builder), "--skills", str(args.skills),
-                        "--rules", str(args.rules), "--infra", str(args.infra)])
+    blocked = cwd / "blocked-bin"
+    blocked.mkdir(exist_ok=True)
+    for tool in ("git", "curl", "wget"):
+        path = blocked / tool
+        path.write_text(f"#!/bin/sh\ntouch '{blocked_marker}'\nexit 97\n", encoding="utf-8")
+        path.chmod(0o755)
+    env["PATH"] = str(blocked) + os.pathsep + os.environ.get("PATH", "")
+    if explicit:
+        command.append("--self-contained")
     result = subprocess.run(command, cwd=cwd, env=env, capture_output=True,
                             timeout=300, check=False)
     if result.returncode != expected:
@@ -68,101 +63,25 @@ def main() -> int:
     parser.add_argument("--platform", type=Path, default=Path("platform"))
     parser.add_argument("--self-contained", action="store_true",
                         help="test the committed release without any authoring checkout")
-    parser.add_argument("--skills", type=Path)
-    parser.add_argument("--rules", type=Path)
-    parser.add_argument("--infra", type=Path)
     parser.add_argument("--builder", type=Path,
                         default=Path(__file__).with_name("build-platform-release.py"))
     parser.add_argument("--checker", type=Path,
                         default=Path(__file__).with_name("check-platform-content.py"))
     args = parser.parse_args()
-    supplied = [args.skills, args.rules, args.infra]
-    if args.self_contained and any(supplied):
-        raise RuntimeError("--self-contained cannot be combined with source checkouts")
-    if any(supplied) and not all(supplied):
-        raise RuntimeError("--skills, --rules and --infra must be supplied together")
-    rebuild = all(supplied) and not args.self_contained
     args.builder = args.builder.resolve(strict=True)
     args.checker = args.checker.resolve(strict=True)
-    if rebuild:
-        for key in ("skills", "rules", "infra"):
-            setattr(args, key, getattr(args, key).resolve(strict=True))
-    else:
-        args.platform = args.platform.resolve(strict=True)
+    args.platform = args.platform.resolve(strict=True)
     checker_module = import_module("platform_release_checker", args.checker)
     builder_module = import_module("platform_release_builder", args.builder)
     checks: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="platform-content-test-") as temp:
         lab = Path(temp)
-        env = dict(os.environ)
-        env.update({"HOME": str(lab / "builder-home"), "GIT_CONFIG_GLOBAL": os.devnull,
-                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
-                    "GIT_ALLOW_PROTOCOL": "", "PYTHONDONTWRITEBYTECODE": "1"})
-        (lab / "builder-home").mkdir()
-
-        def run_builder(output: Path) -> subprocess.CompletedProcess:
-            return subprocess.run([
-                sys.executable, "-I", "-B", str(args.builder),
-                "--skills", str(args.skills), "--rules", str(args.rules),
-                "--infra", str(args.infra), "--output", str(output),
-            ], cwd=lab, env=env, capture_output=True, timeout=300, check=False)
-
-        if rebuild:
-            baseline = lab / "baseline" / "platform"
-            built = run_builder(baseline)
-            if built.returncode:
-                raise RuntimeError(built.stderr.decode(errors="replace"))
-            build_report = json.loads(built.stdout)
-            assert build_report["catalog_skills"] == 40
-            assert build_report["self_packages"] == 4
-            assert build_report["infra_source_snapshots"] == 8
-            assert build_report["external_packages_not_read"] == 28
-            assert build_report["git_packages_verified"] is False
-            assert not list((lab / "builder-home").iterdir())
-            checks.append("isolated-build")
-
-            # Exercise the complete builder against a final-component symlink.
-            # The external target and its sentinel must survive byte-for-byte.
-            symlink_case = lab / "real-build-final-symlink"
-            symlink_target = symlink_case / "target"
-            symlink_target.mkdir(parents=True)
-            sentinel = symlink_target / "sentinel"
-            sentinel.write_bytes(b"do-not-touch\n")
-            symlink_output = symlink_case / "platform"
-            symlink_output.symlink_to(symlink_target, target_is_directory=True)
-            rejected = run_builder(symlink_output)
-            assert rejected.returncode == 1
-            assert "output platform must not be a symlink" in rejected.stderr.decode(errors="replace")
-            assert symlink_output.is_symlink() and sentinel.read_bytes() == b"do-not-touch\n"
-            assert list(symlink_target.iterdir()) == [sentinel]
-            checks.append("real-build-final-symlink-rejected")
-
-            # A successful rebuild replaces the complete output, not just the
-            # generated subdirectories. Compare all bytes and exact modes.
-            expected_baseline = checker_module.inventory(baseline)
-            (baseline / "stale-top-level").write_bytes(b"stale\n")
-            stale_excluded = baseline / "catalog/source-snapshots/gemini0-launcher/stale"
-            stale_excluded.parent.mkdir(parents=True)
-            stale_excluded.write_bytes(b"excluded\n")
-            rebuilt = run_builder(baseline)
-            if rebuilt.returncode:
-                raise RuntimeError(rebuilt.stderr.decode(errors="replace"))
-            assert checker_module.inventory(baseline) == expected_baseline
-            checks.append("real-build-replaces-stale-excluded-and-top-level-files")
-
-            positive = run_checker(args.checker, baseline, args, lab / "positive-rebuild")
-            report = json.loads(positive.stdout)
-            assert report["mode"] == "rebuild"
-            assert report["rebuilt_and_compared"] is True
-            assert report["file_count"] == build_report["file_count"]
-            checks.append("real-rebuild-and-compare")
-        else:
-            baseline = args.platform
+        baseline = args.platform
 
         # Explicit offline mode has no source checkout arguments. Git and common
         # network tools are replaced by fail-and-record stubs, and HOME is empty.
-        positive = run_checker(args.checker, baseline, args, lab / "positive-offline", offline=True)
+        positive = run_checker(args.checker, baseline, lab / "positive-offline")
         report = json.loads(positive.stdout)
         assert report["mode"] == "self-contained"
         assert report["rebuilt_and_compared"] is False
@@ -170,20 +89,10 @@ def main() -> int:
         assert report["network_access_required"] is False
         assert report["file_count"] > 0 and report["provenance_files_checked"] > 0
         checks.append("self-contained-no-checkouts-network-or-home")
-        if not rebuild:
-            implicit = run_checker(args.checker, baseline, args, lab / "positive-default-offline",
-                                   offline=True, explicit=False)
-            assert json.loads(implicit.stdout)["mode"] == "self-contained"
-            checks.append("no-source-arguments-default-to-self-contained")
-
-        if rebuild:
-            # No authoring clone path may leak into the portable release.
-            for source in (args.skills, args.rules, args.infra):
-                needle = str(source).encode()
-                for path in baseline.rglob("*"):
-                    if path.is_file():
-                        assert needle not in path.read_bytes(), f"local source path leaked in {path}"
-            checks.append("runtime-source-path-independence")
+        implicit = run_checker(args.checker, baseline, lab / "positive-default-offline",
+                               explicit=False)
+        assert json.loads(implicit.stdout)["mode"] == "self-contained"
+        checks.append("no-source-arguments-default-to-self-contained")
 
         # Cross-check the Python writer against the Rust Core golden vector.
         golden = lab / "golden"
@@ -215,15 +124,13 @@ def main() -> int:
             release["proof_size"] = release_proof["size"]
             write_json(path, release)
 
-        def reject(name: str, mutate, offline_reason: str, rebuild_reason: str = "content mismatch",
+        def reject(name: str, mutate, offline_reason: str, _rebuild_reason: str = "content mismatch",
                    offline_only: bool = False) -> None:
             case, target = fixture(name)
             mutate(target)
-            use_offline = not rebuild or offline_only
-            result = run_checker(args.checker, target, args, case, expected=1, offline=use_offline)
+            result = run_checker(args.checker, target, case, expected=1)
             stderr = result.stderr.decode(errors="replace")
-            reason = offline_reason if use_offline else rebuild_reason
-            assert reason in stderr, f"{name}: unexpected rejection: {stderr}"
+            assert offline_reason in stderr, f"{name}: unexpected rejection: {stderr}"
             checks.append(name)
 
         def one_byte(root: Path) -> None:
@@ -404,7 +311,7 @@ def main() -> int:
                    for r in provenance["source_repositories"])
         checks.append("notice-and-noassertion")
 
-    print(json.dumps({"status": "ok", "mode": "rebuild+self-contained" if rebuild else "self-contained",
+    print(json.dumps({"status": "ok", "mode": "self-contained",
                       "checks": checks, "check_count": len(checks)}, indent=2, sort_keys=True))
     return 0
 

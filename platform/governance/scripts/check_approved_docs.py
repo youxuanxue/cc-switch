@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Validate frontmatter of every docs/approved/*.md.
 
-Status-vocabulary invariants shared across all dev-rules consumer projects
-(Jobs minimalism + deterministic automated ops; see dev-rules/rules/product-dev.mdc §完成自检
-and rules/dev-rules-convention.mdc §approved-doc status vocabulary).
+Status-vocabulary invariants shared across CC Switch platform consumer projects
+(see rules/product-dev.mdc).
 
 Rules:
   R1. Frontmatter MUST exist (--- ... ---) at file head.
@@ -22,8 +21,7 @@ Rules:
       (otherwise the audit trail is broken).
 
 Out of scope (intentionally not enforced here):
-  - approved_by: pending — branch-specific check, lives in
-    dev-rules/templates/preflight.sh § 7 R5 (only blocks on main/master).
+  - approved_by: pending — branch-specific check (only blocks on main/master).
   - GATE numbering — project-specific extension; consumer projects can layer
     additional checks via their own scripts/preflight.sh wrapper.
 

@@ -167,19 +167,6 @@ def proof(files: dict[str, dict[str, object]], prefix: str = "",
             "file_count": len(selected), "size": sum(int(i["size"]) for _, i in selected)}
 
 
-def compare(expected: dict[str, dict[str, object]], actual: dict[str, dict[str, object]]) -> None:
-    missing = sorted(set(expected) - set(actual))
-    extra = sorted(set(actual) - set(expected))
-    require(not missing, "missing files: " + ", ".join(missing[:8]))
-    require(not extra, "unexpected files: " + ", ".join(extra[:8]))
-    for path in sorted(expected):
-        left, right = expected[path], actual[path]
-        require(left["mode"] == right["mode"],
-                f"mode mismatch: {path}: expected {left['mode']}, got {right['mode']}")
-        require(left["size"] == right["size"] and left["sha256"] == right["sha256"],
-                f"content mismatch: {path}")
-
-
 def exclusion_match(path: str, pattern: str) -> bool:
     return (fnmatch.fnmatchcase(path, pattern) or
             (pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:])))
@@ -672,69 +659,15 @@ def check_self_contained(platform: Path) -> dict[str, object]:
             "source_checkouts_required": False, "network_access_required": False}
 
 
-def check(platform: Path, builder: Path, skills: Path, rules: Path, infra: Path) -> dict[str, object]:
-    require(not platform.is_symlink(), "platform root must not be a symlink")
-    platform = platform.resolve(strict=True)
-    builder = builder.resolve(strict=True)
-    actual = inventory(platform)
-    exclusions = load_json(platform / "catalog/exclusions.json")
-    check_exclusions(platform, actual, exclusions)
-
-    with tempfile.TemporaryDirectory(prefix="platform-content-check-") as temp:
-        lab = Path(temp)
-        home = lab / "home"
-        home.mkdir()
-        rebuilt = lab / "rebuilt" / "platform"
-        env = dict(os.environ)
-        env.update({"HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1",
-                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
-                    "GIT_ALLOW_PROTOCOL": "", "PYTHONDONTWRITEBYTECODE": "1"})
-        result = subprocess.run([
-            sys.executable, "-I", "-B", str(builder),
-            "--skills", str(skills.resolve(strict=True)),
-            "--rules", str(rules.resolve(strict=True)),
-            "--infra", str(infra.resolve(strict=True)),
-            "--output", str(rebuilt),
-        ], cwd=lab, env=env, capture_output=True, timeout=300, check=False)
-        require(result.returncode == 0,
-                "real rebuild failed: " + result.stderr.decode(errors="replace"))
-        expected = inventory(rebuilt)
-        # Full bytes/modes are compared first, then the security metadata is
-        # parsed independently so provenance/exclusion regressions are explicit.
-        compare(expected, actual)
-        require(load_json(rebuilt / "catalog/provenance.json") ==
-                load_json(platform / "catalog/provenance.json"), "provenance rebuild mismatch")
-        require(load_json(rebuilt / "catalog/exclusions.json") == exclusions,
-                "exclusion rebuild mismatch")
-        require(not list(home.iterdir()), "checker/builder modified its isolated HOME")
-    report = verify_committed(platform, actual)
-    return {**report, "mode": "rebuild", "rebuilt_and_compared": True,
-            "source_checkouts_required": True, "network_access_required": False}
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", type=Path, default=Path("platform"))
-    parser.add_argument("--builder", type=Path,
-                        default=Path(__file__).with_name("build-platform-release.py"))
     parser.add_argument("--self-contained", action="store_true",
                         help="verify committed content and proofs without source checkouts or Git/network")
-    parser.add_argument("--skills", type=Path, help="agent-skills checkout; enables deep rebuild mode")
-    parser.add_argument("--rules", type=Path, help="dev-rules checkout; enables deep rebuild mode")
-    parser.add_argument("--infra", type=Path, help="infra-skills checkout; enables deep rebuild mode")
     args = parser.parse_args()
-    supplied = [args.skills, args.rules, args.infra]
     try:
-        if args.self_contained:
-            require(not any(supplied), "--self-contained cannot be combined with source checkouts")
-            report = check_self_contained(args.platform)
-        elif any(supplied):
-            require(all(supplied), "--skills, --rules and --infra must be supplied together")
-            report = check(args.platform, args.builder, args.skills, args.rules, args.infra)
-        else:
-            report = check_self_contained(args.platform)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, json.JSONDecodeError,
-            subprocess.SubprocessError) as error:
+        report = check_self_contained(args.platform)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
         print(f"platform-content-check: FAIL: {error}", file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2, sort_keys=True))

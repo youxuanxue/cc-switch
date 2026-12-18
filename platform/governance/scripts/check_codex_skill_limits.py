@@ -17,8 +17,7 @@ description authored for them silently breaks Codex reuse. This check makes that
 failure a visible gate. It does NOT rewrite descriptions (that's authoring work
 in the skill repo) — it reports which skills exceed the limit so they get fixed.
 
-Scope: every `.cursor/skills/*/SKILL.md` reachable from cwd (the symlink to
-agent-skills is followed transparently). Self-skips when no skills are found.
+Scope: every `.cursor/skills/*/SKILL.md` reachable from cwd. Self-skips when no skills are found.
 
 Usage:
   check_codex_skill_limits.py                 # scan ./.cursor/skills
@@ -29,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+import re
 import sys
 
 try:
@@ -37,13 +37,39 @@ except ImportError:  # pragma: no cover
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     from preflight_common import cli_fail
 
-# Reuse the exact frontmatter parser the generator uses (folded-scalar aware),
-# so "what we measure" matches "what Codex reads".
-try:
-    from gen_codex_agents import FRONTMATTER_RE, parse_frontmatter
-except ImportError:  # pragma: no cover
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-    from gen_codex_agents import FRONTMATTER_RE, parse_frontmatter
+FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
+
+
+def parse_frontmatter(text: str) -> dict[str, str]:
+    """Minimal YAML frontmatter parser supporting single-line and folded scalars."""
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        return {}
+    result: dict[str, str] = {}
+    lines = m.group(1).splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if ":" not in line or line.startswith((" ", "\t", "#")):
+            i += 1
+            continue
+        key, raw_val = line.split(":", 1)
+        key = key.strip()
+        val = raw_val.strip()
+        if val in (">", ">-", "|", "|-"):
+            folded = val.startswith(">")
+            block: list[str] = []
+            i += 1
+            while i < len(lines) and (lines[i].startswith((" ", "\t")) or not lines[i].strip()):
+                block.append(lines[i].strip())
+                i += 1
+            result[key] = (" ".join(p for p in block if p) if folded else "\n".join(block)).strip()
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        result[key] = val
+        i += 1
+    return result
 
 PREFIX = "check_codex_skill_limits"
 # Observed limit in Codex 0.122 (the runtime error message). Not in public docs;
@@ -55,7 +81,7 @@ def discover(root: pathlib.Path) -> list[pathlib.Path]:
     skills_dir = root / ".cursor" / "skills"
     if skills_dir.is_dir():
         return sorted(skills_dir.glob("*/SKILL.md"))
-    # Allow pointing --root straight at a skills collection (e.g. agent-skills).
+    # Allow pointing --root straight at a skills collection directory.
     return sorted(root.glob("*/SKILL.md"))
 
 

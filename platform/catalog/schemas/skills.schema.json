@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/youxuanxue/agent-skills/schemas/skills.schema.json",
-  "title": "agent-skills catalog",
+  "$id": "https://github.com/youxuanxue/cc-switch/platform/catalog/schemas/skills.schema.json",
+  "title": "cc-switch platform skills catalog",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "skills"],
