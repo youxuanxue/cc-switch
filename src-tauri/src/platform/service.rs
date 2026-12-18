@@ -87,7 +87,7 @@ pub enum OrchestratedPlanInput {
         release_root: PathBuf,
         expected_release: Option<(String, String)>,
         governance_root: PathBuf,
-        expected_governance: Option<(String, String, String, String)>,
+        expected_governance: Option<(String, String, String, Option<String>)>,
         project_root: PathBuf,
     },
 }
@@ -530,7 +530,8 @@ impl PlatformService {
                     if governance.version() != version
                         || governance.digest() != digest
                         || governance::RELEASE_GENERATOR_CONTRACT != contract
-                        || governance.legacy_gitlink().revision != gitlink
+                        || governance.legacy_gitlink().map(|g| g.revision.as_str())
+                            != gitlink.as_deref()
                     {
                         return Err(OrchestratePlanError::GovernanceRefMismatch);
                     }

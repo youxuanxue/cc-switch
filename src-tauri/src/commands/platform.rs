@@ -42,7 +42,8 @@ pub struct PlatformGovernanceRef {
     pub version: String,
     pub digest: String,
     pub generator_contract: String,
-    pub legacy_gitlink: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_gitlink: Option<String>,
     /// Local `<release>/governance` directory.
     pub path: PathBuf,
 }
@@ -382,7 +383,7 @@ fn governance_ref(path: PathBuf, report: &VerifiedGovernance) -> PlatformGoverna
         version: report.version().to_owned(),
         digest: report.digest().to_owned(),
         generator_contract: governance::RELEASE_GENERATOR_CONTRACT.to_owned(),
-        legacy_gitlink: report.legacy_gitlink().revision.clone(),
+        legacy_gitlink: report.legacy_gitlink().map(|g| g.revision.clone()),
         path,
     }
 }
@@ -1471,15 +1472,12 @@ pub async fn platform_apply_project(
         serde_json::from_slice(&envelope_bytes)
             .map_err(|_| "bundled_release_envelope_invalid".to_owned())?;
 
-    // 1. Write .cc-switch/governance.lock.json
+    // 1. Write .cc-switch/governance.lock.json (clean, no legacy dev-rules gitlink)
     let lock = governance::ProjectLock {
         version: envelope.governance.version,
         digest: envelope.governance.proof.digest,
         generator_contract: governance::builtin_generator_contract(),
-        legacy_gitlink: governance::LegacyGitlink {
-            path: "dev-rules".to_owned(),
-            revision: envelope.governance.legacy_gitlink,
-        },
+        legacy_gitlink: None,
     };
     let cc_switch_dir = project_root.join(".cc-switch");
     fs::create_dir_all(&cc_switch_dir).map_err(|e| format!("create .cc-switch: {e}"))?;
@@ -1633,10 +1631,13 @@ mod tests {
             version: envelope.governance.version,
             digest: envelope.governance.proof.digest,
             generator_contract: builtin_generator_contract(),
-            legacy_gitlink: LegacyGitlink {
-                path: "vendor/dev-rules".to_owned(),
-                revision: envelope.governance.legacy_gitlink,
-            },
+            legacy_gitlink: envelope
+                .governance
+                .legacy_gitlink
+                .map(|revision| LegacyGitlink {
+                    path: "vendor/dev-rules".to_owned(),
+                    revision,
+                }),
         };
         let path = project.join(PROJECT_LOCK_PATH);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1672,7 +1673,7 @@ mod tests {
                 "version": governance.version(),
                 "digest": governance.digest(),
                 "generator_contract": governance::RELEASE_GENERATOR_CONTRACT,
-                "legacy_gitlink": governance.legacy_gitlink().revision,
+                "legacy_gitlink": governance.legacy_gitlink().map(|g| g.revision.as_str()),
                 "path": governance_path,
             },
             "project": project,
@@ -1751,7 +1752,7 @@ mod tests {
                 version: "1".to_owned(),
                 digest: digest.clone(),
                 generator_contract: "platform-generator-v1".to_owned(),
-                legacy_gitlink: "b".repeat(40),
+                legacy_gitlink: Some("b".repeat(40)),
                 path: PathBuf::from("/offline/release/governance"),
             }),
             project: Some(PlatformProjectRef {

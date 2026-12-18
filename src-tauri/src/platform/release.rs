@@ -302,7 +302,8 @@ pub struct GovernanceReference {
     pub path: String,
     pub version: String,
     pub generator_contract: String,
-    pub legacy_gitlink: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_gitlink: Option<String>,
     pub proof: PackageProof,
 }
 
@@ -476,7 +477,8 @@ struct GovernanceManifest {
     schema: String,
     version: String,
     generator_contract: String,
-    legacy_gitlink: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_gitlink: Option<String>,
     legacy_sync_enabled: bool,
     arbitrary_package_commands: bool,
     generated_preflight: String,
@@ -642,7 +644,9 @@ fn validate_envelope_identity(envelope: &ReleaseEnvelope) -> Result<(), ReleaseE
         ));
     }
     validate_hex(&envelope.catalog.sha256, "invalid_catalog_digest")?;
-    validate_git_revision(&envelope.governance.legacy_gitlink)?;
+    if let Some(gitlink) = &envelope.governance.legacy_gitlink {
+        validate_git_revision(gitlink)?;
+    }
     validate_proof_declaration(&envelope.governance.proof)?;
     for package in &envelope.catalog.self_packages {
         validate_relative(&package.path)?;
@@ -1320,14 +1324,15 @@ fn verify_governance(
         .map(|(_, revision)| revision.as_str())
         .collect();
     if !dev_rules.is_empty() {
-        if dev_rules != [reference.legacy_gitlink.as_str()] {
+        if reference.legacy_gitlink.as_deref() != dev_rules.first().copied() || dev_rules.len() != 1
+        {
             return Err(error(
                 ReleaseErrorKind::Identity,
                 "governance_source_mismatch",
             ));
         }
-    } else {
-        validate_git_revision(&reference.legacy_gitlink)?;
+    } else if let Some(gitlink) = &reference.legacy_gitlink {
+        validate_git_revision(gitlink)?;
     }
     Ok(())
 }
@@ -1716,10 +1721,10 @@ mod tests {
     fn verifies_committed_real_platform_content() {
         let root = real_platform();
         let report = verify(&root, &envelope_path(&root)).unwrap();
-        assert_eq!(report.version, "2026-12-17-production.2");
+        assert_eq!(report.version, "2026-12-18-production.3");
         assert_eq!(
             report.digest,
-            "fa26676fa86bb69600a07a958515f907c7da5b26d46bb80ab53649fa9ff0a580"
+            "4496e560a0c3c626e151ee53facbb9e758a8f746fee230ecb6ea08da45179a4c"
         );
         assert_eq!(report.self_packages, 9);
         assert_eq!(report.git_packages, 0);

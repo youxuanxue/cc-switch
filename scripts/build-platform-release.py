@@ -10,8 +10,7 @@ import stat
 import struct
 import sys
 
-RULES_LEGACY_GITLINK = "2a653460a02c23a3be652c9418db1cd5a3bb0e50"
-VERSION = "2026-12-17-production.2"
+VERSION = "2026-12-18-production.3"
 ALGORITHM = "sha256-tree-v1"
 GENERATOR_CONTRACT = "platform-generator-v1"
 
@@ -227,7 +226,6 @@ def seal_self_authored(output: Path) -> dict[str, object]:
         "schema": "platform-governance-v1",
         "version": VERSION,
         "generator_contract": GENERATOR_CONTRACT,
-        "legacy_gitlink": RULES_LEGACY_GITLINK,
         "legacy_sync_enabled": False,
         "arbitrary_package_commands": False,
         "generated_preflight": "templates/preflight.sh",
@@ -340,7 +338,6 @@ def seal_self_authored(output: Path) -> dict[str, object]:
             "path": "governance",
             "version": VERSION,
             "generator_contract": GENERATOR_CONTRACT,
-            "legacy_gitlink": RULES_LEGACY_GITLINK,
             "proof": proof(governance),
         },
         "infra_source_snapshots": [],

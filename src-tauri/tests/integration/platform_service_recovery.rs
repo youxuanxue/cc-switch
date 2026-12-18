@@ -185,10 +185,13 @@ fn project_request(root: &Path) -> PlanRequest {
         version: envelope.governance.version,
         digest: envelope.governance.proof.digest,
         generator_contract: builtin_generator_contract(),
-        legacy_gitlink: LegacyGitlink {
-            path: "vendor/dev-rules".into(),
-            revision: envelope.governance.legacy_gitlink,
-        },
+        legacy_gitlink: envelope
+            .governance
+            .legacy_gitlink
+            .map(|revision| LegacyGitlink {
+                path: "vendor/dev-rules".into(),
+                revision,
+            }),
     };
     let lock_path = project.join(PROJECT_LOCK_PATH);
     fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
