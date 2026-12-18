@@ -249,16 +249,103 @@ fn sha256_bytes(data: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn read_file_for_pack(path: &Path, temp_dir: &Path) -> Result<Vec<u8>, String> {
-    let is_sqlite = path
-        .extension()
+fn is_sqlite_path(path: &Path) -> bool {
+    path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
                 "db" | "sqlite" | "sqlite3"
             )
-        });
+        })
+}
+
+fn reject_symlink_ancestors(home: &Path, rel: &str) -> Result<(), String> {
+    let mut cur = home.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to traverse or overwrite symlink at {}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_private_file_atomic(dst: &Path, payload: &[u8]) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("Invalid destination path: {}", dst.display()))?;
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Invalid destination filename: {}", dst.display()))?;
+    let tmp_path = parent.join(format!(".{file_name}.cc-switch-tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+
+    let mut file = create_private_file(&tmp_path)?;
+    if let Err(e) = file.write_all(payload).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write {}: {e}", dst.display()));
+    }
+    drop(file);
+    set_private_file_permissions(&tmp_path);
+    if let Err(e) = fs::rename(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to replace {}: {e}", dst.display()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("Failed to create temp file {}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> Result<File, String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("Failed to create temp file {}: {e}", path.display()))
+}
+
+#[cfg(unix)]
+fn set_private_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_private_dir_permissions(_path: &Path) {}
+
+fn cleanup_sqlite_sidecars(dst: &Path) {
+    if !is_sqlite_path(dst) {
+        return;
+    }
+    let mut wal = dst.as_os_str().to_os_string();
+    wal.push("-wal");
+    let _ = fs::remove_file(PathBuf::from(wal));
+
+    let mut shm = dst.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = fs::remove_file(PathBuf::from(shm));
+}
+
+fn read_file_for_pack(path: &Path, temp_dir: &Path) -> Result<Vec<u8>, String> {
+    let is_sqlite = is_sqlite_path(path);
     if is_sqlite {
         let snap_path = temp_dir.join("sqlite-snapshot.db");
         let _ = fs::remove_file(&snap_path);
@@ -427,6 +514,7 @@ fn export_bundle_for_home(
     let mut expanded = Vec::new();
     for raw in selected_rel_paths {
         let rel = validate_rel_path(raw)?;
+        reject_symlink_ancestors(home, &rel)?;
         let abs = home.join(&rel);
         if abs.exists() {
             collect_regular_files(home, &abs, &mut expanded)?;
@@ -619,24 +707,24 @@ fn restore_bundle_for_home(
             return Err(format!("Integrity check failed for {rel}"));
         }
 
+        reject_symlink_ancestors(home, &rel)?;
         let dst = home.join(&rel);
-        if let Ok(meta) = fs::symlink_metadata(&dst) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing to overwrite symlink at {}",
-                    dst.display()
-                ));
-            }
-        }
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
+            if rel.starts_with(".ssh/") {
+                set_private_dir_permissions(&home.join(".ssh"));
+            }
         }
-        fs::write(&dst, &payload).map_err(|e| format!("Failed to write {}: {e}", dst.display()))?;
-        set_private_file_permissions(&dst);
+        write_private_file_atomic(&dst, &payload)?;
+        cleanup_sqlite_sidecars(&dst);
 
         restored_count += 1;
         restored_bytes = restored_bytes.saturating_add(payload.len() as u64);
+    }
+
+    if restored_count == 0 {
+        return Err("None of the selected files exist in the bundle".to_owned());
     }
 
     Ok(SecretsBundleRestoreResult {
@@ -745,5 +833,89 @@ mod tests {
         let outside_file = outside.path().join("outside.txt");
         fs::write(&outside_file, b"nope").unwrap();
         assert!(inspect_custom_path_for_home(home.path(), &outside_file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_ancestors_cleans_sqlite_sidecars_and_errors_on_unmatched_selection() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let src_home = tempfile::tempdir().unwrap();
+        let dst_home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+
+        fs::create_dir_all(src_home.path().join(".ssh")).unwrap();
+        fs::write(src_home.path().join(".ssh/id_test"), b"PRIVATE-KEY").unwrap();
+        let db_path = src_home.path().join(".cc-switch/cc-switch.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("CREATE TABLE t (x INT)", []).unwrap();
+        drop(conn);
+
+        let bundle_path = out_dir.path().join("sec.enc");
+        export_bundle_for_home(
+            src_home.path(),
+            &[".ssh".to_owned(), ".cc-switch/cc-switch.db".to_owned()],
+            &bundle_path,
+            "pass-1234",
+        )
+        .unwrap();
+
+        // 1. Symlink ancestor in dst_home must be rejected before writing outside $HOME
+        symlink(outside.path(), dst_home.path().join(".ssh")).unwrap();
+        let err = restore_bundle_for_home(
+            dst_home.path(),
+            &bundle_path,
+            "pass-1234",
+            &[".ssh/id_test".to_owned()],
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"));
+        assert!(!outside.path().join("id_test").exists());
+        fs::remove_file(dst_home.path().join(".ssh")).unwrap();
+
+        // 2. Unmatched selection must return an error instead of silent 0 restored
+        let err = restore_bundle_for_home(
+            dst_home.path(),
+            &bundle_path,
+            "pass-1234",
+            &[".does-not-exist".to_owned()],
+        )
+        .unwrap_err();
+        assert!(err.contains("None of the selected files"));
+
+        // 3. Restoring SQLite removes stale -wal/-shm sidecars & sets .ssh 0o700 + file 0o600
+        let dst_db_dir = dst_home.path().join(".cc-switch");
+        fs::create_dir_all(&dst_db_dir).unwrap();
+        fs::write(dst_db_dir.join("cc-switch.db-wal"), b"stale-wal").unwrap();
+        fs::write(dst_db_dir.join("cc-switch.db-shm"), b"stale-shm").unwrap();
+
+        let res = restore_bundle_for_home(
+            dst_home.path(),
+            &bundle_path,
+            "pass-1234",
+            &[
+                ".ssh/id_test".to_owned(),
+                ".cc-switch/cc-switch.db".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(res.restored_count, 2);
+        assert!(!dst_db_dir.join("cc-switch.db-wal").exists());
+        assert!(!dst_db_dir.join("cc-switch.db-shm").exists());
+
+        let ssh_dir_mode = fs::metadata(dst_home.path().join(".ssh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(ssh_dir_mode, 0o700);
+        let key_mode = fs::metadata(dst_home.path().join(".ssh/id_test"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600);
     }
 }
