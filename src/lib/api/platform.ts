@@ -159,6 +159,33 @@ export interface PlatformDoctor {
   service: unknown;
 }
 
+import type { SkillsCoreDoctor } from "./skillsCore";
+
+export interface BundledPlatformSkill {
+  name: string;
+  path: string;
+  description: string;
+  installed: boolean;
+}
+
+export interface BundledPlatformCatalog {
+  platform_root: string;
+  library_root: string;
+  installed_agents: string[];
+  global_claude_md_synced: boolean;
+  skills: BundledPlatformSkill[];
+}
+
+export interface ProjectGovernanceStatus {
+  path: string;
+  name: string;
+  is_git: boolean;
+  branch: string | null;
+  status: "not_applied" | "outdated" | "up_to_date" | "not_git" | string;
+  installed_version: string | null;
+  bundled_version: string;
+}
+
 export interface PlatformOperationResult {
   status: "applied" | "recovered" | "noop" | string;
   plan_digest: string;
@@ -199,5 +226,20 @@ export const platformApi = {
   },
   doctor(): Promise<PlatformDoctor> {
     return invoke("platform_doctor");
+  },
+  bundledSkills(): Promise<BundledPlatformCatalog> {
+    return invoke("platform_bundled_skills");
+  },
+  installBundledSkills(names: string[]): Promise<SkillsCoreDoctor> {
+    return invoke("platform_install_bundled_skills", { names });
+  },
+  inspectProject(path: string): Promise<ProjectGovernanceStatus> {
+    return invoke("platform_inspect_project", { path });
+  },
+  applyProject(path: string): Promise<ProjectGovernanceStatus> {
+    return invoke("platform_apply_project", { path });
+  },
+  syncGlobalClaudeMd(): Promise<boolean> {
+    return invoke("platform_sync_global_claude_md");
   },
 };

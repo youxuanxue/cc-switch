@@ -4056,10 +4056,15 @@
       "candidatesHint": "Checked skills enter the shared workbench and are projected to every selected agent. Unchecked means unseen.",
       "conflict": "Same-name content conflicts; batch stopped: {{names}}",
       "decision": {
-        "dev-rules-fanout": "After rules merge, copy them to your registered local projects and open PRs.",
         "git-worktree-submodule": "Create and switch worktrees the same way in repos that have submodules.",
-        "twin": "When you ask for Twin, it supervises the goal you named.",
-        "xj-review": "Run the checks, then review until the change is ready to merge."
+        "xj-review": "Run the checks, then review until the change is ready to merge.",
+        "upstream-merge": "Align with an upstream repository while preserving fork history and core invariants.",
+        "spec-pack": "Refine ideas through Socratic questioning into a layered spec pack ready for implementation.",
+        "host-clean": "Isolate and safely recycle stale Go / Cargo build caches by age.",
+        "clash-overlay": "Deterministically merge a Clash subscription with custom local routing rules.",
+        "secrets-bundle": "Encrypt, archive, and restore secrets and configs across machines.",
+        "egress-launcher": "Launch CLI or desktop apps pinned to a fixed proxy egress and verify the exit IP.",
+        "lightsail-socks": "Establish a parameterized remote SOCKS5 tunnel for local egress reuse."
       },
       "decisionFallback": "{{name}} is already on this machine.",
       "doctor": "Doctor",
@@ -4077,7 +4082,22 @@
       "remove": "Leave",
       "sync": "Sync",
       "upgrade": "Upgrade",
-      "upgradeAll": "Upgrade all"
+      "upgradeAll": "Upgrade all",
+      "installedToolsTitle": "Installed AI Tools ({{count}})",
+      "installedToolsHint": "Checked tools automatically share all enabled global skills below; manage project-level rules and gates under Project Governance.",
+      "globalClaudeMdBanner": "Local global rules ~/.claude/CLAUDE.md are not yet synced to the new CC Switch constitution (may still be a legacy dev-rules symlink).",
+      "globalClaudeMdSync": "Sync Now",
+      "globalClaudeMdSyncedToast": "Synced ~/.claude/CLAUDE.md to the new global constitution",
+      "libraryDirLabel": "Global shared directory:",
+      "enableAllBundled": "Enable All Built-in ({{count}})",
+      "enableAllBundledToast": "Enabled {{count}} built-in skills",
+      "selectToolFirst": "Check at least one AI tool above to enable or install global skills.",
+      "tagBundled": "Built-in",
+      "tagCustom": "Custom",
+      "statusEnabled": "Enabled",
+      "statusDisabled": "Disabled",
+      "enable": "Enable",
+      "enableToast": "Enabled skill: {{name}}"
     },
     "platform": {
       "title": "프로덕션 전환",
@@ -6243,6 +6263,37 @@
       "collectFirst": "현재 Qoder에 로그인한 {{name}} 계정의 로그인 정보가 아직 CC Switch에 저장되지 않았습니다. 계정을 전환하면 이 정보가 덮어써지므로 먼저 인증 센터에 저장하세요.",
       "removeHint": "Qoder는 한 번에 한 계정만 로그인할 수 있습니다. 다른 공식 카드를 추가하면 전환됩니다",
       "statusLoading": "계정을 불러오는 중…"
+    }
+  },
+  "projects": {
+    "title": "Project Governance",
+    "listTitle": "Local Git Projects ({{count}})",
+    "description": "Syncs the bundled governance pack{{version}} to .cc-switch/governance/, .cursor/rules/, and the managed block of AGENTS.md without touching project-owned skills.",
+    "applyAll": "Apply All ({{count}})",
+    "refresh": "Refresh",
+    "add": "Add Project",
+    "addLocal": "Add Local Git Project",
+    "emptyTitle": "No local Git projects added yet",
+    "emptyDescription": "Click Add Project to choose one or more local repository folders and sync unified governance rules and offline preflight in one click.",
+    "status": {
+      "upToDate": "Up to Date",
+      "outdated": "Update Available",
+      "notApplied": "Not Applied",
+      "notGit": "Not a Git Repo",
+      "checking": "Checking…"
+    },
+    "actions": {
+      "reapply": "Reapply",
+      "update": "Update Rules",
+      "apply": "Apply Rules",
+      "remove": "Remove project"
+    },
+    "toast": {
+      "notGit": "Selected folder is not a Git repository. Please choose a project root containing .git.",
+      "alreadyAdded": "Project already in list: {{name}}",
+      "added": "Added project: {{name}}",
+      "applied": "Applied governance rules: {{name}}",
+      "appliedAll": "Synced governance rules for {{count}} projects"
     }
   }
 }

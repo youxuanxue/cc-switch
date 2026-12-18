@@ -1924,6 +1924,11 @@ pub fn run() {
             commands::platform_apply,
             commands::platform_recover,
             commands::platform_doctor,
+            commands::platform_bundled_skills,
+            commands::platform_install_bundled_skills,
+            commands::platform_inspect_project,
+            commands::platform_apply_project,
+            commands::platform_sync_global_claude_md,
             // Skill management (legacy API compatibility)
             commands::get_skill_repos,
             commands::add_skill_repo,

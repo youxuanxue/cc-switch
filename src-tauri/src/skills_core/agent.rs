@@ -16,7 +16,17 @@ pub enum AgentToken {
     OpenCode,
     Hermes,
     Pi,
+    Mcode,
+    Kimi,
+    Dsh,
     Antigravity,
+    Omp,
+    Copilot,
+    WorkBuddy,
+    WorkBuddyAi,
+    Codebuddy,
+    ZCode,
+    Qoder,
 }
 
 impl AgentToken {
@@ -33,7 +43,17 @@ impl AgentToken {
             "opencode" => Ok(Self::OpenCode),
             "hermes" => Ok(Self::Hermes),
             "pi" => Ok(Self::Pi),
-            "antigravity" => Ok(Self::Antigravity),
+            "mcode" => Ok(Self::Mcode),
+            "kimi" => Ok(Self::Kimi),
+            "dsh" => Ok(Self::Dsh),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
+            "omp" => Ok(Self::Omp),
+            "copilot" => Ok(Self::Copilot),
+            "workbuddy" => Ok(Self::WorkBuddy),
+            "workbuddy-ai" => Ok(Self::WorkBuddyAi),
+            "codebuddy" => Ok(Self::Codebuddy),
+            "zcode" => Ok(Self::ZCode),
+            "qoder" => Ok(Self::Qoder),
             other => Err(AppError::InvalidInput(format!(
                 "未知在用 Agent token: {other}"
             ))),
@@ -50,7 +70,17 @@ impl AgentToken {
             Self::OpenCode => "opencode",
             Self::Hermes => "hermes",
             Self::Pi => "pi",
+            Self::Mcode => "mcode",
+            Self::Kimi => "kimi",
+            Self::Dsh => "dsh",
             Self::Antigravity => "antigravity",
+            Self::Omp => "omp",
+            Self::Copilot => "copilot",
+            Self::WorkBuddy => "workbuddy",
+            Self::WorkBuddyAi => "workbuddy-ai",
+            Self::Codebuddy => "codebuddy",
+            Self::ZCode => "zcode",
+            Self::Qoder => "qoder",
         }
     }
 
@@ -64,7 +94,17 @@ impl AgentToken {
             Self::OpenCode => Some(AppType::OpenCode),
             Self::Hermes => Some(AppType::Hermes),
             Self::Pi => Some(AppType::Pi),
-            Self::Antigravity => None,
+            Self::Mcode => Some(AppType::Mcode),
+            Self::Kimi => Some(AppType::Kimi),
+            Self::Dsh => Some(AppType::Dsh),
+            Self::Antigravity => Some(AppType::Agy),
+            Self::Omp => Some(AppType::Omp),
+            Self::Copilot => Some(AppType::Copilot),
+            Self::WorkBuddy => Some(AppType::WorkBuddy),
+            Self::WorkBuddyAi => None,
+            Self::Codebuddy => Some(AppType::Codebuddy),
+            Self::ZCode => Some(AppType::ZCode),
+            Self::Qoder => Some(AppType::Qoder),
         }
     }
 
@@ -72,6 +112,7 @@ impl AgentToken {
         match self {
             Self::Cursor => Ok(cursor_skills_dir()),
             Self::Antigravity => Ok(antigravity_skills_dir()),
+            Self::WorkBuddyAi => Ok(get_home_dir().join(".workbuddy-ai").join("skills")),
             other => {
                 let app = other
                     .app_type()

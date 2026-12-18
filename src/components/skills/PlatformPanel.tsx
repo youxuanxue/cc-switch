@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { FolderOpen, Loader2, ShieldCheck } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  Loader2,
+  ShieldCheck,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -70,6 +76,7 @@ export interface PlatformPanelProps {
   interactionOwner?: SkillsInteractionOwner | null;
   onInteractionBlockedChange?: (blocked: boolean) => void;
   onSettled?: () => void | Promise<void>;
+  defaultCollapsed?: boolean;
 }
 
 const DEFAULT_TARGETS: readonly PlatformTargetOption[] = SKILLS_CORE_AGENTS.map(
@@ -250,8 +257,10 @@ export default function PlatformPanel({
   interactionOwner: providedOwner,
   onInteractionBlockedChange,
   onSettled,
+  defaultCollapsed = false,
 }: PlatformPanelProps) {
   const c = usePlatformCopy();
+  const [expanded, setExpanded] = useState(!defaultCollapsed);
   const [localOwner, setLocalOwner] = useState<SkillsInteractionOwner | null>(
     null,
   );
@@ -536,515 +545,562 @@ export default function PlatformPanel({
     );
   };
 
+  useEffect(() => {
+    if (doctor?.pending_operation) {
+      setExpanded(true);
+    }
+  }, [doctor?.pending_operation]);
+
   return (
     <section aria-label={c.title} className="flex flex-col gap-4 border-t pt-4">
-      <div className="space-y-1">
-        <h2 className="text-lg font-semibold">{c.title}</h2>
-        <p className="text-sm text-muted-foreground">{c.subtitle}</p>
-      </div>
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+        className="flex w-full items-center justify-between gap-3 rounded-lg border bg-card/50 px-4 py-3 text-left transition-colors hover:bg-accent/40"
+      >
+        <div className="space-y-0.5">
+          <h2 className="text-sm font-semibold">{c.title}</h2>
+          <p className="text-xs text-muted-foreground">{c.subtitle}</p>
+        </div>
+        {expanded ? (
+          <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
+        ) : (
+          <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+        )}
+      </button>
 
-      {error && (
-        <Alert variant="destructive" role="alert">
-          <AlertTitle>{c.operationFailed}</AlertTitle>
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      )}
-
-      <Card>
-        <CardHeader>
-          <CardTitle>{c.exportTitle}</CardTitle>
-          <p className="text-sm text-muted-foreground">{c.exportHint}</p>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <fieldset className="space-y-2" disabled={interactionBlocked}>
-            <legend className="text-sm font-medium">{c.frozenCatalogs}</legend>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() =>
-                void pickExportPath(
-                  () => platformApi.openProfileDialog("Frozen Catalog (JSON)"),
-                  (path) =>
-                    setFrozenCatalogs((current) =>
-                      current.includes(path) ? current : [...current, path],
-                    ),
-                )
-              }
-            >
-              <FolderOpen className="mr-2 h-4 w-4" />
-              {c.addFrozenCatalog}
-            </Button>
-            {frozenCatalogs.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
-                {c.noFrozenCatalogs}
-              </p>
-            ) : (
-              <ul className="space-y-2">
-                {frozenCatalogs.map((path) => (
-                  <li key={path} className="flex items-center gap-2">
-                    <code className="min-w-0 flex-1 break-all text-xs">
-                      {path}
-                    </code>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`${c.removeFrozenCatalog}: ${path}`}
-                      onClick={() => {
-                        invalidateExport();
-                        setFrozenCatalogs((current) =>
-                          current.filter((item) => item !== path),
-                        );
-                      }}
-                    >
-                      {c.removeFrozenCatalog}
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </fieldset>
-
-          <div className="space-y-2">
-            <div className="text-sm font-medium">{c.exportOutput}</div>
-            <div className="flex items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={interactionBlocked}
-                onClick={() =>
-                  void pickExportPath(
-                    () => platformApi.saveProfileDialog(),
-                    setExportOutput,
-                  )
-                }
-              >
-                <FolderOpen className="mr-2 h-4 w-4" />
-                {c.chooseExportOutput}
-              </Button>
-              <code className="min-w-0 flex-1 break-all text-xs text-muted-foreground">
-                {exportOutput || c.noPath}
-              </code>
-            </div>
-          </div>
-
-          <label className="flex items-start gap-2 text-sm">
-            <Checkbox
-              checked={exportApproved}
-              disabled={interactionBlocked || !exportOutput}
-              onCheckedChange={(checked) => {
-                setExportApproved(checked);
-                setExportedProfile(null);
-              }}
-            />
-            <span>{c.approveExport}</span>
-          </label>
-          <Button
-            disabled={interactionBlocked || !exportOutput || !exportApproved}
-            onClick={() => void handleExport()}
-          >
-            {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-            {c.exportNow}
-          </Button>
-          {exportedProfile && (
-            <div role="status" className="rounded-md bg-muted p-3 text-sm">
-              <div>{c.exportSuccess}</div>
-              <code className="mt-1 block break-all text-xs">
-                {exportedProfile.path}
-              </code>
-              <code className="mt-1 block break-all text-xs">
-                {exportedProfile.digest}
-              </code>
-            </div>
+      {expanded && (
+        <>
+          {error && (
+            <Alert variant="destructive" role="alert">
+              <AlertTitle>{c.operationFailed}</AlertTitle>
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
           )}
-        </CardContent>
-      </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>{c.previewPlan}</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <label className="block max-w-md space-y-1.5 text-sm font-medium">
-            <span>{c.action}</span>
-            <select
-              aria-label={c.action}
-              className={`${fieldClass} h-control`}
-              value={action}
-              disabled={interactionBlocked}
-              onChange={(event) => {
-                invalidatePlan();
-                setAction(event.target.value as PlatformPlanAction);
-              }}
-            >
-              <option value="profile_restore">{c.profileRestore}</option>
-              <option value="project_apply">{c.projectApply}</option>
-            </select>
-          </label>
-          <p className="text-sm text-muted-foreground">{c.identityHint}</p>
+          <Card>
+            <CardHeader>
+              <CardTitle>{c.exportTitle}</CardTitle>
+              <p className="text-sm text-muted-foreground">{c.exportHint}</p>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <fieldset className="space-y-2" disabled={interactionBlocked}>
+                <legend className="text-sm font-medium">
+                  {c.frozenCatalogs}
+                </legend>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    void pickExportPath(
+                      () =>
+                        platformApi.openProfileDialog("Frozen Catalog (JSON)"),
+                      (path) =>
+                        setFrozenCatalogs((current) =>
+                          current.includes(path) ? current : [...current, path],
+                        ),
+                    )
+                  }
+                >
+                  <FolderOpen className="mr-2 h-4 w-4" />
+                  {c.addFrozenCatalog}
+                </Button>
+                {frozenCatalogs.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    {c.noFrozenCatalogs}
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
+                    {frozenCatalogs.map((path) => (
+                      <li key={path} className="flex items-center gap-2">
+                        <code className="min-w-0 flex-1 break-all text-xs">
+                          {path}
+                        </code>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`${c.removeFrozenCatalog}: ${path}`}
+                          onClick={() => {
+                            invalidateExport();
+                            setFrozenCatalogs((current) =>
+                              current.filter((item) => item !== path),
+                            );
+                          }}
+                        >
+                          {c.removeFrozenCatalog}
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </fieldset>
 
-          <ArtifactEditor
-            label={c.release}
-            browseLabel={c.browseRelease}
-            value={release}
-            fields={[
-              ["version", c.version],
-              ["digest", c.digest],
-            ]}
-            emptyLabel={c.noPath}
-            disabled={interactionBlocked}
-            onPick={() =>
-              void pickPath(
-                () => settingsApi.selectConfigDirectory(),
-                (path) => setRelease((current) => ({ ...current, path })),
-              )
-            }
-            onChange={(next) => {
-              invalidatePlan();
-              setRelease(next);
-            }}
-          />
-          {action === "project_apply" && (
-            <>
+              <div className="space-y-2">
+                <div className="text-sm font-medium">{c.exportOutput}</div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={interactionBlocked}
+                    onClick={() =>
+                      void pickExportPath(
+                        () => platformApi.saveProfileDialog(),
+                        setExportOutput,
+                      )
+                    }
+                  >
+                    <FolderOpen className="mr-2 h-4 w-4" />
+                    {c.chooseExportOutput}
+                  </Button>
+                  <code className="min-w-0 flex-1 break-all text-xs text-muted-foreground">
+                    {exportOutput || c.noPath}
+                  </code>
+                </div>
+              </div>
+
+              <label className="flex items-start gap-2 text-sm">
+                <Checkbox
+                  checked={exportApproved}
+                  disabled={interactionBlocked || !exportOutput}
+                  onCheckedChange={(checked) => {
+                    setExportApproved(checked);
+                    setExportedProfile(null);
+                  }}
+                />
+                <span>{c.approveExport}</span>
+              </label>
+              <Button
+                disabled={
+                  interactionBlocked || !exportOutput || !exportApproved
+                }
+                onClick={() => void handleExport()}
+              >
+                {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                {c.exportNow}
+              </Button>
+              {exportedProfile && (
+                <div role="status" className="rounded-md bg-muted p-3 text-sm">
+                  <div>{c.exportSuccess}</div>
+                  <code className="mt-1 block break-all text-xs">
+                    {exportedProfile.path}
+                  </code>
+                  <code className="mt-1 block break-all text-xs">
+                    {exportedProfile.digest}
+                  </code>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>{c.previewPlan}</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <label className="block max-w-md space-y-1.5 text-sm font-medium">
+                <span>{c.action}</span>
+                <select
+                  aria-label={c.action}
+                  className={`${fieldClass} h-control`}
+                  value={action}
+                  disabled={interactionBlocked}
+                  onChange={(event) => {
+                    invalidatePlan();
+                    setAction(event.target.value as PlatformPlanAction);
+                  }}
+                >
+                  <option value="profile_restore">{c.profileRestore}</option>
+                  <option value="project_apply">{c.projectApply}</option>
+                </select>
+              </label>
+              <p className="text-sm text-muted-foreground">{c.identityHint}</p>
+
               <ArtifactEditor
-                label={c.governance}
-                browseLabel={c.browseGovernance}
-                value={governance}
+                label={c.release}
+                browseLabel={c.browseRelease}
+                value={release}
                 fields={[
-                  ["version", c.governanceVersion],
-                  ["digest", c.governanceDigest],
-                  ["generator_contract", c.generatorContract],
-                  ["legacy_gitlink", c.legacyGitlink],
+                  ["version", c.version],
+                  ["digest", c.digest],
                 ]}
                 emptyLabel={c.noPath}
                 disabled={interactionBlocked}
                 onPick={() =>
                   void pickPath(
                     () => settingsApi.selectConfigDirectory(),
-                    (path) =>
-                      setGovernance((current) => ({ ...current, path })),
+                    (path) => setRelease((current) => ({ ...current, path })),
                   )
                 }
                 onChange={(next) => {
                   invalidatePlan();
-                  setGovernance(next);
+                  setRelease(next);
                 }}
               />
-              <ArtifactEditor
-                label={c.project}
-                browseLabel={c.browseProject}
-                value={project}
-                fields={[["id", c.projectId]]}
-                emptyLabel={c.noPath}
-                disabled={interactionBlocked}
-                onPick={() =>
-                  void pickPath(
-                    () => settingsApi.selectConfigDirectory(),
-                    (path) => setProject((current) => ({ ...current, path })),
-                  )
-                }
-                onChange={(next) => {
-                  invalidatePlan();
-                  setProject(next);
-                }}
-              />
-            </>
-          )}
-          {action === "profile_restore" && (
-            <ArtifactEditor
-              label={c.profile}
-              browseLabel={c.browseProfile}
-              value={profile}
-              fields={[
-                ["id", c.profileId],
-                ["digest", c.profileDigest],
-              ]}
-              emptyLabel={c.noPath}
-              disabled={interactionBlocked}
-              onPick={() =>
-                void pickPath(
-                  () => platformApi.openProfileDialog(),
-                  (path) => setProfile((current) => ({ ...current, path })),
-                )
-              }
-              onChange={(next) => {
-                invalidatePlan();
-                setProfile(next);
-              }}
-            />
-          )}
-
-          <fieldset
-            className="space-y-2"
-            disabled={interactionBlocked || action === "project_apply"}
-          >
-            <legend className="text-sm font-medium">{c.targets}</legend>
-            <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
-              {targets.map((target) => (
-                <label
-                  key={target.id}
-                  className="flex items-center gap-2 text-sm"
-                >
-                  <Checkbox
-                    checked={selectedTargets.includes(target.id)}
-                    disabled={interactionBlocked || action === "project_apply"}
-                    onCheckedChange={(checked) =>
-                      toggleTarget(target.id, checked)
+              {action === "project_apply" && (
+                <>
+                  <ArtifactEditor
+                    label={c.governance}
+                    browseLabel={c.browseGovernance}
+                    value={governance}
+                    fields={[
+                      ["version", c.governanceVersion],
+                      ["digest", c.governanceDigest],
+                      ["generator_contract", c.generatorContract],
+                      ["legacy_gitlink", c.legacyGitlink],
+                    ]}
+                    emptyLabel={c.noPath}
+                    disabled={interactionBlocked}
+                    onPick={() =>
+                      void pickPath(
+                        () => settingsApi.selectConfigDirectory(),
+                        (path) =>
+                          setGovernance((current) => ({ ...current, path })),
+                      )
                     }
+                    onChange={(next) => {
+                      invalidatePlan();
+                      setGovernance(next);
+                    }}
                   />
-                  <span>{target.label}</span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
-          <p className="text-sm text-muted-foreground">{c.adapterHint}</p>
-          {!canPlan && (
-            <p className="text-sm text-muted-foreground">
-              {c.selectionRequired}
-            </p>
-          )}
-          <Button
-            disabled={interactionBlocked || !canPlan}
-            onClick={() => void handlePlan()}
-          >
-            {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-            {c.previewPlan}
-          </Button>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <div className="flex items-center justify-between gap-2">
-            <CardTitle>{c.doctor}</CardTitle>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={doctorLoading || interactionBlocked}
-              onClick={() => void run(loadDoctor)}
-            >
-              {c.refreshDoctor}
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-3 text-sm">
-          {doctorLoading && (
-            <p role="status" className="text-muted-foreground">
-              <Loader2 className="mr-2 inline h-4 w-4 animate-spin" />
-              {c.loadingDoctor}
-            </p>
-          )}
-          {doctor?.pending_operation ? (
-            <div className="rounded-md border border-warning p-3">
-              <div className="font-medium">{c.pendingOperation}</div>
-              <code className="break-all text-xs">
-                {doctor.pending_operation.operation_id}
-              </code>
-              <div>
-                {doctor.pending_operation.action} · {c.stage}:{" "}
-                {doctor.pending_operation.stage}
-              </div>
-            </div>
-          ) : (
-            <p className="text-muted-foreground">{c.noPendingOperation}</p>
-          )}
-          {doctor?.checks.length ? (
-            <ul className="space-y-2" aria-label={c.verification}>
-              {doctor.checks.map((check) => (
-                <li key={check.id}>
-                  <Badge
-                    variant={
-                      check.status === "failed" ? "destructive" : "outline"
+                  <ArtifactEditor
+                    label={c.project}
+                    browseLabel={c.browseProject}
+                    value={project}
+                    fields={[["id", c.projectId]]}
+                    emptyLabel={c.noPath}
+                    disabled={interactionBlocked}
+                    onPick={() =>
+                      void pickPath(
+                        () => settingsApi.selectConfigDirectory(),
+                        (path) =>
+                          setProject((current) => ({ ...current, path })),
+                      )
                     }
-                  >
-                    {check.status}
-                  </Badge>{" "}
-                  {check.summary}
-                  {check.evidence && (
-                    <p className="mt-1 text-muted-foreground">
-                      {check.evidence}
-                    </p>
-                  )}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="text-muted-foreground">{c.noChecks}</p>
-          )}
-        </CardContent>
-      </Card>
+                    onChange={(next) => {
+                      invalidatePlan();
+                      setProject(next);
+                    }}
+                  />
+                </>
+              )}
+              {action === "profile_restore" && (
+                <ArtifactEditor
+                  label={c.profile}
+                  browseLabel={c.browseProfile}
+                  value={profile}
+                  fields={[
+                    ["id", c.profileId],
+                    ["digest", c.profileDigest],
+                  ]}
+                  emptyLabel={c.noPath}
+                  disabled={interactionBlocked}
+                  onPick={() =>
+                    void pickPath(
+                      () => platformApi.openProfileDialog(),
+                      (path) => setProfile((current) => ({ ...current, path })),
+                    )
+                  }
+                  onChange={(next) => {
+                    invalidatePlan();
+                    setProfile(next);
+                  }}
+                />
+              )}
 
-      <Card>
-        <CardHeader>
-          <CardTitle>{c.recovery}</CardTitle>
-          <p className="text-sm text-muted-foreground">{c.recoveryHint}</p>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <label className="block max-w-md space-y-1.5 text-sm font-medium">
-            <span>{c.recoveryDirection}</span>
-            <select
-              aria-label={c.recoveryDirection}
-              className={`${fieldClass} h-control`}
-              value={direction}
-              disabled={interactionBlocked || !doctor?.pending_operation}
-              onChange={(event) => {
-                invalidatePlan();
-                setDirection(
-                  event.target.value as PlatformRecoveryDirection | "",
-                );
-              }}
-            >
-              <option value="">{c.chooseDirection}</option>
-              <option value="rollback">{c.rollback}</option>
-              <option value="rollforward">{c.rollforward}</option>
-            </select>
-          </label>
-          {!doctor?.pending_operation && (
-            <p className="text-sm text-muted-foreground">
-              {c.noPendingForRecovery}
-            </p>
-          )}
-          <Button
-            variant="outline"
-            disabled={
-              interactionBlocked || !doctor?.pending_operation || !direction
-            }
-            onClick={() => void handleRecoveryPreview()}
-          >
-            {c.previewRecovery}
-          </Button>
-        </CardContent>
-      </Card>
+              <fieldset
+                className="space-y-2"
+                disabled={interactionBlocked || action === "project_apply"}
+              >
+                <legend className="text-sm font-medium">{c.targets}</legend>
+                <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+                  {targets.map((target) => (
+                    <label
+                      key={target.id}
+                      className="flex items-center gap-2 text-sm"
+                    >
+                      <Checkbox
+                        checked={selectedTargets.includes(target.id)}
+                        disabled={
+                          interactionBlocked || action === "project_apply"
+                        }
+                        onCheckedChange={(checked) =>
+                          toggleTarget(target.id, checked)
+                        }
+                      />
+                      <span>{target.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+              <p className="text-sm text-muted-foreground">{c.adapterHint}</p>
+              {!canPlan && (
+                <p className="text-sm text-muted-foreground">
+                  {c.selectionRequired}
+                </p>
+              )}
+              <Button
+                disabled={interactionBlocked || !canPlan}
+                onClick={() => void handlePlan()}
+              >
+                {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                {c.previewPlan}
+              </Button>
+            </CardContent>
+          </Card>
 
-      {plan ? (
-        <Card aria-label={`${c.planDigest}: ${plan.plan_digest}`}>
-          <CardHeader>
-            <div className="flex flex-wrap items-center gap-2">
-              <CardTitle>{c.exactSteps}</CardTitle>
-              <Badge variant="secondary">
-                {plan.action === "recover" ? c.actionRecover : c.actionCutover}
-              </Badge>
-              <Badge variant="outline">
-                {c.risk}: {plan.risk_level}
-              </Badge>
-            </div>
-            <p className="text-sm text-muted-foreground">{plan.risk_summary}</p>
-          </CardHeader>
-          <CardContent className="space-y-5">
-            <dl className="grid gap-3 text-sm md:grid-cols-2">
-              <div className="md:col-span-2">
-                <dt className="font-medium">{c.planDigest}</dt>
-                <dd>
-                  <code className="break-all text-xs">{plan.plan_digest}</code>
-                </dd>
+          <Card>
+            <CardHeader>
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle>{c.doctor}</CardTitle>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={doctorLoading || interactionBlocked}
+                  onClick={() => void run(loadDoctor)}
+                >
+                  {c.refreshDoctor}
+                </Button>
               </div>
-              <div>
-                <dt className="font-medium">{c.device}</dt>
-                <dd>{plan.device}</dd>
-              </div>
-              <div className="md:col-span-2">
-                <dt className="font-medium">{c.prestateDigest}</dt>
-                <dd className="break-all font-mono text-xs">
-                  {plan.prestate_digest}
-                </dd>
-              </div>
-              <div className="md:col-span-2">
-                <dt className="font-medium">{c.implementationDigest}</dt>
-                <dd className="break-all font-mono text-xs">
-                  {plan.implementation_digest}
-                </dd>
-              </div>
-            </dl>
-
-            {plan.target_refs.length > 0 && (
-              <div>
-                <h3 className="mb-2 text-sm font-medium">
-                  {c.resolvedTargets}
-                </h3>
-                <ul className="space-y-1 text-sm">
-                  {plan.target_refs.map((target) => (
-                    <li key={target.agent}>
-                      <span className="font-medium">{target.agent}</span>{" "}
-                      <code className="break-all text-xs">{target.path}</code>
+            </CardHeader>
+            <CardContent className="space-y-3 text-sm">
+              {doctorLoading && (
+                <p role="status" className="text-muted-foreground">
+                  <Loader2 className="mr-2 inline h-4 w-4 animate-spin" />
+                  {c.loadingDoctor}
+                </p>
+              )}
+              {doctor?.pending_operation ? (
+                <div className="rounded-md border border-warning p-3">
+                  <div className="font-medium">{c.pendingOperation}</div>
+                  <code className="break-all text-xs">
+                    {doctor.pending_operation.operation_id}
+                  </code>
+                  <div>
+                    {doctor.pending_operation.action} · {c.stage}:{" "}
+                    {doctor.pending_operation.stage}
+                  </div>
+                </div>
+              ) : (
+                <p className="text-muted-foreground">{c.noPendingOperation}</p>
+              )}
+              {doctor?.checks.length ? (
+                <ul className="space-y-2" aria-label={c.verification}>
+                  {doctor.checks.map((check) => (
+                    <li key={check.id}>
+                      <Badge
+                        variant={
+                          check.status === "failed" ? "destructive" : "outline"
+                        }
+                      >
+                        {check.status}
+                      </Badge>{" "}
+                      {check.summary}
+                      {check.evidence && (
+                        <p className="mt-1 text-muted-foreground">
+                          {check.evidence}
+                        </p>
+                      )}
                     </li>
                   ))}
                 </ul>
-              </div>
-            )}
+              ) : (
+                <p className="text-muted-foreground">{c.noChecks}</p>
+              )}
+            </CardContent>
+          </Card>
 
-            <ol className="space-y-2" aria-label={c.exactSteps}>
-              {plan.steps.map((step, index) => (
-                <li key={step.id} className="rounded-md border p-3 text-sm">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium">
-                      {index + 1}. {step.operation}
-                    </span>
-                    <Badge variant="outline">{step.target}</Badge>
-                  </div>
-                  <p className="mt-1 text-muted-foreground">
-                    {step.description}
-                  </p>
-                </li>
-              ))}
-            </ol>
-
-            <p className="text-sm text-muted-foreground">{c.noImplicitWrite}</p>
-            <div className="flex flex-wrap gap-2">
+          <Card>
+            <CardHeader>
+              <CardTitle>{c.recovery}</CardTitle>
+              <p className="text-sm text-muted-foreground">{c.recoveryHint}</p>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <label className="block max-w-md space-y-1.5 text-sm font-medium">
+                <span>{c.recoveryDirection}</span>
+                <select
+                  aria-label={c.recoveryDirection}
+                  className={`${fieldClass} h-control`}
+                  value={direction}
+                  disabled={interactionBlocked || !doctor?.pending_operation}
+                  onChange={(event) => {
+                    invalidatePlan();
+                    setDirection(
+                      event.target.value as PlatformRecoveryDirection | "",
+                    );
+                  }}
+                >
+                  <option value="">{c.chooseDirection}</option>
+                  <option value="rollback">{c.rollback}</option>
+                  <option value="rollforward">{c.rollforward}</option>
+                </select>
+              </label>
+              {!doctor?.pending_operation && (
+                <p className="text-sm text-muted-foreground">
+                  {c.noPendingForRecovery}
+                </p>
+              )}
               <Button
                 variant="outline"
-                disabled={interactionBlocked || Boolean(grant)}
-                onClick={() => void handleApprove()}
-              >
-                <ShieldCheck className="mr-2 h-4 w-4" />
-                {c.approveCurrent}
-              </Button>
-              <Button
                 disabled={
-                  interactionBlocked ||
-                  !grant ||
-                  grant.plan_digest !== plan.plan_digest
+                  interactionBlocked || !doctor?.pending_operation || !direction
                 }
-                onClick={() => void handleExecute()}
+                onClick={() => void handleRecoveryPreview()}
               >
-                {plan.action === "recover" ? c.executeRecovery : c.applyExact}
+                {c.previewRecovery}
               </Button>
-            </div>
-            {grant && (
-              <div role="status" className="rounded-md bg-muted p-3 text-sm">
-                <div>{c.grantReady}</div>
-                <div className="mt-1 text-xs text-muted-foreground">
-                  {c.expiresAt}: {grant.expires_at}
-                </div>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      ) : (
-        <p className="text-sm text-muted-foreground">{c.noPlan}</p>
-      )}
+            </CardContent>
+          </Card>
 
-      {result && (
-        <Card>
-          <CardHeader>
-            <CardTitle>{c.operationStatus}</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3 text-sm">
-            <div className="flex items-center gap-2">
-              <Badge variant="secondary">{result.status}</Badge>
-              <code className="break-all text-xs">{result.plan_digest}</code>
-            </div>
-            {result.operation_id && <div>{result.operation_id}</div>}
-            <ul aria-label={c.verification}>
-              {result.verification.map((check) => (
-                <li key={check.id}>
-                  {check.status}: {check.summary}
-                </li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
+          {plan ? (
+            <Card aria-label={`${c.planDigest}: ${plan.plan_digest}`}>
+              <CardHeader>
+                <div className="flex flex-wrap items-center gap-2">
+                  <CardTitle>{c.exactSteps}</CardTitle>
+                  <Badge variant="secondary">
+                    {plan.action === "recover"
+                      ? c.actionRecover
+                      : c.actionCutover}
+                  </Badge>
+                  <Badge variant="outline">
+                    {c.risk}: {plan.risk_level}
+                  </Badge>
+                </div>
+                <p className="text-sm text-muted-foreground">
+                  {plan.risk_summary}
+                </p>
+              </CardHeader>
+              <CardContent className="space-y-5">
+                <dl className="grid gap-3 text-sm md:grid-cols-2">
+                  <div className="md:col-span-2">
+                    <dt className="font-medium">{c.planDigest}</dt>
+                    <dd>
+                      <code className="break-all text-xs">
+                        {plan.plan_digest}
+                      </code>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="font-medium">{c.device}</dt>
+                    <dd>{plan.device}</dd>
+                  </div>
+                  <div className="md:col-span-2">
+                    <dt className="font-medium">{c.prestateDigest}</dt>
+                    <dd className="break-all font-mono text-xs">
+                      {plan.prestate_digest}
+                    </dd>
+                  </div>
+                  <div className="md:col-span-2">
+                    <dt className="font-medium">{c.implementationDigest}</dt>
+                    <dd className="break-all font-mono text-xs">
+                      {plan.implementation_digest}
+                    </dd>
+                  </div>
+                </dl>
+
+                {plan.target_refs.length > 0 && (
+                  <div>
+                    <h3 className="mb-2 text-sm font-medium">
+                      {c.resolvedTargets}
+                    </h3>
+                    <ul className="space-y-1 text-sm">
+                      {plan.target_refs.map((target) => (
+                        <li key={target.agent}>
+                          <span className="font-medium">{target.agent}</span>{" "}
+                          <code className="break-all text-xs">
+                            {target.path}
+                          </code>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <ol className="space-y-2" aria-label={c.exactSteps}>
+                  {plan.steps.map((step, index) => (
+                    <li key={step.id} className="rounded-md border p-3 text-sm">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium">
+                          {index + 1}. {step.operation}
+                        </span>
+                        <Badge variant="outline">{step.target}</Badge>
+                      </div>
+                      <p className="mt-1 text-muted-foreground">
+                        {step.description}
+                      </p>
+                    </li>
+                  ))}
+                </ol>
+
+                <p className="text-sm text-muted-foreground">
+                  {c.noImplicitWrite}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    variant="outline"
+                    disabled={interactionBlocked || Boolean(grant)}
+                    onClick={() => void handleApprove()}
+                  >
+                    <ShieldCheck className="mr-2 h-4 w-4" />
+                    {c.approveCurrent}
+                  </Button>
+                  <Button
+                    disabled={
+                      interactionBlocked ||
+                      !grant ||
+                      grant.plan_digest !== plan.plan_digest
+                    }
+                    onClick={() => void handleExecute()}
+                  >
+                    {plan.action === "recover"
+                      ? c.executeRecovery
+                      : c.applyExact}
+                  </Button>
+                </div>
+                {grant && (
+                  <div
+                    role="status"
+                    className="rounded-md bg-muted p-3 text-sm"
+                  >
+                    <div>{c.grantReady}</div>
+                    <div className="mt-1 text-xs text-muted-foreground">
+                      {c.expiresAt}: {grant.expires_at}
+                    </div>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          ) : (
+            <p className="text-sm text-muted-foreground">{c.noPlan}</p>
+          )}
+
+          {result && (
+            <Card>
+              <CardHeader>
+                <CardTitle>{c.operationStatus}</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3 text-sm">
+                <div className="flex items-center gap-2">
+                  <Badge variant="secondary">{result.status}</Badge>
+                  <code className="break-all text-xs">
+                    {result.plan_digest}
+                  </code>
+                </div>
+                {result.operation_id && <div>{result.operation_id}</div>}
+                <ul aria-label={c.verification}>
+                  {result.verification.map((check) => (
+                    <li key={check.id}>
+                      {check.status}: {check.summary}
+                    </li>
+                  ))}
+                </ul>
+              </CardContent>
+            </Card>
+          )}
+        </>
       )}
     </section>
   );

@@ -165,19 +165,19 @@ function renderPanel() {
 function fillIdentities(includeProfile = true) {
   const values = includeProfile
     ? ([
-        ["Release 版本", "1.0.0"],
-        ["Release digest", "release-a"],
-        ["Profile ID", "profile-a"],
-        ["Profile digest", "profile-digest-a"],
+        [zh.skills.platform.version, "1.0.0"],
+        [zh.skills.platform.digest, "release-a"],
+        [zh.skills.platform.profileId, "profile-a"],
+        [zh.skills.platform.profileDigest, "profile-digest-a"],
       ] as const)
     : ([
-        ["Release 版本", "1.0.0"],
-        ["Release digest", "release-a"],
-        ["Governance 版本", "3.0.0"],
-        ["Governance digest", "governance-a"],
-        ["生成器契约", "generator-v1"],
-        ["旧 gitlink", "gitlink-a"],
-        ["Project ID", "project-a"],
+        [zh.skills.platform.version, "1.0.0"],
+        [zh.skills.platform.digest, "release-a"],
+        [zh.skills.platform.governanceVersion, "3.0.0"],
+        [zh.skills.platform.governanceDigest, "governance-a"],
+        [zh.skills.platform.generatorContract, "generator-v1"],
+        [zh.skills.platform.legacyGitlink, "gitlink-a"],
+        [zh.skills.platform.projectId, "project-a"],
       ] as const);
   for (const [label, value] of values) {
     fireEvent.change(screen.getByLabelText(label), { target: { value } });
@@ -186,18 +186,20 @@ function fillIdentities(includeProfile = true) {
 
 async function selectLocalArtifacts(includeProfile = true) {
   const dirPickers = includeProfile
-    ? ([["选择 Release 目录", paths.release]] as const)
+    ? ([[zh.skills.platform.browseRelease, paths.release]] as const)
     : ([
-        ["选择 Release 目录", paths.release],
-        ["选择 Governance 目录", paths.governance],
-        ["选择 Project 目录", paths.project],
+        [zh.skills.platform.browseRelease, paths.release],
+        [zh.skills.platform.browseGovernance, paths.governance],
+        [zh.skills.platform.browseProject, paths.project],
       ] as const);
   for (const [button, path] of dirPickers) {
     fireEvent.click(screen.getByRole("button", { name: button }));
     await screen.findByText(path, { selector: "code" });
   }
   if (includeProfile) {
-    fireEvent.click(screen.getByRole("button", { name: "选择 profile 文件" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.browseProfile }),
+    );
     await screen.findByText(paths.profile, { selector: "code" });
   }
   fillIdentities(includeProfile);
@@ -206,7 +208,9 @@ async function selectLocalArtifacts(includeProfile = true) {
 async function createPlan(expectedDigest = basePlan.plan_digest) {
   await selectLocalArtifacts();
   fireEvent.click(screen.getByRole("checkbox", { name: "Claude" }));
-  fireEvent.click(screen.getByRole("button", { name: "生成只读计划" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: zh.skills.platform.previewPlan }),
+  );
   await screen.findByText(expectedDigest, { selector: "code" });
 }
 
@@ -258,12 +262,16 @@ describe("PlatformPanel", () => {
       screen.getByText("/home/test/.claude/skills", { selector: "code" }),
     ).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "批准当前 digest" }));
-    await screen.findByText("已取得当前精确计划的一次性 grant。");
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.approveCurrent }),
+    );
+    await screen.findByText(zh.skills.platform.grantReady);
     expect(api.approve).toHaveBeenCalledWith({ plan_digest: "plan-a" });
     expect(api.apply).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "显式执行精确计划" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.applyExact }),
+    );
     await screen.findByText("applied");
     expect(api.apply).toHaveBeenCalledWith({
       plan_digest: "plan-a",
@@ -290,31 +298,39 @@ describe("PlatformPanel", () => {
 
     renderPanel();
     await createPlan();
-    fireEvent.click(screen.getByRole("button", { name: "批准当前 digest" }));
-    await screen.findByText("已取得当前精确计划的一次性 grant。");
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.approveCurrent }),
+    );
+    await screen.findByText(zh.skills.platform.grantReady);
 
-    fireEvent.change(screen.getByLabelText("Release 版本"), {
+    fireEvent.change(screen.getByLabelText(zh.skills.platform.version), {
       target: { value: "2.0.0" },
     });
-    fireEvent.change(screen.getByLabelText("Release digest"), {
+    fireEvent.change(screen.getByLabelText(zh.skills.platform.digest), {
       target: { value: "release-b" },
     });
     expect(screen.queryByText("plan-a", { selector: "code" })).toBeNull();
     expect(
-      screen.queryByRole("button", { name: "显式执行精确计划" }),
+      screen.queryByRole("button", { name: zh.skills.platform.applyExact }),
     ).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "生成只读计划" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.previewPlan }),
+    );
     await screen.findByText("plan-b", { selector: "code" });
     expect(
-      screen.getByRole("button", { name: "显式执行精确计划" }),
+      screen.getByRole("button", { name: zh.skills.platform.applyExact }),
     ).toBeDisabled();
     expect(api.apply).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "批准当前 digest" }));
-    await screen.findByText("已取得当前精确计划的一次性 grant。");
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.approveCurrent }),
+    );
+    await screen.findByText(zh.skills.platform.grantReady);
     expect(api.approve).toHaveBeenLastCalledWith({ plan_digest: "plan-b" });
-    fireEvent.click(screen.getByRole("button", { name: "显式执行精确计划" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.applyExact }),
+    );
     await screen.findByText("applied");
     expect(api.apply).toHaveBeenCalledWith({
       plan_digest: "plan-b",
@@ -343,14 +359,16 @@ describe("PlatformPanel", () => {
     api.apply.mockReset().mockResolvedValue(resultFor("plan-project"));
 
     renderPanel();
-    fireEvent.change(screen.getByLabelText("操作"), {
+    fireEvent.change(screen.getByLabelText(zh.skills.platform.action), {
       target: { value: "project_apply" },
     });
     await selectLocalArtifacts(false);
-    expect(screen.queryByLabelText("Profile ID")).toBeNull();
+    expect(screen.queryByLabelText(zh.skills.platform.profileId)).toBeNull();
     expect(api.openProfileDialog).not.toHaveBeenCalled();
     expect(screen.getByRole("checkbox", { name: "Claude" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "生成只读计划" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.previewPlan }),
+    );
     await screen.findByText("plan-project", { selector: "code" });
     expect(api.plan).toHaveBeenCalledWith({
       release: refs.release,
@@ -361,9 +379,13 @@ describe("PlatformPanel", () => {
       action: "project_apply",
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "批准当前 digest" }));
-    await screen.findByText("已取得当前精确计划的一次性 grant。");
-    fireEvent.click(screen.getByRole("button", { name: "显式执行精确计划" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.approveCurrent }),
+    );
+    await screen.findByText(zh.skills.platform.grantReady);
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.applyExact }),
+    );
     await screen.findByText("applied");
     expect(api.apply).toHaveBeenCalledWith({
       plan_digest: "plan-project",
@@ -377,15 +399,19 @@ describe("PlatformPanel", () => {
     renderPanel();
     await screen.findByText("包内容一致");
 
-    const exportButton = screen.getByRole("button", { name: "导出 profile" });
+    const exportButton = screen.getByRole("button", {
+      name: zh.skills.platform.exportNow,
+    });
     expect(exportButton).toBeDisabled();
     fireEvent.click(
-      screen.getByRole("button", { name: "添加 frozen catalog JSON" }),
+      screen.getByRole("button", { name: zh.skills.platform.addFrozenCatalog }),
     );
     await screen.findByText(paths.catalog, { selector: "code" });
     expect(api.openProfileDialog).toHaveBeenCalledWith("Frozen Catalog (JSON)");
     fireEvent.click(
-      screen.getByRole("button", { name: "选择 profile 输出路径" }),
+      screen.getByRole("button", {
+        name: zh.skills.platform.chooseExportOutput,
+      }),
     );
     await screen.findByText(paths.exportOutput, { selector: "code" });
     expect(api.saveProfileDialog).toHaveBeenCalledWith();
@@ -393,7 +419,7 @@ describe("PlatformPanel", () => {
     expect(exportButton).toBeDisabled();
 
     const approval = screen.getByRole("checkbox", {
-      name: "我批准将此 profile 写入所选输出路径。",
+      name: zh.skills.platform.approveExport,
     });
     fireEvent.click(approval);
     fireEvent.click(exportButton);
@@ -415,14 +441,18 @@ describe("PlatformPanel", () => {
     renderPanel();
     await screen.findByText("包内容一致");
     fireEvent.click(
-      screen.getByRole("button", { name: "选择 profile 输出路径" }),
+      screen.getByRole("button", {
+        name: zh.skills.platform.chooseExportOutput,
+      }),
     );
     await screen.findByText(paths.exportOutput, { selector: "code" });
     const approval = screen.getByRole("checkbox", {
-      name: "我批准将此 profile 写入所选输出路径。",
+      name: zh.skills.platform.approveExport,
     });
     fireEvent.click(approval);
-    fireEvent.click(screen.getByRole("button", { name: "导出 profile" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.exportNow }),
+    );
 
     await screen.findByText("missing_source: demo");
     expect(api.exportProfile).toHaveBeenCalledTimes(1);
@@ -431,7 +461,7 @@ describe("PlatformPanel", () => {
       frozen_catalogs: [],
       approved: true,
     });
-    expect(screen.queryByText("Portable profile 已导出")).toBeNull();
+    expect(screen.queryByText(zh.skills.platform.exportSuccess)).toBeNull();
     expect(approval).not.toBeChecked();
     expect(api.plan).not.toHaveBeenCalled();
     expect(api.apply).not.toHaveBeenCalled();
@@ -442,14 +472,16 @@ describe("PlatformPanel", () => {
     renderPanel();
     await selectLocalArtifacts();
     fireEvent.click(screen.getByRole("checkbox", { name: "Claude" }));
-    fireEvent.click(screen.getByRole("button", { name: "生成只读计划" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.previewPlan }),
+    );
 
     expect(await screen.findByText(/同名外来文件/)).toBeVisible();
     expect(
-      screen.queryByRole("button", { name: "批准当前 digest" }),
+      screen.queryByRole("button", { name: zh.skills.platform.approveCurrent }),
     ).toBeNull();
     expect(
-      screen.queryByRole("button", { name: "显式执行精确计划" }),
+      screen.queryByRole("button", { name: zh.skills.platform.applyExact }),
     ).toBeNull();
     expect(api.approve).not.toHaveBeenCalled();
     expect(api.apply).not.toHaveBeenCalled();
@@ -468,12 +500,16 @@ describe("PlatformPanel", () => {
     renderPanel();
     await createPlan();
     for (const message of ["grant expired", "grant replayed"]) {
-      fireEvent.click(screen.getByRole("button", { name: "批准当前 digest" }));
-      await screen.findByText("已取得当前精确计划的一次性 grant。");
-      fireEvent.click(screen.getByRole("button", { name: "显式执行精确计划" }));
+      fireEvent.click(
+        screen.getByRole("button", { name: zh.skills.platform.approveCurrent }),
+      );
+      await screen.findByText(zh.skills.platform.grantReady);
+      fireEvent.click(
+        screen.getByRole("button", { name: zh.skills.platform.applyExact }),
+      );
       await screen.findByText(message);
       expect(
-        screen.getByRole("button", { name: "显式执行精确计划" }),
+        screen.getByRole("button", { name: zh.skills.platform.applyExact }),
       ).toBeDisabled();
     }
     expect(api.apply).toHaveBeenCalledTimes(2);
@@ -532,8 +568,10 @@ describe("PlatformPanel", () => {
     expect(api.apply).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "执行恢复" })).toBeDisabled();
 
-    fireEvent.click(screen.getByRole("button", { name: "批准当前 digest" }));
-    await screen.findByText("已取得当前精确计划的一次性 grant。");
+    fireEvent.click(
+      screen.getByRole("button", { name: zh.skills.platform.approveCurrent }),
+    );
+    await screen.findByText(zh.skills.platform.grantReady);
     fireEvent.click(screen.getByRole("button", { name: "执行恢复" }));
     await screen.findByText("recovered");
     expect(api.recover).toHaveBeenNthCalledWith(2, {

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::config::get_app_config_dir;
 use crate::database::Database;
@@ -934,6 +934,609 @@ pub async fn platform_doctor(state: State<'_, AppState>) -> Result<PlatformDocto
         })
     })
     .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundledPlatformSkill {
+    pub name: String,
+    pub path: String,
+    pub description: String,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundledPlatformCatalog {
+    pub platform_root: String,
+    pub library_root: String,
+    pub installed_agents: Vec<String>,
+    pub global_claude_md_synced: bool,
+    pub skills: Vec<BundledPlatformSkill>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BundledSkillsYaml {
+    skills: Vec<BundledSkillYamlEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BundledSkillYamlEntry {
+    name: String,
+    source: BundledSkillSource,
+}
+
+#[derive(Debug, Deserialize)]
+struct BundledSkillSource {
+    kind: String,
+    #[serde(default)]
+    path: String,
+}
+
+fn resolve_bundled_platform_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let candidate = resource_dir.join("platform");
+        if candidate.join("catalog/skills.yaml").is_file() {
+            return Ok(candidate);
+        }
+    }
+    if let Some(workspace) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        let candidate = workspace.join("platform");
+        if candidate.join("catalog/skills.yaml").is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err("bundled_platform_catalog_not_found".to_owned())
+}
+
+fn read_skill_md_description(skill_dir: &Path) -> String {
+    let Ok(text) = fs::read_to_string(skill_dir.join("SKILL.md")) else {
+        return String::new();
+    };
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
+        return String::new();
+    };
+    let Some((frontmatter, _)) = rest.split_once("\n---") else {
+        return String::new();
+    };
+    let mut lines = frontmatter.lines().peekable();
+    while let Some(line) = lines.next() {
+        if let Some(raw) = line.trim_start().strip_prefix("description:") {
+            let val = raw.trim();
+            if matches!(val, ">" | ">-" | "|" | "|-") {
+                let mut parts = Vec::new();
+                while let Some(next) = lines.peek() {
+                    if next.starts_with(' ') || next.starts_with('\t') || next.trim().is_empty() {
+                        let trimmed = next.trim();
+                        if !trimmed.is_empty() {
+                            parts.push(trimmed.to_owned());
+                        }
+                        lines.next();
+                    } else {
+                        break;
+                    }
+                }
+                return parts.join(" ");
+            }
+            return val.trim_matches(|c| c == '"' || c == '\'').to_owned();
+        }
+    }
+    String::new()
+}
+
+fn load_bundled_self_skills(
+    platform_root: &Path,
+) -> Result<Vec<(String, String, PathBuf)>, String> {
+    let raw = fs::read_to_string(platform_root.join("catalog/skills.yaml"))
+        .map_err(|_| "bundled_skills_yaml_unreadable".to_owned())?;
+    let parsed: BundledSkillsYaml =
+        serde_yaml::from_str(&raw).map_err(|_| "bundled_skills_yaml_invalid".to_owned())?;
+    let mut out = Vec::new();
+    for entry in parsed.skills {
+        if entry.source.kind != "self" || entry.source.path.is_empty() {
+            continue;
+        }
+        let dir = platform_root.join("catalog").join(&entry.source.path);
+        if dir.join("SKILL.md").is_file() {
+            out.push((entry.name, entry.source.path, dir));
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn platform_bundled_skills(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BundledPlatformCatalog, String> {
+    let platform_root = resolve_bundled_platform_root(&app)?;
+    let entries = load_bundled_self_skills(&platform_root)?;
+    let library_root = get_app_config_dir().join("skills");
+    super::run_db_task::<_, String, _>(&state, move |state| {
+        let doctor_report = crate::skills_core::doctor(&state.db).ok();
+        let installed_names: std::collections::HashSet<String> = doctor_report
+            .as_ref()
+            .map(|doc| {
+                doc.library
+                    .iter()
+                    .map(|item| item.name.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active_set: std::collections::HashSet<String> = doctor_report
+            .as_ref()
+            .map(|doc| doc.in_use_agents.iter().cloned().collect())
+            .unwrap_or_default();
+        let installed_agents = detect_installed_skills_agents(&active_set);
+        let global_claude_md_synced = is_global_claude_md_synced(&platform_root);
+        let skills = entries
+            .into_iter()
+            .map(|(name, rel_path, dir)| {
+                let installed = installed_names.contains(&name.to_lowercase());
+                let description = read_skill_md_description(&dir);
+                BundledPlatformSkill {
+                    name,
+                    path: rel_path,
+                    description,
+                    installed,
+                }
+            })
+            .collect();
+        Ok(BundledPlatformCatalog {
+            platform_root: platform_root.to_string_lossy().into_owned(),
+            library_root: library_root.to_string_lossy().into_owned(),
+            installed_agents,
+            global_claude_md_synced,
+            skills,
+        })
+    })
+    .await
+}
+
+fn find_cli_binary(names: &[&str]) -> bool {
+    let home = crate::config::get_home_dir();
+    let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for extra in [
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        home.join(".local/bin"),
+        home.join(".npm-global/bin"),
+        home.join(".cargo/bin"),
+        home.join(".opencode/bin"),
+    ] {
+        if !search_dirs.contains(&extra) {
+            search_dirs.push(extra);
+        }
+    }
+    for dir in &search_dirs {
+        for bin in names {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_installed_skills_agents(active_set: &std::collections::HashSet<String>) -> Vec<String> {
+    const ALL_TOKENS: [&str; 19] = [
+        "claude",
+        "codex",
+        "gemini",
+        "grokbuild",
+        "opencode",
+        "hermes",
+        "pi",
+        "mcode",
+        "kimi",
+        "dsh",
+        "antigravity",
+        "omp",
+        "copilot",
+        "workbuddy",
+        "workbuddy-ai",
+        "codebuddy",
+        "zcode",
+        "qoder",
+        "cursor",
+    ];
+    let home = crate::config::get_home_dir();
+    let mut out = Vec::new();
+    for token in ALL_TOKENS {
+        if active_set.contains(token) {
+            out.push(token.to_owned());
+            continue;
+        }
+        let detected = match token {
+            "claude" => find_cli_binary(&["claude"]),
+            "codex" => find_cli_binary(&["codex"]),
+            "gemini" => find_cli_binary(&["gemini"]),
+            "grokbuild" => find_cli_binary(&["grok", "grokbuild"]),
+            "opencode" => {
+                find_cli_binary(&["opencode"]) || Path::new("/Applications/OpenCode.app").is_dir()
+            }
+            "hermes" => find_cli_binary(&["hermes"]),
+            "pi" => find_cli_binary(&["pi"]),
+            "mcode" => find_cli_binary(&["mcode"]),
+            "kimi" => find_cli_binary(&["kimi"]),
+            "dsh" => find_cli_binary(&["dsh"]),
+            "omp" => find_cli_binary(&["omp"]),
+            "copilot" => find_cli_binary(&["copilot"]),
+            "codebuddy" => find_cli_binary(&["codebuddy"]),
+            "zcode" => find_cli_binary(&["zcode"]) || Path::new("/Applications/ZCode.app").is_dir(),
+            "qoder" => find_cli_binary(&["qoder"]) || Path::new("/Applications/Qoder.app").is_dir(),
+            "cursor" => {
+                Path::new("/Applications/Cursor.app").is_dir() || find_cli_binary(&["cursor"])
+            }
+            "antigravity" => {
+                Path::new("/Applications/Antigravity.app").is_dir()
+                    || home.join(".gemini/antigravity").is_dir()
+                    || find_cli_binary(&["agy", "antigravity"])
+            }
+            "workbuddy" => Path::new("/Applications/WorkBuddy.app").is_dir(),
+            "workbuddy-ai" => Path::new("/Applications/WorkBuddy AI.app").is_dir(),
+            _ => false,
+        };
+        if detected {
+            out.push(token.to_owned());
+        }
+    }
+    out
+}
+
+fn is_global_claude_md_synced(platform_root: &Path) -> bool {
+    let Ok(expected) = fs::read_to_string(platform_root.join("governance/global/CLAUDE.md")) else {
+        return false;
+    };
+    let target = crate::config::get_home_dir().join(".claude/CLAUDE.md");
+    let Ok(meta) = target.symlink_metadata() else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(actual) = fs::read_to_string(&target) else {
+        return false;
+    };
+    actual.contains(expected.trim())
+}
+
+fn sync_global_claude_md_from(platform_root: &Path) -> Result<(), String> {
+    const START: &str = "<!-- cc-switch-platform:managed:start -->";
+    const END: &str = "<!-- cc-switch-platform:managed:end -->";
+    let expected = fs::read_to_string(platform_root.join("governance/global/CLAUDE.md"))
+        .map_err(|e| format!("read bundled CLAUDE.md: {e}"))?;
+    let block = format!("{START}\n{}\n{END}", expected.trim());
+    let claude_dir = crate::config::get_home_dir().join(".claude");
+    fs::create_dir_all(&claude_dir).map_err(|e| format!("create ~/.claude: {e}"))?;
+    let target = claude_dir.join("CLAUDE.md");
+    let next = if let Ok(meta) = target.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            // Replace legacy dev-rules symlink cleanly without modifying its old target.
+            fs::remove_file(&target)
+                .map_err(|e| format!("remove legacy CLAUDE.md symlink: {e}"))?;
+            format!("{block}\n")
+        } else if let Ok(existing) = fs::read_to_string(&target) {
+            if let (Some(s), Some(e)) = (existing.find(START), existing.find(END)) {
+                let after = &existing[e + END.len()..];
+                format!("{}{}{}", &existing[..s], block, after)
+            } else if existing.contains("dev-rules/global/CLAUDE.md") {
+                format!("{block}\n")
+            } else {
+                format!("{block}\n\n{existing}")
+            }
+        } else {
+            format!("{block}\n")
+        }
+    } else {
+        format!("{block}\n")
+    };
+    fs::write(&target, next).map_err(|e| format!("write ~/.claude/CLAUDE.md: {e}"))
+}
+
+#[tauri::command]
+pub async fn platform_sync_global_claude_md(app: tauri::AppHandle) -> Result<bool, String> {
+    let platform_root = resolve_bundled_platform_root(&app)?;
+    sync_global_claude_md_from(&platform_root)?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn platform_install_bundled_skills(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    names: Vec<String>,
+) -> Result<crate::skills_core::DoctorReport, String> {
+    let platform_root = resolve_bundled_platform_root(&app)?;
+    let entries = load_bundled_self_skills(&platform_root)?;
+    let by_name: BTreeMap<String, PathBuf> = entries
+        .into_iter()
+        .map(|(name, _, dir)| (name, dir))
+        .collect();
+    let requested: Vec<String> = if names.is_empty() {
+        by_name.keys().cloned().collect()
+    } else {
+        names
+    };
+    super::run_db_task::<_, String, _>(&state, move |state| {
+        let current = crate::skills_core::doctor(&state.db).map_err(|e| e.to_string())?;
+        let existing: std::collections::HashSet<String> = current
+            .library
+            .iter()
+            .map(|item| item.name.to_lowercase())
+            .collect();
+        let mut to_import = Vec::new();
+        let mut names_to_adopt = Vec::new();
+        for name in requested {
+            if existing.contains(&name.to_lowercase()) {
+                continue;
+            }
+            let dir = by_name
+                .get(&name)
+                .ok_or_else(|| format!("unknown_bundled_skill:{name}"))?;
+            names_to_adopt.push(name);
+            to_import.push(dir.clone());
+        }
+        // Cleanly replace legacy symlinks (from old dev-rules/agent-skills) in active agent
+        // skill directories so bundled platform skills can be projected without conflict.
+        if !names_to_adopt.is_empty() {
+            if let Ok(agents) = crate::skills_core::parse_agents(&current.in_use_agents) {
+                for agent in agents {
+                    if let Ok(root) = agent.projection_root() {
+                        for name in &names_to_adopt {
+                            let target = root.join(name);
+                            if let Ok(meta) = target.symlink_metadata() {
+                                if meta.file_type().is_symlink() {
+                                    let _ = fs::remove_file(&target);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            crate::skills_core::import_paths(&state.db, &to_import).map_err(|e| e.to_string())?;
+        }
+        if current.in_use_agents.iter().any(|a| a == "claude") {
+            let _ = sync_global_claude_md_from(&platform_root);
+        }
+        crate::skills_core::doctor(&state.db).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectGovernanceStatus {
+    pub path: String,
+    pub name: String,
+    pub is_git: bool,
+    pub branch: Option<String>,
+    /// "not_applied" | "outdated" | "up_to_date" | "not_git"
+    pub status: String,
+    pub installed_version: Option<String>,
+    pub bundled_version: String,
+}
+
+fn read_git_branch(project_root: &Path) -> (bool, Option<String>) {
+    let dot_git = project_root.join(".git");
+    if !dot_git.exists() {
+        return (false, None);
+    }
+    let head_path = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else if let Ok(text) = fs::read_to_string(&dot_git) {
+        if let Some(gitdir) = text.trim().strip_prefix("gitdir:") {
+            let p = PathBuf::from(gitdir.trim());
+            if p.is_absolute() {
+                p.join("HEAD")
+            } else {
+                project_root.join(p).join("HEAD")
+            }
+        } else {
+            return (true, None);
+        }
+    } else {
+        return (true, None);
+    };
+    let branch = fs::read_to_string(head_path).ok().and_then(|head| {
+        let trimmed = head.trim();
+        trimmed
+            .strip_prefix("ref: refs/heads/")
+            .map(str::to_owned)
+            .or_else(|| Some(trimmed.chars().take(10).collect()))
+    });
+    (true, branch)
+}
+
+fn inspect_project_sync(
+    platform_root: &Path,
+    project_root: &Path,
+) -> Result<ProjectGovernanceStatus, String> {
+    let envelope_bytes = fs::read(platform_root.join("catalog/release.json"))
+        .map_err(|_| "bundled_release_envelope_unavailable".to_owned())?;
+    let envelope: crate::platform::release::ReleaseEnvelope =
+        serde_json::from_slice(&envelope_bytes)
+            .map_err(|_| "bundled_release_envelope_invalid".to_owned())?;
+    let bundled_version = envelope.governance.version.clone();
+    let name = project_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project")
+        .to_owned();
+    let (is_git, branch) = read_git_branch(project_root);
+    if !is_git {
+        return Ok(ProjectGovernanceStatus {
+            path: project_root.to_string_lossy().into_owned(),
+            name,
+            is_git: false,
+            branch: None,
+            status: "not_git".to_owned(),
+            installed_version: None,
+            bundled_version,
+        });
+    }
+    let lock_path = project_root.join(governance::PROJECT_LOCK_PATH);
+    let installed_version = fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<governance::ProjectLock>(&raw).ok())
+        .map(|lock| lock.version);
+    let status = if !lock_path.is_file() {
+        "not_applied"
+    } else if governance::verify(project_root, &platform_root.join("governance")).is_ok()
+        && project_root
+            .join(".cc-switch/governance/governance.json")
+            .is_file()
+    {
+        "up_to_date"
+    } else {
+        "outdated"
+    };
+    Ok(ProjectGovernanceStatus {
+        path: project_root.to_string_lossy().into_owned(),
+        name,
+        is_git: true,
+        branch,
+        status: status.to_owned(),
+        installed_version,
+        bundled_version,
+    })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else if path.is_file() {
+            fs::copy(&path, &target).map_err(|e| format!("copy {}: {e}", target.display()))?;
+            #[cfg(unix)]
+            if let Ok(meta) = fs::metadata(&path) {
+                let _ = fs::set_permissions(&target, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn upsert_agents_managed_block(project_root: &Path, claude_md: &str) -> Result<(), String> {
+    const START: &str = "<!-- cc-switch-platform:managed:start -->";
+    const END: &str = "<!-- cc-switch-platform:managed:end -->";
+    let block = format!("{START}\n{}\n{END}", claude_md.trim());
+    let agents_path = project_root.join("AGENTS.md");
+    let next = if let Ok(existing) = fs::read_to_string(&agents_path) {
+        if let (Some(s), Some(e)) = (existing.find(START), existing.find(END)) {
+            let after = &existing[e + END.len()..];
+            format!("{}{}{}", &existing[..s], block, after)
+        } else {
+            format!("{block}\n\n{existing}")
+        }
+    } else {
+        format!("{block}\n")
+    };
+    fs::write(&agents_path, next).map_err(|e| format!("write AGENTS.md: {e}"))
+}
+
+#[tauri::command]
+pub async fn platform_inspect_project(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<ProjectGovernanceStatus, String> {
+    let platform_root = resolve_bundled_platform_root(&app)?;
+    let project_root = PathBuf::from(&path);
+    inspect_project_sync(&platform_root, &project_root)
+}
+
+#[tauri::command]
+pub async fn platform_apply_project(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<ProjectGovernanceStatus, String> {
+    let platform_root = resolve_bundled_platform_root(&app)?;
+    let project_root = PathBuf::from(&path);
+    if !project_root.join(".git").exists() {
+        return Err("所选目录不是 Git 仓库".to_owned());
+    }
+    let envelope_path = platform_root.join("catalog/release.json");
+    PlatformService::verify_release(&platform_root, &envelope_path)
+        .map_err(|e| format!("release_verify_failed: {e}"))?;
+    let envelope_bytes =
+        fs::read(&envelope_path).map_err(|_| "bundled_release_envelope_unavailable".to_owned())?;
+    let envelope: crate::platform::release::ReleaseEnvelope =
+        serde_json::from_slice(&envelope_bytes)
+            .map_err(|_| "bundled_release_envelope_invalid".to_owned())?;
+
+    // 1. Write .cc-switch/governance.lock.json
+    let lock = governance::ProjectLock {
+        version: envelope.governance.version,
+        digest: envelope.governance.proof.digest,
+        generator_contract: governance::builtin_generator_contract(),
+        legacy_gitlink: governance::LegacyGitlink {
+            path: "dev-rules".to_owned(),
+            revision: envelope.governance.legacy_gitlink,
+        },
+    };
+    let cc_switch_dir = project_root.join(".cc-switch");
+    fs::create_dir_all(&cc_switch_dir).map_err(|e| format!("create .cc-switch: {e}"))?;
+    let lock_json =
+        serde_json::to_string_pretty(&lock).map_err(|e| format!("serialize lock: {e}"))?;
+    fs::write(
+        project_root.join(governance::PROJECT_LOCK_PATH),
+        format!("{lock_json}\n"),
+    )
+    .map_err(|e| format!("write governance.lock.json: {e}"))?;
+
+    // 2. Sync .cc-switch/governance/ cleanly (excluding rules/ which go to .cursor/rules/)
+    let gov_src = platform_root.join("governance");
+    let gov_dst = cc_switch_dir.join("governance");
+    if gov_dst.exists() {
+        fs::remove_dir_all(&gov_dst).map_err(|e| format!("clean old governance: {e}"))?;
+    }
+    fs::create_dir_all(&gov_dst).map_err(|e| format!("create governance dir: {e}"))?;
+    for entry in fs::read_dir(&gov_src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name == "rules" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = gov_dst.join(&name);
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if src_path.is_file() {
+            fs::copy(&src_path, &dst_path).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 3. Sync .cursor/rules/*.mdc
+    let rules_src = gov_src.join("rules");
+    if rules_src.is_dir() {
+        let rules_dst = project_root.join(".cursor/rules");
+        fs::create_dir_all(&rules_dst).map_err(|e| format!("create .cursor/rules: {e}"))?;
+        for entry in fs::read_dir(&rules_src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.path().is_file() {
+                fs::copy(entry.path(), rules_dst.join(entry.file_name()))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    // 4. Upsert AGENTS.md managed block
+    if let Ok(claude_md) = fs::read_to_string(gov_src.join("global/CLAUDE.md")) {
+        upsert_agents_managed_block(&project_root, &claude_md)?;
+    }
+
+    // 5. Verify lock against bundled governance package
+    governance::verify(&project_root, &gov_src)
+        .map_err(|e| format!("governance_verify_failed: {e}"))?;
+
+    inspect_project_sync(&platform_root, &project_root)
 }
 
 fn passed(id: &str, summary: &str) -> PlatformCheck {

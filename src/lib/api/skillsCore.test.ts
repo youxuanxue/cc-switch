@@ -16,8 +16,10 @@ describe("skills core agent tokens", () => {
   it("lists Claude Code and Cursor as separate agents", () => {
     expect(SKILLS_CORE_AGENTS).toContain("claude");
     expect(SKILLS_CORE_AGENTS).toContain("cursor");
-    expect(skillsCoreAgentLabel("claude")).toBe("Claude");
+    expect(SKILLS_CORE_AGENTS).toContain("workbuddy-ai");
+    expect(skillsCoreAgentLabel("claude")).toBe("Claude Code");
     expect(skillsCoreAgentLabel("cursor")).toBe("Cursor");
+    expect(skillsCoreAgentLabel("workbuddy-ai")).toBe("WorkBuddy AI");
     expect(skillsCoreAgentLabel("grokbuild")).toBe("Grok Build");
     expect(Object.keys(SKILLS_CORE_AGENT_LABELS).sort()).toEqual(
       [...SKILLS_CORE_AGENTS].sort(),
