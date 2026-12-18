@@ -60,6 +60,36 @@ fn resolve_cache_root() -> PathBuf {
         .join("dev-boundary")
 }
 
+fn is_forbidden_bucket(path: &Path) -> bool {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Reject filesystem root or shallow top-level dirs like /tmp, /Users, /Volumes.
+    if canonical.components().count() <= 2 {
+        return true;
+    }
+    // Reject $HOME or any ancestor of $HOME.
+    if let Some(home) = dirs::home_dir() {
+        let home_canon = fs::canonicalize(&home).unwrap_or(home);
+        if home_canon.starts_with(&canonical) {
+            return true;
+        }
+    }
+    // Reject system temp directories.
+    let mut forbidden_temps = vec![
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/tmp"),
+        PathBuf::from("/private/var/tmp"),
+        std::env::temp_dir(),
+    ];
+    for t in forbidden_temps.drain(..) {
+        let tc = fs::canonicalize(&t).unwrap_or(t);
+        if canonical == tc {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_cleanable_buckets(root: &Path, include_env_overrides: bool) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
     let mut buckets = Vec::new();
@@ -70,8 +100,8 @@ fn collect_cleanable_buckets(root: &Path, include_env_overrides: bool) -> Vec<Pa
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return;
         }
-        // Guard: never clean inside a Git repository root.
-        if candidate.join(".git").exists() {
+        // Guard: never clean inside a Git repository root or system/home root.
+        if candidate.join(".git").exists() || is_forbidden_bucket(&candidate) {
             return;
         }
         let canonical = fs::canonicalize(&candidate).unwrap_or(candidate);
@@ -119,6 +149,26 @@ fn entry_size_bytes(path: &Path) -> u64 {
     total
 }
 
+fn latest_modified(path: &Path) -> Option<SystemTime> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut newest = meta.modified().ok()?;
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                if let Some(child_ts) = latest_modified(&entry.path()) {
+                    if child_ts > newest {
+                        newest = child_ts;
+                    }
+                }
+            }
+        }
+    }
+    Some(newest)
+}
+
 fn collect_stale_entries(buckets: &[PathBuf], cutoff: SystemTime) -> Vec<(PathBuf, u64)> {
     let mut stale = Vec::new();
     for bucket in buckets {
@@ -137,7 +187,7 @@ fn collect_stale_entries(buckets: &[PathBuf], cutoff: SystemTime) -> Vec<(PathBu
             if meta.is_dir() && path.join(".git").exists() {
                 continue;
             }
-            let Ok(modified) = meta.modified() else {
+            let Some(modified) = latest_modified(&path) else {
                 continue;
             };
             if modified < cutoff {
@@ -301,5 +351,43 @@ mod tests {
         assert_eq!(pruned.removed_entries, 0);
         assert!(external.exists());
         assert!(fake_repo.exists());
+    }
+
+    #[test]
+    fn rejects_system_temp_and_home_root_buckets() {
+        assert!(is_forbidden_bucket(Path::new("/")));
+        assert!(is_forbidden_bucket(&std::env::temp_dir()));
+        if let Some(home) = dirs::home_dir() {
+            assert!(is_forbidden_bucket(&home));
+        }
+    }
+
+    #[test]
+    fn preserves_directory_with_fresh_nested_file_even_if_parent_dir_is_old() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        let cargo_target = root.join("cargo/target");
+        let debug_deps = cargo_target.join("debug/deps");
+        fs::create_dir_all(&debug_deps).unwrap();
+
+        let fresh_rlib = debug_deps.join("active.rlib");
+        fs::write(&fresh_rlib, vec![b'a'; 1024]).unwrap();
+
+        // Advance logical "now" by 30 days so `debug/` directory mtime is 30d old,
+        // while `active.rlib` inside `debug/deps/` is freshly modified at `future_now`.
+        let future_now = SystemTime::now() + Duration::from_secs(30 * 86_400);
+        let file = fs::File::options().write(true).open(&fresh_rlib).unwrap();
+        file.set_times(FileTimes::new().set_modified(future_now))
+            .unwrap();
+
+        let buckets = collect_cleanable_buckets(root, false);
+        let scan = scan_buckets(root, &buckets, 14, future_now).unwrap();
+        assert_eq!(scan.stale_entries, 0);
+        assert_eq!(scan.reclaimable_bytes, 0);
+
+        let pruned = prune_buckets(&buckets, 14, future_now).unwrap();
+        assert_eq!(pruned.removed_entries, 0);
+        assert!(fresh_rlib.exists());
     }
 }
