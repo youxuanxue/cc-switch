@@ -294,6 +294,23 @@ export const handlers = [
 
   http.post(`${TAURI_ENDPOINT}/prune_session_storage`, () => success(0)),
 
+  http.post(`${TAURI_ENDPOINT}/scan_stale_build_caches`, () =>
+    success({
+      cacheRoot: "~/.cache/dev-boundary",
+      days: 14,
+      staleEntries: 0,
+      reclaimableBytes: 0,
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/prune_stale_build_caches`, () =>
+    success({
+      removedEntries: 0,
+      reclaimedBytes: 0,
+      errors: [],
+    }),
+  ),
+
   http.post(
     `${TAURI_ENDPOINT}/classify_session_live_states`,
     async ({ request }) => {

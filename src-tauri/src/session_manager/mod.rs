@@ -1,3 +1,4 @@
+pub mod build_cache;
 pub mod cache;
 pub mod codeg;
 pub mod content;

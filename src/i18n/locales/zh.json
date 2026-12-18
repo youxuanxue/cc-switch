@@ -1665,7 +1665,9 @@
       "git_busy": "Git 操作中或分支受保护",
       "unknown": "无法确认占用状态",
       "unmerged": "尚未确认合并",
-      "confirm": "确认清理"
+      "confirm": "确认清理",
+      "buildCaches": "过期构建缓存（Go / Cargo，超过 {{days}} 天，可回收 {{size}}）",
+      "buildCachesSummary": "已回收 Go / Cargo 构建缓存 {{size}}。"
     },
     "searchPlaceholder": "搜索标题、目录、首末消息或会话 ID",
     "searchPlaceholderContent": "搜索标题、目录、消息正文或会话 ID",
@@ -4049,7 +4051,6 @@
         "xj-review": "先跑机械门禁，再按风险分级做代码审查直到 merge-ready。",
         "upstream-merge": "标准化对齐外部上游仓库，保留 fork 历史与核心不变量。",
         "spec-pack": "通过苏格拉底式追问，把想法整理成可直接开发的分层 spec 包。",
-        "host-clean": "隔离并按天安全回收 Go / Cargo 构建缓存目录。",
         "clash-overlay": "将 Clash 订阅与本机自定义分流规则做确定性合并。",
         "secrets-bundle": "加密打包与还原跨机密钥与配置。",
         "egress-launcher": "强制 CLI 或桌面应用经固定代理出口启动并校验出口 IP。",

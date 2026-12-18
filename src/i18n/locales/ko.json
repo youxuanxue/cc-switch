@@ -1665,7 +1665,9 @@
       "git_busy": "Git 작업 중 또는 보호된 브랜치",
       "unknown": "사용 여부 확인 불가",
       "unmerged": "병합 미확인",
-      "confirm": "정리 확인"
+      "confirm": "정리 확인",
+      "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
+      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."
     },
     "searchPlaceholder": "제목, 폴더, 첫 번째/마지막 메시지 또는 세션 ID 검색",
     "searchPlaceholderContent": "제목, 폴더, 메시지 본문 또는 세션 ID 검색",
@@ -4060,7 +4062,6 @@
         "xj-review": "Run the checks, then review until the change is ready to merge.",
         "upstream-merge": "Align with an upstream repository while preserving fork history and core invariants.",
         "spec-pack": "Refine ideas through Socratic questioning into a layered spec pack ready for implementation.",
-        "host-clean": "Isolate and safely recycle stale Go / Cargo build caches by age.",
         "clash-overlay": "Deterministically merge a Clash subscription with custom local routing rules.",
         "secrets-bundle": "Encrypt, archive, and restore secrets and configs across machines.",
         "egress-launcher": "Launch CLI or desktop apps pinned to a fixed proxy egress and verify the exit IP.",

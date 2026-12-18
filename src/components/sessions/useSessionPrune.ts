@@ -49,12 +49,14 @@ export function useSessionPrune() {
     storage: boolean,
     onProgress: (done: number) => void,
     onDeleted: (keys: Set<string>) => void,
+    buildCacheDays?: number | null,
   ) => {
     const result = {
       sessions: 0,
       removed: 0,
       branchesRemoved: 0,
       storage: 0,
+      buildCacheReclaimedBytes: 0,
       errors: [] as string[],
     };
     try {
@@ -97,6 +99,12 @@ export function useSessionPrune() {
       }
       if (storage) {
         result.storage = await sessionsApi.pruneSessionStorage();
+      }
+      if (buildCacheDays && buildCacheDays > 0) {
+        const buildCache =
+          await sessionsApi.pruneStaleBuildCaches(buildCacheDays);
+        result.buildCacheReclaimedBytes = buildCache.reclaimedBytes;
+        result.errors.push(...buildCache.errors);
       }
     } catch (error) {
       result.errors.push(extractErrorMessage(error) || String(error));

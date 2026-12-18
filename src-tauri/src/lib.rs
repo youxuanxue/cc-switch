@@ -2029,6 +2029,8 @@ pub fn run() {
             commands::get_session_resume_state,
             commands::classify_session_live_states,
             commands::prune_session_storage,
+            commands::scan_stale_build_caches,
+            commands::prune_stale_build_caches,
             commands::classify_stale_registered_wts_worktrees,
             commands::remove_stale_registered_wts_worktrees,
             // Cursor Official auth and session recovery

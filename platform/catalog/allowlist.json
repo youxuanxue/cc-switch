@@ -16,7 +16,6 @@
         "catalog/clash-overlay",
         "catalog/egress-launcher",
         "catalog/git-worktree-submodule",
-        "catalog/host-clean",
         "catalog/lightsail-socks",
         "catalog/schemas/skills.schema.json",
         "catalog/secrets-bundle",
@@ -38,7 +37,7 @@
         "governance/scripts/preflight_common.py"
       ],
       "repository": "cc-switch",
-      "revision": "613d782bfaa8320da01065ee3fcf73dd2f9770e5"
+      "revision": "d7167958833d5e528674c5b1838d967055a0902b"
     }
   ]
 }

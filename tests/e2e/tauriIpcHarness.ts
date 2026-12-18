@@ -662,6 +662,19 @@ export async function installTauriIpcHarness(
           return { action: "launched", ptyId: "e2e-session-pty" };
         case "prune_session_storage":
           return 0;
+        case "scan_stale_build_caches":
+          return {
+            cacheRoot: "~/.cache/dev-boundary",
+            days: 14,
+            staleEntries: 0,
+            reclaimableBytes: 0,
+          };
+        case "prune_stale_build_caches":
+          return {
+            removedEntries: 0,
+            reclaimedBytes: 0,
+            errors: [],
+          };
         case "classify_stale_registered_wts_worktrees":
           return fixture.worktrees;
         case "remove_stale_registered_wts_worktrees": {

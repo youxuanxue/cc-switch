@@ -115,8 +115,8 @@ const bundledCatalog: BundledPlatformCatalog = {
       installed: true,
     },
     {
-      name: "host-clean",
-      path: "host-clean",
+      name: "clash-overlay",
+      path: "clash-overlay",
       description: "Go/Cargo cache boundary",
       installed: false,
     },
@@ -173,7 +173,7 @@ describe("SkillsCorePanel", () => {
     fireEvent.click(installAll);
     await waitFor(() => {
       expect(platformApi.installBundledSkills).toHaveBeenCalledWith([
-        "host-clean",
+        "clash-overlay",
       ]);
     });
   });
