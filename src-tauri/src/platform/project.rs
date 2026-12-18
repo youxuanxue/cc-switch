@@ -126,7 +126,7 @@ struct ManagedSkill {
 struct Plan {
     report: ProjectReport,
     operations: Vec<Operation>,
-    legacy_gitlink: LegacyGitlink,
+    legacy_gitlink: Option<LegacyGitlink>,
     expected_state: ProjectState,
     state_changed: bool,
 }
@@ -149,7 +149,8 @@ pub(crate) struct ProjectPrestate {
     version: String,
     digest: String,
     generator_contract: GeneratorContract,
-    legacy_gitlink: LegacyGitlink,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_gitlink: Option<LegacyGitlink>,
     entries: Vec<ProjectEntryPrestate>,
     absent_directories: Vec<String>,
     #[serde(default)]
@@ -284,8 +285,10 @@ impl ProjectPrestate {
         if self.version.is_empty()
             || !valid_hex(&self.digest)
             || self.generator_contract != governance::builtin_generator_contract()
-            || self.legacy_gitlink.path.is_empty()
-            || self.legacy_gitlink.revision.len() != 40
+            || self
+                .legacy_gitlink
+                .as_ref()
+                .is_some_and(|g| g.path.is_empty() || g.revision.len() != 40)
         {
             return Err(error(
                 ProjectErrorKind::Identity,
@@ -900,7 +903,7 @@ fn plan_canonical(
     Ok(Plan {
         report: ProjectReport { changed, ..report },
         operations,
-        legacy_gitlink: verified.legacy_gitlink().clone(),
+        legacy_gitlink: verified.legacy_gitlink().cloned(),
         expected_state,
         state_changed,
     })
@@ -2446,10 +2449,13 @@ mod tests {
                 version: envelope.governance.version,
                 digest: envelope.governance.proof.digest,
                 generator_contract: builtin_generator_contract(),
-                legacy_gitlink: LegacyGitlink {
-                    path: "vendor/dev-rules".to_string(),
-                    revision: envelope.governance.legacy_gitlink,
-                },
+                legacy_gitlink: envelope
+                    .governance
+                    .legacy_gitlink
+                    .map(|revision| LegacyGitlink {
+                        path: "vendor/dev-rules".to_string(),
+                        revision,
+                    }),
             };
             write(
                 &self.project.join(PROJECT_LOCK_PATH),
@@ -2790,7 +2796,10 @@ mod tests {
         changed_identity.version.push_str("-swapped");
         assert_ne!(changed_identity.digest().unwrap(), digest);
         let mut changed_gitlink = approved.clone();
-        changed_gitlink.legacy_gitlink.revision = "f".repeat(40);
+        changed_gitlink.legacy_gitlink = Some(LegacyGitlink {
+            path: "vendor/dev-rules".to_string(),
+            revision: "f".repeat(40),
+        });
         assert_ne!(changed_gitlink.digest().unwrap(), digest);
         let mut changed_root = approved;
         changed_root.project_root.push("another-project");

@@ -534,25 +534,39 @@ def verify_envelope(root: Path, files: dict[str, dict[str, object]], skills: lis
                 f"self package proof mismatch: {package['name']}")
 
     governance = release["governance"]
-    exact_keys(governance, {"path", "version", "generator_contract", "legacy_gitlink", "proof"},
-               "release governance")
+    gov_keys = set(governance.keys())
+    require(
+        gov_keys in (
+            {"path", "version", "generator_contract", "proof"},
+            {"path", "version", "generator_contract", "legacy_gitlink", "proof"},
+        ),
+        "release governance keys mismatch",
+    )
     require(governance["path"] == "governance" and governance["version"] == release["version"] and
             governance["generator_contract"] == "platform-generator-v1", "governance release identity drift")
     require(proof(files, "governance/") == governance["proof"], "governance proof mismatch")
     contract = load_json(root / "governance/governance.json")
-    exact_keys(contract, {"schema", "version", "generator_contract", "legacy_gitlink", "legacy_sync_enabled",
-                          "arbitrary_package_commands", "generated_preflight"}, "governance contract")
+    contract_keys = set(contract.keys())
+    require(
+        contract_keys in (
+            {"schema", "version", "generator_contract", "legacy_sync_enabled",
+             "arbitrary_package_commands", "generated_preflight"},
+            {"schema", "version", "generator_contract", "legacy_gitlink", "legacy_sync_enabled",
+             "arbitrary_package_commands", "generated_preflight"},
+        ),
+        "governance contract keys mismatch",
+    )
     require(contract["schema"] == "platform-governance-v1" and
             contract["version"] == release["version"] and
             contract["generator_contract"] == governance["generator_contract"] and
-            contract["legacy_gitlink"] == governance["legacy_gitlink"] and
+            contract.get("legacy_gitlink") == governance.get("legacy_gitlink") and
             contract["legacy_sync_enabled"] is False and
             contract["arbitrary_package_commands"] is False and
             contract["generated_preflight"] == "templates/preflight.sh", "governance lock mismatch")
     dev_rules = [revision for repository, revision in sources if repository == "dev-rules"]
     if dev_rules:
-        require(dev_rules == [governance["legacy_gitlink"]], "governance source lock mismatch")
-    else:
+        require(dev_rules == [governance.get("legacy_gitlink")], "governance source lock mismatch")
+    elif "legacy_gitlink" in governance:
         require(isinstance(governance["legacy_gitlink"], str)
                 and bool(HEX_40.fullmatch(governance["legacy_gitlink"])),
                 "governance source lock mismatch")

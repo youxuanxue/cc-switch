@@ -325,10 +325,12 @@ fn run_init_lock(args: &[String]) -> CliResult<Value> {
         version: envelope.governance.version,
         digest: envelope.governance.proof.digest,
         generator_contract: super::governance::builtin_generator_contract(),
-        legacy_gitlink: super::governance::LegacyGitlink {
-            path: legacy_path.to_owned(),
-            revision: envelope.governance.legacy_gitlink,
-        },
+        legacy_gitlink: envelope.governance.legacy_gitlink.map(|revision| {
+            super::governance::LegacyGitlink {
+                path: legacy_path.to_owned(),
+                revision,
+            }
+        }),
     };
     let lock_path = project_root.join(super::governance::PROJECT_LOCK_PATH);
     if lock_path.exists() && !force {
@@ -857,10 +859,13 @@ mod tests {
             version: envelope.governance.version,
             digest: envelope.governance.proof.digest,
             generator_contract: builtin_generator_contract(),
-            legacy_gitlink: LegacyGitlink {
-                path: "vendor/dev-rules".to_owned(),
-                revision: envelope.governance.legacy_gitlink,
-            },
+            legacy_gitlink: envelope
+                .governance
+                .legacy_gitlink
+                .map(|revision| LegacyGitlink {
+                    path: "vendor/dev-rules".to_owned(),
+                    revision,
+                }),
         };
         let path = project.join(PROJECT_LOCK_PATH);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
