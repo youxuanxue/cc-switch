@@ -419,7 +419,6 @@ export default function PlatformPanel({
       governance.version.trim() &&
       governance.digest.trim() &&
       governance.generator_contract.trim() &&
-      governance.legacy_gitlink.trim() &&
       project.path &&
       project.id.trim(),
   );
@@ -439,9 +438,13 @@ export default function PlatformPanel({
       setResult(null);
       setGrant(null);
       try {
+        const normalizedGovernance: PlatformGovernanceRef = {
+          ...governance,
+          legacy_gitlink: governance.legacy_gitlink?.trim() || undefined,
+        };
         const next = await platformApi.plan({
           release,
-          governance: action === "project_apply" ? governance : null,
+          governance: action === "project_apply" ? normalizedGovernance : null,
           project: action === "project_apply" ? project : null,
           profile: action === "profile_restore" ? profile : null,
           targets: action === "profile_restore" ? selectedTargets : [],

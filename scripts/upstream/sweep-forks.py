@@ -40,6 +40,7 @@ class ForkSpec:
     clone_url: str
     parent_clone_url: str
     private: bool = False
+    has_issues: bool = True
 
 
 @dataclass
@@ -98,6 +99,7 @@ def _parse_fork_spec(repo: dict[str, Any]) -> ForkSpec | None:
         clone_url=repo.get("clone_url") or f"https://github.com/{repo['full_name']}.git",
         parent_clone_url=parent.get("clone_url") or f"https://github.com/{parent['full_name']}.git",
         private=bool(repo.get("private", False)),
+        has_issues=bool(repo.get("has_issues", True)),
     )
 
 
@@ -253,24 +255,23 @@ def preview_merge_conflicts(fork: ForkSpec) -> tuple[str, list[str]]:
     """Best-effort `git merge-tree --write-tree` conflict preview in a temp bare repo."""
     token = os.environ.get("GH_TOKEN", "").strip()
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    origin_url = fork.clone_url
-    parent_url = fork.parent_clone_url
-    if token and origin_url.startswith("https://github.com/"):
-        origin_url = origin_url.replace("https://github.com/", f"https://x-access-token:{token}@github.com/", 1)
-    if token and parent_url.startswith("https://github.com/"):
-        parent_url = parent_url.replace("https://github.com/", f"https://x-access-token:{token}@github.com/", 1)
+    git_auth = (
+        ["-c", "credential.helper=!f() { echo username=x-access-token; echo password=\"$GH_TOKEN\"; }; f"]
+        if token
+        else []
+    )
 
     with tempfile.TemporaryDirectory(prefix="fork-sweep-") as tmp:
         repo_dir = Path(tmp)
         if _run(["git", "init", "--bare", "--quiet"], cwd=repo_dir, env=env).returncode != 0:
             return "unavailable", []
         f1 = _run(
-            ["git", "fetch", "--quiet", "--filter=blob:none", origin_url, f"{fork.default_branch}:refs/heads/fork"],
+            ["git", *git_auth, "fetch", "--quiet", "--filter=blob:none", fork.clone_url, f"{fork.default_branch}:refs/heads/fork"],
             cwd=repo_dir,
             env=env,
         )
         f2 = _run(
-            ["git", "fetch", "--quiet", "--filter=blob:none", parent_url, f"{fork.parent_default_branch}:refs/heads/upstream"],
+            ["git", *git_auth, "fetch", "--quiet", "--filter=blob:none", fork.parent_clone_url, f"{fork.parent_default_branch}:refs/heads/upstream"],
             cwd=repo_dir,
             env=env,
         )
@@ -357,6 +358,9 @@ def process_fork(
     preview_conflicts: bool = True,
     run_url: str = "",
 ) -> str:
+    if not fork.has_issues:
+        return "skip (issues disabled)"
+
     behind_by, ahead_by, commits = host.compare_upstream(fork)
     existing = host.list_tracking_issues(fork.full_name)
 
@@ -491,14 +495,28 @@ def run_selftest() -> int:
     assert is_excluded(fork, parse_excludes("example/demo-fork"))
     assert not is_excluded(fork, parse_excludes("other-repo"))
 
-    # 6. Workflow file sanity check
+    # 6. Fork with issues disabled is skipped cleanly without failing
+    no_issues_fork = ForkSpec(
+        full_name="example/no-issues-fork",
+        default_branch="main",
+        parent_full_name="upstream/demo",
+        parent_default_branch="main",
+        clone_url="https://github.com/example/no-issues-fork.git",
+        parent_clone_url="https://github.com/upstream/demo.git",
+        has_issues=False,
+    )
+    assert process_fork(host, no_issues_fork, preview_conflicts=False) == "skip (issues disabled)"
+
+    # 7. Workflow file sanity check (no direct ${{ inputs.* }} injection in run block)
     wf = Path(__file__).resolve().parents[2] / WORKFLOW_RELPATH
     wf_text = wf.read_text(encoding="utf-8")
     assert "sweep-forks.py" in wf_text
+    assert "INPUT_REPO" in wf_text
+    assert 'args=(--repo "${{' not in wf_text
     assert "git merge --no-ff" not in wf_text
     assert "dev-rules" not in wf_text
 
-    print("sweep-forks selftest: PASS (6/6)")
+    print("sweep-forks selftest: PASS (7/7)")
     return 0
 
 

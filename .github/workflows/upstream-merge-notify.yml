@@ -45,15 +45,18 @@ jobs:
           # back to github.token and checks this repository only.
           GH_TOKEN: ${{ secrets.FORK_SWEEP_TOKEN || secrets.UPSTREAM_MERGE_GH_TOKEN || github.token }}
           FORK_SWEEP_EXCLUDE: ${{ vars.FORK_SWEEP_EXCLUDE }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          INPUT_REPO: ${{ inputs.repo }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           unset GITHUB_TOKEN
-          args=(--owner "${{ github.repository_owner }}")
-          if [ -n "${{ inputs.repo }}" ]; then
-            args=(--repo "${{ inputs.repo }}")
+          args=(--owner "$REPO_OWNER")
+          if [ -n "${INPUT_REPO:-}" ]; then
+            args=(--repo "$INPUT_REPO")
           fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "${INPUT_DRY_RUN:-}" = "true" ]; then
             args+=(--dry-run)
           fi
           python3 scripts/upstream/sweep-forks.py "${args[@]}"
