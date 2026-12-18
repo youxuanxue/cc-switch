@@ -598,6 +598,34 @@ export const handlers = [
   http.post(`${TAURI_ENDPOINT}/remove_from_failover_queue`, () =>
     success(true),
   ),
+  http.post(`${TAURI_ENDPOINT}/platform_bundled_skills`, () =>
+    success({
+      platform_root: "/mock/platform",
+      library_root: "/mock/.cc-switch/skills",
+      installed_agents: [],
+      global_claude_md_synced: true,
+      skills: [],
+    }),
+  ),
+  http.post(`${TAURI_ENDPOINT}/platform_sync_global_claude_md`, () =>
+    success(true),
+  ),
+  http.post(`${TAURI_ENDPOINT}/platform_install_bundled_skills`, () =>
+    success({
+      schema: 1,
+      open: true,
+      follow_catalog: true,
+      catalog_ref: { repo: "", revision: "" },
+      in_use_agents: [],
+      library: [],
+      projections: [],
+      foreign: [],
+      broken: [],
+      duplicate: [],
+      legacy_writers_stopped: [],
+      reload: [],
+    }),
+  ),
 
   http.post(`${TAURI_ENDPOINT}/get_provider_health`, () =>
     success({

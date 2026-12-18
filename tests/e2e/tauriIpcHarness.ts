@@ -231,6 +231,10 @@ export async function installTauriIpcHarness(
       pickedProfiles: [...fixture.pickedProfiles],
       pickedProfileOutputs: [...fixture.pickedProfileOutputs],
       platformDoctor: { ...fixture.platform.doctor },
+      globalClaudeMdSynced: false,
+      installedBundled: [] as string[],
+      inUseAgents: ["claude"] as string[],
+      appliedProjects: [] as string[],
       grants: [] as PlatformGrant[],
       nextPlanIndex: 0,
       nextGrantNonce: 1,
@@ -439,6 +443,94 @@ export async function installTauriIpcHarness(
           };
         case "platform_doctor":
           return { ...state.platformDoctor };
+        case "platform_bundled_skills":
+          return {
+            platform_root: "/offline/platform",
+            library_root: "/home/e2e/.cc-switch/skills",
+            installed_agents: ["claude", "codex", "cursor"],
+            global_claude_md_synced: Boolean(state.globalClaudeMdSynced),
+            skills: [
+              {
+                name: "xj-review",
+                path: "xj-review",
+                description: "Code review to merge-ready.",
+                installed: state.installedBundled.includes("xj-review"),
+              },
+              {
+                name: "git-worktree-submodule",
+                path: "git-worktree-submodule",
+                description: "Manage shared-submodule worktrees.",
+                installed: state.installedBundled.includes(
+                  "git-worktree-submodule",
+                ),
+              },
+            ],
+          };
+        case "platform_install_bundled_skills": {
+          const names = (rawPayload.names as string[] | undefined) ?? [];
+          for (const n of names) {
+            if (!state.installedBundled.includes(n)) {
+              state.installedBundled.push(n);
+            }
+          }
+          if (state.inUseAgents.includes("claude")) {
+            state.globalClaudeMdSynced = true;
+          }
+          return {
+            schema: 1,
+            open: true,
+            follow_catalog: true,
+            catalog_ref: { repo: "", revision: "" },
+            in_use_agents: [...state.inUseAgents],
+            library: state.installedBundled.map((name) => ({
+              name,
+              provenance: "local-draft",
+              behind_catalog: false,
+            })),
+            projections: state.inUseAgents.map((agent) => ({
+              agent,
+              aligned: true,
+              skill_count: state.installedBundled.length,
+              description_chars: 100,
+            })),
+            foreign: [],
+            broken: [],
+            duplicate: [],
+            legacy_writers_stopped: [],
+            reload: [],
+          };
+        }
+        case "platform_sync_global_claude_md":
+          state.globalClaudeMdSynced = true;
+          return true;
+        case "platform_inspect_project": {
+          const path = String(rawPayload.path ?? "");
+          const applied = state.appliedProjects.includes(path);
+          return {
+            path,
+            name: path.split("/").filter(Boolean).pop() ?? "project",
+            is_git: true,
+            branch: "main",
+            status: applied ? "up_to_date" : "not_applied",
+            installed_version: applied ? "2026-12-17-production.2" : null,
+            bundled_version: "2026-12-17-production.2",
+          };
+        }
+        case "platform_apply_project": {
+          const path = String(rawPayload.path ?? "");
+          if (!state.appliedProjects.includes(path)) {
+            state.appliedProjects.push(path);
+          }
+          return {
+            path,
+            name: path.split("/").filter(Boolean).pop() ?? "project",
+            is_git: true,
+            branch: "main",
+            status: "up_to_date",
+            installed_version: "2026-12-17-production.2",
+            bundled_version: "2026-12-17-production.2",
+          };
+        }
         case "platform_export": {
           const request = rawPayload.request as {
             output: string;
@@ -737,18 +829,6 @@ export async function installTauriIpcHarness(
     };
     browserWindow.isTauri = true;
   }, initialState);
-}
-
-export async function releaseDeferredInvoke(
-  page: Page,
-  command: string,
-): Promise<number> {
-  return await page.evaluate((commandToRelease) => {
-    const browserWindow = window as typeof window & {
-      __CC_SWITCH_E2E__?: { release: (command: string) => number };
-    };
-    return browserWindow.__CC_SWITCH_E2E__?.release(commandToRelease) ?? 0;
-  }, command);
 }
 
 export async function getRecordedInvokes(

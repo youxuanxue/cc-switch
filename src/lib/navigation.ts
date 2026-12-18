@@ -22,6 +22,7 @@ export type GlobalPage =
   | "mcp"
   | "skills"
   | "skillsDiscovery"
+  | "projects"
   | "plugins"
   | "prompts"
   | "sessions"

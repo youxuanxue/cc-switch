@@ -185,6 +185,8 @@ describe("Tauri command registry", () => {
       "get_skill_backups (only via unused skillsApi.getBackups)",
       "resync_skills_to_apps (only via unused skillsApi.resyncToApps)",
       "scan_unmanaged_skills (only via unused skillsApi.scanUnmanaged)",
+      "skills_core_install (only via unused skillsCoreApi.install)",
+      "skills_core_preview_open (only via unused skillsCoreApi.previewOpen)",
       "skills_core_save_local_draft (only via unused skillsCoreApi.saveLocalDraft)",
     ]);
   });

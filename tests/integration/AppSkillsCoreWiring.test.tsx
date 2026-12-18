@@ -133,14 +133,10 @@ describe("App skills route wires SkillsCorePanel", () => {
     const main = document.getElementById("main-content");
     expect(main).not.toBeNull();
     expect(
-      await within(main as HTMLElement).findByRole("heading", {
-        name: "First time: pick in-use agents",
-      }),
+      await within(main as HTMLElement).findByText(/Installed AI Tools/),
     ).toBeInTheDocument();
     expect(
-      await within(main as HTMLElement).findByRole("heading", {
-        name: "Production cutover",
-      }),
+      await within(main as HTMLElement).findByText(en.skills.core.library),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("skills-core-panel")).not.toBeInTheDocument();
   });

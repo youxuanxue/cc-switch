@@ -52,6 +52,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "resources": {
+      "../platform": "platform"
+    },
     "windows": {
       "wix": {
         "template": "wix/per-user-main.wxs"

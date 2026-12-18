@@ -16,6 +16,7 @@ import {
   ArrowLeft,
   Combine,
   Download,
+  FolderGit2,
   RefreshCw,
   Wrench,
   ExternalLink,
@@ -25,6 +26,7 @@ import {
   Search,
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import ProjectsGovernancePage from "./components/projects/ProjectsGovernancePage";
 import type { Provider, VisibleApps } from "@/types";
 import { KNOWN_APP_TYPES, type AppTypeFilter } from "@/types/usage";
 import type { EnvConflict } from "@/types/env";
@@ -2008,6 +2010,8 @@ function App() {
                 ref={skillsCorePanelRef}
                 onOpenDiscovery={handleOpenSkillsDiscovery}
                 onInteractionBlockedChange={setSkillsManagementBusy}
+                visibleApps={visibleApps}
+                appOrder={settingsData?.appOrder}
               />
             </div>
           </>
@@ -2029,7 +2033,7 @@ function App() {
                 </Button>
               }
               icon={<Wrench className="h-5 w-5" strokeWidth={1.5} />}
-              title={t("skills.title")}
+              title={t("skills.discover")}
               actions={
                 <>
                   {getSkillsPageHeaderActions(skillsDiscoverySource).map(
@@ -2059,6 +2063,18 @@ function App() {
                 }
                 onSourceChange={setSkillsDiscoverySource}
               />
+            </div>
+          </>
+        );
+      case "projects":
+        return (
+          <>
+            <AppPageHeader
+              icon={<FolderGit2 className="h-5 w-5" strokeWidth={1.5} />}
+              title={t("projects.title")}
+            />
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <ProjectsGovernancePage />
             </div>
           </>
         );

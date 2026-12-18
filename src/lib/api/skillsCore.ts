@@ -1,34 +1,44 @@
 import { invoke } from "@tauri-apps/api/core";
+import { APP_IDS_WITH } from "@/config/appSpecs";
+import type { AppId } from "./types";
 
-export const SKILLS_CORE_AGENTS = [
-  "claude",
+/** Map a sidebar AppId to its skills_core AgentToken (only `agy` uses legacy token `antigravity`). */
+export function appIdToSkillsCoreAgent(appId: AppId): string {
+  return appId === "agy" ? "antigravity" : appId;
+}
+
+/** SSOT: all sidebar apps with `APP_SPECS[app].skills === true`, plus standalone IDE `cursor`. */
+export const SKILLS_CORE_AGENTS: readonly string[] = [
+  ...APP_IDS_WITH.skills.map(appIdToSkillsCoreAgent),
+  "workbuddy-ai",
   "cursor",
-  "codex",
-  "gemini",
-  "grokbuild",
-  "opencode",
-  "hermes",
-  "pi",
-  "antigravity",
-] as const;
+];
 
-export type SkillsCoreAgent = (typeof SKILLS_CORE_AGENTS)[number];
-
-/** Fallback product names. CLI tokens stay as-is. */
-export const SKILLS_CORE_AGENT_LABELS: Record<SkillsCoreAgent, string> = {
-  claude: "Claude",
-  cursor: "Cursor",
+/** Fallback product names matching the sidebar. CLI tokens stay as-is. */
+export const SKILLS_CORE_AGENT_LABELS: Record<string, string> = {
+  claude: "Claude Code",
   codex: "Codex",
-  gemini: "Gemini",
+  gemini: "Gemini CLI",
   grokbuild: "Grok Build",
   opencode: "OpenCode",
   hermes: "Hermes",
   pi: "Pi",
+  mcode: "MiniMax Code",
+  kimi: "Kimi Code",
+  dsh: "DeepSeek Harness",
   antigravity: "Antigravity",
+  omp: "Oh My Pi",
+  copilot: "GitHub Copilot CLI",
+  workbuddy: "WorkBuddy",
+  "workbuddy-ai": "WorkBuddy AI",
+  codebuddy: "CodeBuddy CLI",
+  zcode: "ZCode",
+  qoder: "Qoder CLI",
+  cursor: "Cursor",
 };
 
 export function skillsCoreAgentLabel(token: string): string {
-  return SKILLS_CORE_AGENT_LABELS[token as SkillsCoreAgent] ?? token;
+  return SKILLS_CORE_AGENT_LABELS[token] ?? token;
 }
 
 export interface SkillsCoreCatalogRef {
