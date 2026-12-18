@@ -18,7 +18,6 @@
         "catalog/git-worktree-submodule",
         "catalog/lightsail-socks",
         "catalog/schemas/skills.schema.json",
-        "catalog/secrets-bundle",
         "catalog/skills.yaml",
         "catalog/spec-pack",
         "catalog/upstream-merge",
@@ -37,7 +36,7 @@
         "governance/scripts/preflight_common.py"
       ],
       "repository": "cc-switch",
-      "revision": "d7167958833d5e528674c5b1838d967055a0902b"
+      "revision": "be33b95edcc0b87f626a3ccef01a7058544fcfa4"
     }
   ]
 }

@@ -416,6 +416,29 @@ export async function installTauriIpcHarness(
           return false;
         case "get_skills_migration_result":
           return null;
+        case "list_secrets_bundle_candidates":
+          return [];
+        case "inspect_secrets_bundle_path":
+          return {
+            id: `custom:${String(rawPayload.path ?? "custom")}`,
+            relPath: String(rawPayload.path ?? "custom"),
+            kind: "file",
+            exists: true,
+            sizeBytes: 128,
+            fileCount: 1,
+            isCustom: true,
+          };
+        case "export_secrets_bundle":
+          return {
+            outputPath: String(rawPayload.outputPath ?? "/tmp/bundle.enc"),
+            fileCount: 1,
+            totalBytes: 128,
+            sha256: "e2e",
+          };
+        case "preview_secrets_bundle":
+          return { createdAt: "2026-12-18T00:00:00Z", entries: [] };
+        case "restore_secrets_bundle":
+          return { restoredCount: 0, restoredBytes: 0 };
         case "skills_core_doctor":
           if (fixture.skillsCoreDoctorError) {
             throw new Error(fixture.skillsCoreDoctorError);

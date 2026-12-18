@@ -1721,17 +1721,17 @@ mod tests {
     fn verifies_committed_real_platform_content() {
         let root = real_platform();
         let report = verify(&root, &envelope_path(&root)).unwrap();
-        assert_eq!(report.version, "2026-12-18-production.4");
+        assert_eq!(report.version, "2026-12-18-production.5");
         assert_eq!(
             report.digest,
-            "c0a924be3a399416af95352dd8cf93d3b408bc4afad98cac1d2bdcef4d74ed33"
+            "86fcc2f2da1000bfa12d64d629b2087ed09eb1bbd4a22f55de1663fe4236177b"
         );
-        assert_eq!(report.self_packages, 8);
+        assert_eq!(report.self_packages, 7);
         assert_eq!(report.git_packages, 0);
         assert_eq!(report.not_offline_verified, 0);
         assert_eq!(report.external_packages_not_read, 0);
         assert_eq!(report.infra_source_snapshots, 0);
-        assert_eq!(report.provenance_files_checked, 47);
+        assert_eq!(report.provenance_files_checked, 43);
         assert!(!report.git_packages_verified);
         assert_eq!(report.license_conclusion, "NOASSERTION");
         assert_eq!(report.distribution_clearance, "not_granted");

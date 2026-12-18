@@ -1374,6 +1374,32 @@
       "symlink": "软连接",
       "copy": "文件复制",
       "symlinkHint": "软连接节省磁盘空间并支持实时同步。注意：Windows 可能需要管理员权限或开启开发者模式"
+    },
+    "secretsBundle": {
+      "title": "跨机密钥加密备份",
+      "description": "勾选 $HOME 下的本地配置文件或目录，使用 AES-256-CBC（PBKDF2）加密打包为 .enc 文件，或在换机时解密预览并按项还原。",
+      "packTitle": "打包与加密导出",
+      "packHint": "勾选预设项，或补充添加 $HOME 下的自定义文件/目录参与加密打包。",
+      "addFile": "添加文件",
+      "addFolder": "添加目录",
+      "kindDir": "目录",
+      "kindFile": "文件",
+      "missing": "本机未找到",
+      "removeCustom": "移除自定义项",
+      "addedCustomToast": "已添加 ~/{{path}}",
+      "passphrasePlaceholder": "输入加密口令（至少 4 位）",
+      "passphraseTooShort": "请输入至少 4 位口令。",
+      "exportButton": "加密导出（{{count}} 项，{{size}}）",
+      "exportSuccess": "已导出加密备份包（{{count}} 个文件，{{size}}）",
+      "restoreTitle": "解密预览与还原",
+      "restoreHint": "选择 .enc 加密包并输入口令，先预览清单再确认覆盖或新增还原。",
+      "selectBundle": "选择 .enc 文件",
+      "restorePassphrasePlaceholder": "输入解密口令",
+      "previewButton": "解密预览",
+      "statusOverwrite": "覆盖已有",
+      "statusNew": "新建",
+      "confirmRestore": "确认还原已选（{{count}}）",
+      "restoreSuccess": "已还原 {{count}} 个文件（{{size}}）"
     }
   },
   "apps": {
@@ -4052,7 +4078,6 @@
         "upstream-merge": "标准化对齐外部上游仓库，保留 fork 历史与核心不变量。",
         "spec-pack": "通过苏格拉底式追问，把想法整理成可直接开发的分层 spec 包。",
         "clash-overlay": "将 Clash 订阅与本机自定义分流规则做确定性合并。",
-        "secrets-bundle": "加密打包与还原跨机密钥与配置。",
         "egress-launcher": "强制 CLI 或桌面应用经固定代理出口启动并校验出口 IP。",
         "lightsail-socks": "建立参数化的远程 SOCKS5 隧道供本机出口复用。"
       },
