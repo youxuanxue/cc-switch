@@ -31,9 +31,9 @@
         "path": "catalog/git-worktree-submodule",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "e2bc9298c5ac1ed8a45ed707aa389ed3460a8215e874fd15c28f517506ee1de2",
-          "file_count": 3,
-          "size": 72968
+          "digest": "7de3a05f8c4eab55a2b1693541e60ed092bf93fb5ab39af39c36430fbf43664d",
+          "file_count": 2,
+          "size": 71139
         }
       },
       {
@@ -101,7 +101,7 @@
     "size": 942,
     "skill_count": 9
   },
-  "digest": "79e56856e1b9087ac34f6c4a77bdbf7d1b4ae0a8725bcfbca2c99d1e52ad88b3",
+  "digest": "fa26676fa86bb69600a07a958515f907c7da5b26d46bb80ab53649fa9ff0a580",
   "digest_algorithm": "sha256-tree-v1",
   "exclusions": "catalog/exclusions.json",
   "execution_enabled": false,
@@ -111,21 +111,21 @@
     "path": "governance",
     "proof": {
       "algorithm": "sha256-tree-v1",
-      "digest": "e509fe8f1c721761585341d0cfbff9ed0bbf070e6df82c0eae35425198fe018f",
+      "digest": "a7a7a081f02008770195d51bbb3fb9f375858a0984b855dd611f16426acab69c",
       "file_count": 14,
-      "size": 73928
+      "size": 74502
     },
     "version": "2026-12-17-production.2"
   },
   "infra_source_snapshots": [],
-  "proof_file_count": 56,
+  "proof_file_count": 55,
   "proof_scope": {
     "exclude": [
       "catalog/release.json"
     ],
     "root": "platform"
   },
-  "proof_size": 285292,
+  "proof_size": 283554,
   "provenance": "catalog/provenance.json",
   "schema": "platform-release-envelope-v1",
   "version": "2026-12-17-production.2"

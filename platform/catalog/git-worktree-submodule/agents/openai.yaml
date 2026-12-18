@@ -1,6 +1,0 @@
-interface:
-  display_name: "Git Worktree Submodule"
-  short_description: "Shared-submodule git worktree helper for agents"
-  default_prompt: >-
-    Agents: use wtree.py via this skill (create --no-open-workspace --json, session_switch,
-    session-check). Humans: use wts CLI instead. Never hand-roll git worktree on submodule repos.
