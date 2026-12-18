@@ -146,10 +146,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 debug = "line-tables-only"
 
 # 隐私过滤器会解析 97 KB 的 gitleaks.toml 并编译 222 条正则与 Aho-Corasick 自动机，
-# 测试里还会高频做 SHA-1/SHA-256 与压缩解压；在 dev/test 默认 opt-level = 0 下耗时显著。
-# 单独把这批外部解析/正则/哈希/压缩依赖提到 opt-level = 2 可大幅压缩测试耗时，同时保持主 crate
-# （cc_switch_lib）在 opt-level = 0 不影响增量编译。修改此列表后需同步升级 CI 中的 rust-cache
-# `shared-key`（rust-cache 不按 Cargo.toml 分键）。
+# 测试里还会高频做 PBKDF2（60 万轮）、SHA-1/SHA-256、压缩解压与大体积 JSON/JSONC 解析序列化；
+# 在 dev/test 默认 opt-level = 0 下耗时显著。单独把这批外部依赖提到 opt-level = 2 可大幅压缩测试耗时，
+# 同时保持主 crate（cc_switch_lib）在 opt-level = 0 不影响增量编译。修改此列表后需同步升级 CI 中的
+# rust-cache `shared-key`（rust-cache 不按 Cargo.toml 分键）。
 [profile.dev.package]
 regex = { opt-level = 2 }
 regex-automata = { opt-level = 2 }
@@ -166,16 +166,18 @@ digest = { opt-level = 2 }
 flate2 = { opt-level = 2 }
 miniz_oxide = { opt-level = 2 }
 crc32fast = { opt-level = 2 }
+ring = { opt-level = 2 }
+serde_json = { opt-level = 2 }
+json5 = { opt-level = 2 }
+pest = { opt-level = 2 }
+json-five = { opt-level = 2 }
 
 # Keep local debug builds usable while cutting DevCache deps debuginfo
-# (often multi-GiB under host-clean Cargo Bound). `package."*"` overrides the
-# top-level profile for every package including the root, so re-assert
-# line-tables for this crate. Release profile unchanged.
+# (often multi-GiB under host-clean Cargo Bound). In Cargo, `package."*"` only
+# overrides non-workspace dependencies; workspace crates inherit `[profile.dev]`
+# directly so `CARGO_PROFILE_DEV_DEBUG=0` (CI) and `=full` (local debugger) work.
 [profile.dev.package."*"]
 debug = false
-
-[profile.dev.package.cc-switch]
-debug = "line-tables-only"
 
 # Optimize release binary size to help reduce AppImage footprint
 [profile.release]
