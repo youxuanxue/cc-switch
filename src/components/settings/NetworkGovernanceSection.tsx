@@ -247,12 +247,12 @@ export function NetworkGovernanceSection() {
     if (draft.includeAntigravity) targets.push(DEFAULT_ANTIGRAVITY_TARGET);
     if (draft.includeChatgpt) targets.push(DEFAULT_CHATGPT_TARGET);
 
-    const profileId =
-      draft.id.trim() ||
-      draft.name
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, "-");
+    const slug = draft.name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    const profileId = draft.id.trim() || slug || `profile-${Date.now()}`;
 
     const profile: EgressProfile = {
       id: profileId,

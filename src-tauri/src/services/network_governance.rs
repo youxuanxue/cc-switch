@@ -17,6 +17,7 @@ use std::time::Duration;
 const STORE_REL_PATH: &str = ".cc-switch/network-governance.json";
 const STORE_VERSION: u32 = 1;
 const LULU_RULES_PLIST_PATH: &str = "/Library/Objective-See/LuLu/rules.plist";
+const LULU_PREFS_PLIST_PATH: &str = "/Library/Objective-See/LuLu/preferences.plist";
 const DEFAULT_CLASH_OUTPUT: &str = "shadowsocks_1856687.yaml";
 const DEFAULT_CLASH_FALLBACK: &str = "01856687-ed72-4162-b1a1-44c199a00d05.yaml";
 const IPIFY_URL: &str = "https://api.ipify.org";
@@ -581,6 +582,38 @@ fn decode_lulu_rules_plist(path: &Path) -> Result<BTreeMap<String, Vec<ParsedLul
     Ok(groups)
 }
 
+fn check_lulu_runtime_active(prefs_plist: &Path, require_ext_process: bool) -> Result<(), String> {
+    if prefs_plist.is_file() {
+        let val = plist::Value::from_file(prefs_plist)
+            .map_err(|e| format!("Failed to read LuLu preferences.plist: {e}"))?;
+        if let Some(dict) = val.as_dictionary() {
+            let is_disabled = match dict.get("disabled") {
+                Some(plist::Value::Boolean(b)) => *b,
+                Some(v) => v.as_signed_integer().is_some_and(|n| n != 0),
+                None => false,
+            };
+            if is_disabled {
+                return Err("LuLu firewall is disabled in preferences.plist".to_owned());
+            }
+        }
+    }
+    if require_ext_process && std::env::consts::OS == "macos" {
+        let running = Command::new("pgrep")
+            .args(["-f", "com.objective-see.lulu.extension"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !running {
+            return Err(
+                "LuLu system extension (com.objective-see.lulu.extension) is not running"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn audit_component(
     groups: &BTreeMap<String, Vec<ParsedLuluRule>>,
     spec: &LuluComponentSpec,
@@ -591,10 +624,15 @@ fn audit_component(
     let mut matched_rules: Vec<&ParsedLuluRule> = Vec::new();
 
     for (key, rules) in groups {
-        let key_match = !spec.rule_key_prefix.is_empty() && key.starts_with(&spec.rule_key_prefix);
-        let path_match = !spec.path_contains.is_empty()
-            && rules.iter().any(|r| r.path.contains(&spec.path_contains));
-        if key_match || path_match {
+        let matched = if !spec.rule_key_prefix.is_empty() {
+            key.starts_with(&spec.rule_key_prefix)
+        } else {
+            !spec.path_contains.is_empty()
+                && rules
+                    .iter()
+                    .any(|r| r.path == spec.path_contains || r.path.ends_with(&spec.path_contains))
+        };
+        if matched {
             for r in rules {
                 if !r.is_disabled {
                     matched_rules.push(r);
@@ -845,9 +883,12 @@ fn prepare_target_launch(
     profile: &EgressProfile,
     target: &EgressTargetConfig,
     lulu_plist: &Path,
+    lulu_prefs_plist: &Path,
+    require_ext_process: bool,
 ) -> Result<(Command, Option<PathBuf>), String> {
-    // Gate 1: LuLu firewall isolation audit across every configured component
+    // Gate 1: LuLu firewall runtime + isolation audit across every configured component
     if profile.require_lulu_isolation && !target.lulu_components.is_empty() {
+        check_lulu_runtime_active(lulu_prefs_plist, require_ext_process)?;
         let groups = decode_lulu_rules_plist(lulu_plist).map_err(|e| {
             format!("LuLu firewall isolation required but rules.plist unavailable: {e}")
         })?;
@@ -957,8 +998,14 @@ pub async fn launch_egress_target(
         .ok_or_else(|| format!("Egress target not found: {target_id}"))?;
 
     // Gates 1 & 2 before network probe
-    let (mut cmd, _) =
-        prepare_target_launch(&home, &profile, &target, Path::new(LULU_RULES_PLIST_PATH))?;
+    let (mut cmd, _) = prepare_target_launch(
+        &home,
+        &profile,
+        &target,
+        Path::new(LULU_RULES_PLIST_PATH),
+        Path::new(LULU_PREFS_PLIST_PATH),
+        true,
+    )?;
 
     // Gate 3: Strict Fail-Closed exit IP match (zero fallback)
     let check = verify_egress_ip(&profile).await;
@@ -992,6 +1039,9 @@ pub fn save_profile(profile: EgressProfile) -> Result<EgressProfile, String> {
     }
     if profile.proxy_host.trim().is_empty() || profile.proxy_port == 0 {
         return Err("Valid proxy host and port are required".to_owned());
+    }
+    if profile.expected_ip.trim().is_empty() {
+        return Err("Expected egress IP is required".to_owned());
     }
     let home = resolve_home()?;
     let mut store = load_store_for_home(&home)?;
@@ -1109,7 +1159,7 @@ pub fn toggle_lightsail_tunnel(profile_id: &str, start: bool) -> Result<Option<u
     write_private_atomic(&key_path, private_key.as_bytes())?;
     write_private_atomic(&cert_path, cert_key.as_bytes())?;
 
-    let child = Command::new("ssh")
+    let mut child = Command::new("ssh")
         .arg("-i")
         .arg(&key_path)
         .args([
@@ -1135,20 +1185,31 @@ pub fn toggle_lightsail_tunnel(profile_id: &str, start: bool) -> Result<Option<u
         .map_err(|e| format!("Failed to spawn ssh tunnel: {e}"))?;
 
     let pid = child.id();
+    let profile_id_owned = profile.id.clone();
     for _ in 0..20 {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("SSH tunnel exited early: {status}"));
+        }
         if is_port_listening(&profile.proxy_host, profile.proxy_port) {
-            let mut map = tunnel_pids().lock().map_err(|_| "Tunnel mutex poisoned")?;
-            map.insert(profile.id, pid);
+            {
+                let mut map = tunnel_pids().lock().map_err(|_| "Tunnel mutex poisoned")?;
+                map.insert(profile_id_owned.clone(), pid);
+            }
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                if let Ok(mut map) = tunnel_pids().lock() {
+                    if map.get(&profile_id_owned).copied() == Some(pid) {
+                        map.remove(&profile_id_owned);
+                    }
+                }
+            });
             return Ok(Some(pid));
         }
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    let _ = Command::new("kill")
-        .arg(pid.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = child.kill();
+    let _ = child.wait();
     Err("Timed out waiting for SSH SOCKS5 tunnel port to listen".to_owned())
 }
 
@@ -1509,6 +1570,33 @@ fn merge_clash_mappings(subscription: &Mapping, overlay: &Mapping) -> Mapping {
     merged
 }
 
+fn validate_clash_output_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err(format!("Unsafe Clash output filename: {raw}"));
+    }
+    if !(trimmed.ends_with(".yaml") || trimmed.ends_with(".yml")) {
+        return Err(format!("Clash output must be a .yaml or .yml file: {raw}"));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed.to_owned()),
+        _ => Err(format!("Unsafe Clash output filename: {raw}")),
+    }
+}
+
+fn resolve_clash_dir_for_home(home: &Path, raw: Option<&str>) -> Result<PathBuf, String> {
+    match raw {
+        Some(s) if !s.trim().is_empty() => resolve_isolated_home(home, s),
+        _ => Ok(home.join(".config/clash")),
+    }
+}
+
 fn sha256_text(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
@@ -1602,11 +1690,19 @@ fn inspect_clash_overlay_for_dir(clash_dir: &Path) -> ClashOverlayStatus {
         };
     };
 
-    let output_name = overlay
+    let raw_output_name = overlay
         .get(yaml_key("output"))
         .and_then(|v| v.as_str())
-        .unwrap_or(DEFAULT_CLASH_OUTPUT)
-        .to_owned();
+        .unwrap_or(DEFAULT_CLASH_OUTPUT);
+    let Ok(output_name) = validate_clash_output_filename(raw_output_name) else {
+        return ClashOverlayStatus {
+            clash_dir: dir_str,
+            status: "missing_files".to_owned(),
+            output_file: None,
+            rule_count: None,
+            message: format!("Unsafe output filename in overlay.yaml: {raw_output_name}"),
+        };
+    };
     let merged = merge_clash_mappings(&subscription, &overlay);
     let rule_count = merged
         .get(yaml_key("rules"))
@@ -1615,6 +1711,15 @@ fn inspect_clash_overlay_for_dir(clash_dir: &Path) -> ClashOverlayStatus {
         .unwrap_or(0);
     let expected_yaml = serde_yaml::to_string(&merged).unwrap_or_default();
     let out_path = clash_dir.join(&output_name);
+    if fs::symlink_metadata(&out_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return ClashOverlayStatus {
+            clash_dir: dir_str,
+            status: "broken_symlink".to_owned(),
+            output_file: Some(output_name),
+            rule_count: Some(rule_count),
+            message: format!("Refusing symlink output target at {}", out_path.display()),
+        };
+    }
 
     let (status, message) = if !out_path.is_file() {
         (
@@ -1705,11 +1810,11 @@ fn apply_clash_overlay_for_dir(
     let mut overlay = load_yaml_mapping(&overlay_path)?;
     apply_edge_trojan_passwords(&mut overlay, clash_dir)?;
     let subscription = load_yaml_mapping(&sub_path)?;
-    let output_name = overlay
+    let raw_output_name = overlay
         .get(yaml_key("output"))
         .and_then(|v| v.as_str())
-        .unwrap_or(DEFAULT_CLASH_OUTPUT)
-        .to_owned();
+        .unwrap_or(DEFAULT_CLASH_OUTPUT);
+    let output_name = validate_clash_output_filename(raw_output_name)?;
     let merged = merge_clash_mappings(&subscription, &overlay);
     let rule_count = merged
         .get(yaml_key("rules"))
@@ -1719,6 +1824,12 @@ fn apply_clash_overlay_for_dir(
     let yaml_text = serde_yaml::to_string(&merged)
         .map_err(|e| format!("Failed to serialize merged YAML: {e}"))?;
     let out_path = clash_dir.join(&output_name);
+    if fs::symlink_metadata(&out_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "Refusing to overwrite symlink Clash output at {}",
+            out_path.display()
+        ));
+    }
     write_private_atomic(&out_path, yaml_text.as_bytes())?;
     let (controller, secret) = resolve_clash_api(&merged);
     Ok((out_path, rule_count, controller, secret))
@@ -1730,10 +1841,7 @@ pub async fn apply_clash_overlay(
 ) -> Result<ClashOverlayApplyResult, String> {
     let home = resolve_home()?;
     let store = load_store_for_home(&home)?;
-    let clash_dir = store
-        .clash_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config/clash"));
+    let clash_dir = resolve_clash_dir_for_home(&home, store.clash_dir.as_deref())?;
     let (out_path, rule_count, controller, secret) =
         apply_clash_overlay_for_dir(&clash_dir, bootstrap)?;
 
@@ -1787,17 +1895,30 @@ pub async fn apply_clash_overlay(
 
 pub fn get_snapshot() -> Result<NetworkGovernanceSnapshot, String> {
     let home = resolve_home()?;
-    get_snapshot_for_paths(&home, Path::new(LULU_RULES_PLIST_PATH))
+    get_snapshot_for_paths(
+        &home,
+        Path::new(LULU_RULES_PLIST_PATH),
+        Path::new(LULU_PREFS_PLIST_PATH),
+        true,
+    )
 }
 
 fn get_snapshot_for_paths(
     home: &Path,
     lulu_plist: &Path,
+    lulu_prefs_plist: &Path,
+    require_ext_process: bool,
 ) -> Result<NetworkGovernanceSnapshot, String> {
     let store = load_store_for_home(home)?;
     let lulu_installed = lulu_plist.exists() || Path::new("/Applications/LuLu.app").exists();
     let decoded_lulu = decode_lulu_rules_plist(lulu_plist).ok();
-    let lulu_readable = decoded_lulu.is_some();
+    let runtime_ok = check_lulu_runtime_active(lulu_prefs_plist, require_ext_process).is_ok();
+    let active_lulu = if runtime_ok {
+        decoded_lulu.as_ref()
+    } else {
+        None
+    };
+    let lulu_readable = active_lulu.is_some();
 
     let pids = tunnel_pids().lock().map(|m| m.clone()).unwrap_or_default();
 
@@ -1814,7 +1935,7 @@ fn get_snapshot_for_paths(
                     let binary_exists = Path::new(&target.binary_path).is_file();
                     let process_running = is_process_running(&target.process_name);
                     let (lulu_isolated, components) = audit_target_lulu(
-                        decoded_lulu.as_ref(),
+                        active_lulu,
                         target,
                         &profile.proxy_host,
                         profile.proxy_port,
@@ -1837,10 +1958,7 @@ fn get_snapshot_for_paths(
         })
         .collect();
 
-    let clash_dir = store
-        .clash_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config/clash"));
+    let clash_dir = resolve_clash_dir_for_home(home, store.clash_dir.as_deref())?;
     let clash_overlay = inspect_clash_overlay_for_dir(&clash_dir);
 
     Ok(NetworkGovernanceSnapshot {
@@ -2089,10 +2207,130 @@ mod tests {
             lightsail: None,
             targets: vec![ag_target.clone()],
         };
-        let err = prepare_target_launch(home.path(), &profile, &ag_target, &plist_path)
+        let err = prepare_target_launch(
+            home.path(),
+            &profile,
+            &ag_target,
+            &plist_path,
+            &tmp.path().join("missing-prefs.plist"),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("language_server"));
+    }
+
+    #[test]
+    fn rejects_cross_component_false_positive_disabled_lulu_and_unsafe_clash_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let plist_path = tmp.path().join("rules.plist");
+        let prefs_path = tmp.path().join("preferences.plist");
+
+        // 1. Sub-CLI codex rule exists under /Applications/ChatGPT.app/..., but main ChatGPT.app rule
+        // (com.openai.codex:) is missing -> chatgpt-app MUST fail with rule_not_found (no false positive).
+        build_nskeyed_lulu_plist(
+            &plist_path,
+            vec![(
+                "codex:Team",
+                vec![
+                    (
+                        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+                        1,
+                        "127.0.0.1",
+                        "1171",
+                        false,
+                    ),
+                    (
+                        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+                        0,
+                        "*",
+                        "*",
+                        false,
+                    ),
+                ],
+            )],
+        );
+        let groups = decode_lulu_rules_plist(&plist_path).unwrap();
+        let cg_target = EgressTargetConfig {
+            id: "chatgpt".to_owned(),
+            name: "ChatGPT".to_owned(),
+            kind: "chatgpt".to_owned(),
+            binary_path: "/bin/sh".to_owned(),
+            process_name: "nonexistent-proc".to_owned(),
+            isolated_home: None,
+            disable_quic: true,
+            strip_api_env: true,
+            lulu_components: default_chatgpt_components(),
+        };
+        let (cg_ok, cg_audits) = audit_target_lulu(Some(&groups), &cg_target, "127.0.0.1", 1171);
+        assert!(!cg_ok);
+        assert_eq!(cg_audits[0].id, "chatgpt-app");
+        assert_eq!(cg_audits[0].status, "rule_not_found");
+        assert_eq!(cg_audits[2].id, "chatgpt-codex-cli");
+        assert_eq!(cg_audits[2].status, "isolated");
+
+        // 2. LuLu preferences.plist with disabled = true must fail launch & mark snapshot unreadable
+        let mut prefs = plist::Dictionary::new();
+        prefs.insert("disabled".to_owned(), plist::Value::Boolean(true));
+        plist::Value::Dictionary(prefs)
+            .to_file_binary(&prefs_path)
+            .unwrap();
+
+        let profile = EgressProfile {
+            id: "or4".to_owned(),
+            name: "OR4".to_owned(),
+            proxy_host: "127.0.0.1".to_owned(),
+            proxy_port: 1171,
+            expected_ip: "198.51.100.10".to_owned(),
+            require_lulu_isolation: true,
+            lightsail: None,
+            targets: vec![cg_target.clone()],
+        };
+        save_store_for_home(
+            home.path(),
+            &NetworkGovernanceStore {
+                version: STORE_VERSION,
+                profiles: vec![profile.clone()],
+                clash_dir: None,
+            },
+        )
+        .unwrap();
+
+        let launch_err = prepare_target_launch(
+            home.path(),
+            &profile,
+            &cg_target,
+            &plist_path,
+            &prefs_path,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(launch_err.contains("disabled"));
+
+        let snap = get_snapshot_for_paths(home.path(), &plist_path, &prefs_path, false).unwrap();
+        assert!(!snap.lulu_readable);
+        assert!(!snap.profiles[0].targets[0].lulu_isolated);
+
+        // 3. Unsafe Clash overlay output path traversal must be rejected
+        let clash_dir = home.path().join(".config/clash");
+        fs::create_dir_all(clash_dir.join("subscription")).unwrap();
+        fs::create_dir_all(clash_dir.join("custom")).unwrap();
+        fs::write(
+            clash_dir.join("subscription/raw.yaml"),
+            "rules:\n  - MATCH,Proxy\n",
+        )
+        .unwrap();
+        fs::write(
+            clash_dir.join("custom/overlay.yaml"),
+            "output: ../../.zshrc\n",
+        )
+        .unwrap();
+        let clash_err = apply_clash_overlay_for_dir(&clash_dir, false)
             .err()
             .unwrap();
-        assert!(err.contains("language_server"));
+        assert!(clash_err.contains("Unsafe Clash output filename"));
     }
 
     #[test]

@@ -109,4 +109,35 @@ describe("NetworkGovernanceSection", () => {
       );
     });
   });
+
+  it("generates a unique non-empty id for pure non-ASCII profile names", async () => {
+    const saveSpy = vi.spyOn(networkGovernanceApi, "saveProfile");
+
+    render(<NetworkGovernanceSection />);
+    await waitFor(() => {
+      expect(screen.getByText("OR4")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText("settings.networkGovernance.addProfile"));
+    fireEvent.change(
+      screen.getByPlaceholderText("settings.networkGovernance.profileName"),
+      { target: { value: "\u7f8e\u897f" } },
+    );
+    fireEvent.change(
+      screen.getByPlaceholderText("settings.networkGovernance.expectedIp"),
+      { target: { value: "203.0.113.9" } },
+    );
+
+    fireEvent.click(screen.getByText("common.save"));
+
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: expect.stringMatching(/^profile-\d+$/),
+          name: "\u7f8e\u897f",
+          expectedIp: "203.0.113.9",
+        }),
+      );
+    });
+  });
 });
