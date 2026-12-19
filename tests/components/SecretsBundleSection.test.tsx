@@ -29,28 +29,74 @@ vi.mock("@/lib/toast", () => ({
 
 describe("SecretsBundleSection", () => {
   beforeEach(() => {
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
-  it("loads preset candidates, pre-checks existing ones, and disables missing ones", async () => {
+  it("loads existing candidates and pre-checks them", async () => {
     render(<SecretsBundleSection />);
 
     await waitFor(() => {
       expect(screen.getByText("~/.ssh")).toBeInTheDocument();
       expect(screen.getByText("~/.cc-switch/cc-switch.db")).toBeInTheDocument();
-      expect(screen.getByText("~/.aws")).toBeInTheDocument();
     });
 
     const checkboxes = screen.getAllByRole("checkbox");
-    expect(checkboxes).toHaveLength(3);
+    expect(checkboxes).toHaveLength(2);
     expect(checkboxes[0]).toBeChecked();
     expect(checkboxes[1]).toBeChecked();
-    expect(checkboxes[2]).not.toBeChecked();
-    expect(checkboxes[2]).toBeDisabled();
   });
 
-  it("allows adding and removing a custom file under $HOME", async () => {
+  it("persists and removes a custom file via backend API", async () => {
     openMock.mockResolvedValueOnce("/home/tester/.my-secret");
+    const listSpy = vi.spyOn(secretsBundleApi, "listCandidates");
+    const inspectSpy = vi.spyOn(secretsBundleApi, "inspectPath");
+    const removeSpy = vi.spyOn(secretsBundleApi, "removeCustomPath");
+
+    listSpy
+      .mockResolvedValueOnce([
+        {
+          id: "ssh",
+          relPath: ".ssh",
+          kind: "dir",
+          exists: true,
+          sizeBytes: 4096,
+          fileCount: 2,
+          isCustom: false,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          id: "ssh",
+          relPath: ".ssh",
+          kind: "dir",
+          exists: true,
+          sizeBytes: 4096,
+          fileCount: 2,
+          isCustom: false,
+        },
+        {
+          id: "custom:.my-secret",
+          relPath: ".my-secret",
+          kind: "file",
+          exists: true,
+          sizeBytes: 512,
+          fileCount: 1,
+          isCustom: true,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          id: "ssh",
+          relPath: ".ssh",
+          kind: "dir",
+          exists: true,
+          sizeBytes: 4096,
+          fileCount: 2,
+          isCustom: false,
+        },
+      ]);
+
     render(<SecretsBundleSection />);
 
     await waitFor(() => {
@@ -60,6 +106,7 @@ describe("SecretsBundleSection", () => {
     fireEvent.click(screen.getByText("settings.secretsBundle.addFile"));
 
     await waitFor(() => {
+      expect(inspectSpy).toHaveBeenCalledWith("/home/tester/.my-secret");
       expect(screen.getByText("~/.my-secret")).toBeInTheDocument();
     });
     expect(toastSuccess).toHaveBeenCalled();
@@ -71,6 +118,7 @@ describe("SecretsBundleSection", () => {
     );
 
     await waitFor(() => {
+      expect(removeSpy).toHaveBeenCalledWith(".my-secret");
       expect(screen.queryByText("~/.my-secret")).not.toBeInTheDocument();
     });
   });

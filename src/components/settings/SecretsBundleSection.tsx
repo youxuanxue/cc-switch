@@ -61,10 +61,7 @@ export function SecretsBundleSection() {
     setLoading(true);
     try {
       const list = await secretsBundleApi.listCandidates();
-      setCandidates((prev) => {
-        const customs = prev.filter((item) => item.isCustom);
-        return [...list, ...customs];
-      });
+      setCandidates(list);
       setSelected((prev) => {
         if (prev.size > 0) return prev;
         return new Set(list.filter((c) => c.exists).map((c) => c.relPath));
@@ -100,11 +97,20 @@ export function SecretsBundleSection() {
       });
       if (!picked || typeof picked !== "string") return;
       const item = await secretsBundleApi.inspectPath(picked);
-      setCandidates((prev) => {
-        if (prev.some((c) => c.relPath === item.relPath)) return prev;
-        return [...prev, item];
+      const list = await secretsBundleApi.listCandidates();
+      setCandidates(list);
+      setSelected((prev) => {
+        const next = new Set(prev);
+        next.add(item.relPath);
+        if (
+          list.some(
+            (c) => c.relPath === ".cc-switch/secrets-bundle-custom.json",
+          )
+        ) {
+          next.add(".cc-switch/secrets-bundle-custom.json");
+        }
+        return next;
       });
-      setSelected((prev) => new Set(prev).add(item.relPath));
       toast.success(
         t("settings.secretsBundle.addedCustomToast", { path: item.relPath }),
       );
@@ -113,13 +119,26 @@ export function SecretsBundleSection() {
     }
   };
 
-  const handleRemoveCustom = (relPath: string) => {
-    setCandidates((prev) => prev.filter((c) => c.relPath !== relPath));
-    setSelected((prev) => {
-      const next = new Set(prev);
-      next.delete(relPath);
-      return next;
-    });
+  const handleRemoveCustom = async (relPath: string) => {
+    try {
+      await secretsBundleApi.removeCustomPath(relPath);
+      const list = await secretsBundleApi.listCandidates();
+      setCandidates(list);
+      setSelected((prev) => {
+        const next = new Set(prev);
+        next.delete(relPath);
+        if (
+          !list.some(
+            (c) => c.relPath === ".cc-switch/secrets-bundle-custom.json",
+          )
+        ) {
+          next.delete(".cc-switch/secrets-bundle-custom.json");
+        }
+        return next;
+      });
+    } catch (err) {
+      toast.error(String(err));
+    }
   };
 
   const selectedCount = useMemo(
@@ -319,7 +338,7 @@ export function SecretsBundleSection() {
                       variant="ghost"
                       className="h-6 w-6 text-muted-foreground hover:text-destructive"
                       aria-label={t("settings.secretsBundle.removeCustom")}
-                      onClick={() => handleRemoveCustom(item.relPath)}
+                      onClick={() => void handleRemoveCustom(item.relPath)}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>

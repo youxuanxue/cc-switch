@@ -18,6 +18,13 @@ pub async fn inspect_secrets_bundle_path(path: String) -> Result<SecretsBundleCa
 }
 
 #[tauri::command]
+pub async fn remove_secrets_bundle_custom_path(rel_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || secrets_bundle::remove_custom_path(&rel_path))
+        .await
+        .map_err(|e| format!("Failed to remove custom path: {e}"))?
+}
+
+#[tauri::command]
 pub async fn export_secrets_bundle(
     selected_rel_paths: Vec<String>,
     output_path: String,

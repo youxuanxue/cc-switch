@@ -44,6 +44,10 @@ export const secretsBundleApi = {
     return await invoke("inspect_secrets_bundle_path", { path });
   },
 
+  async removeCustomPath(relPath: string): Promise<void> {
+    await invoke("remove_secrets_bundle_custom_path", { relPath });
+  },
+
   async exportBundle(
     selectedRelPaths: string[],
     outputPath: string,

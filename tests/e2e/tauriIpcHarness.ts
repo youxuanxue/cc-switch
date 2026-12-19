@@ -428,6 +428,8 @@ export async function installTauriIpcHarness(
             fileCount: 1,
             isCustom: true,
           };
+        case "remove_secrets_bundle_custom_path":
+          return null;
         case "export_secrets_bundle":
           return {
             outputPath: String(rawPayload.outputPath ?? "/tmp/bundle.enc"),

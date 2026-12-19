@@ -22,6 +22,8 @@ const MANIFEST_ENTRY_NAME: &str = "bundle-manifest.json";
 const OPENSSL_PBKDF2_ITERS: &str = "600000";
 const PASS_ENV_KEY: &str = "CC_SWITCH_BUNDLE_PASS";
 const DIR_SKIP_NAMES: &[&str] = &[".DS_Store", ".git", ".gitignore", "node_modules"];
+const CUSTOM_PATHS_REL_PATH: &str = ".cc-switch/secrets-bundle-custom.json";
+const CUSTOM_PATHS_VERSION: u32 = 1;
 
 struct PresetSpec {
     id: &'static str,
@@ -36,6 +38,21 @@ const PRESETS: &[PresetSpec] = &[
         kind: "file",
     },
     PresetSpec {
+        id: "cc-switch-settings",
+        rel_path: ".cc-switch/settings.json",
+        kind: "file",
+    },
+    PresetSpec {
+        id: "cc-switch-skills-control",
+        rel_path: ".cc-switch/skills-control.json",
+        kind: "file",
+    },
+    PresetSpec {
+        id: "cc-switch-bundle-custom",
+        rel_path: CUSTOM_PATHS_REL_PATH,
+        kind: "file",
+    },
+    PresetSpec {
         id: "ssh",
         rel_path: ".ssh",
         kind: "dir",
@@ -46,13 +63,53 @@ const PRESETS: &[PresetSpec] = &[
         kind: "file",
     },
     PresetSpec {
+        id: "zshenv",
+        rel_path: ".zshenv",
+        kind: "file",
+    },
+    PresetSpec {
         id: "gitconfig",
         rel_path: ".gitconfig",
         kind: "file",
     },
     PresetSpec {
+        id: "npmrc",
+        rel_path: ".npmrc",
+        kind: "file",
+    },
+    PresetSpec {
+        id: "aws",
+        rel_path: ".aws",
+        kind: "dir",
+    },
+    PresetSpec {
+        id: "gh-config",
+        rel_path: ".config/gh",
+        kind: "dir",
+    },
+    PresetSpec {
+        id: "gcloud-config",
+        rel_path: ".config/gcloud",
+        kind: "dir",
+    },
+    PresetSpec {
+        id: "clash-config",
+        rel_path: ".config/clash",
+        kind: "dir",
+    },
+    PresetSpec {
+        id: "docker-config",
+        rel_path: ".docker/config.json",
+        kind: "file",
+    },
+    PresetSpec {
         id: "claude-settings",
         rel_path: ".claude/settings.json",
+        kind: "file",
+    },
+    PresetSpec {
+        id: "claude-global",
+        rel_path: ".claude.json",
         kind: "file",
     },
     PresetSpec {
@@ -66,6 +123,26 @@ const PRESETS: &[PresetSpec] = &[
         kind: "file",
     },
     PresetSpec {
+        id: "codex-tokenkey",
+        rel_path: ".codex/tokenkey.env",
+        kind: "file",
+    },
+    PresetSpec {
+        id: "gemini-settings",
+        rel_path: ".gemini/settings.json",
+        kind: "file",
+    },
+    PresetSpec {
+        id: "gemini-env",
+        rel_path: ".gemini/.env",
+        kind: "file",
+    },
+    PresetSpec {
+        id: "grok-config",
+        rel_path: ".grok/config.toml",
+        kind: "file",
+    },
+    PresetSpec {
         id: "documents-important",
         rel_path: "Documents/important",
         kind: "dir",
@@ -76,6 +153,18 @@ const PRESETS: &[PresetSpec] = &[
         kind: "dir",
     },
 ];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct CustomPathsStore {
+    version: u32,
+    items: Vec<CustomPathEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct CustomPathEntry {
+    rel_path: String,
+    kind: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -427,31 +516,121 @@ fn set_private_file_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn set_private_file_permissions(_path: &Path) {}
 
+fn is_builtin_preset(rel_path: &str) -> bool {
+    PRESETS.iter().any(|spec| spec.rel_path == rel_path)
+}
+
+fn load_custom_paths_for_home(home: &Path) -> Vec<CustomPathEntry> {
+    if reject_symlink_ancestors(home, CUSTOM_PATHS_REL_PATH).is_err() {
+        return Vec::new();
+    }
+    let store_path = home.join(CUSTOM_PATHS_REL_PATH);
+    let Ok(meta) = fs::symlink_metadata(&store_path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read(&store_path) else {
+        return Vec::new();
+    };
+    let Ok(store) = serde_json::from_slice::<CustomPathsStore>(&raw) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in store.items {
+        let Ok(rel_path) = validate_rel_path(&item.rel_path) else {
+            continue;
+        };
+        if is_builtin_preset(&rel_path) || !seen.insert(rel_path.clone()) {
+            continue;
+        }
+        let kind = if item.kind == "dir" { "dir" } else { "file" };
+        out.push(CustomPathEntry {
+            rel_path,
+            kind: kind.to_owned(),
+        });
+    }
+    out
+}
+
+fn save_custom_paths_for_home(home: &Path, items: &[CustomPathEntry]) -> Result<(), String> {
+    reject_symlink_ancestors(home, CUSTOM_PATHS_REL_PATH)?;
+    let store_path = home.join(CUSTOM_PATHS_REL_PATH);
+    if items.is_empty() {
+        if fs::symlink_metadata(&store_path).is_ok() {
+            fs::remove_file(&store_path)
+                .map_err(|e| format!("Failed to remove {}: {e}", store_path.display()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = store_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
+    }
+    let store = CustomPathsStore {
+        version: CUSTOM_PATHS_VERSION,
+        items: items.to_vec(),
+    };
+    let payload = serde_json::to_vec_pretty(&store)
+        .map_err(|e| format!("Failed to serialize custom paths: {e}"))?;
+    write_private_file_atomic(&store_path, &payload)
+}
+
 pub fn list_candidates() -> Result<Vec<SecretsBundleCandidate>, String> {
     let home = resolve_home()?;
     Ok(list_candidates_for_home(&home))
 }
 
 fn list_candidates_for_home(home: &Path) -> Vec<SecretsBundleCandidate> {
-    PRESETS
+    let mut out: Vec<SecretsBundleCandidate> = PRESETS
         .iter()
-        .map(|spec| {
+        .filter_map(|spec| {
             let full = home.join(spec.rel_path);
             let exists = fs::symlink_metadata(&full)
                 .map(|m| !m.file_type().is_symlink() && (m.is_file() || m.is_dir()))
                 .unwrap_or(false);
-            let (size_bytes, file_count) = if exists { dir_stats(&full) } else { (0, 0) };
-            SecretsBundleCandidate {
+            if !exists {
+                return None;
+            }
+            let (size_bytes, file_count) = dir_stats(&full);
+            Some(SecretsBundleCandidate {
                 id: spec.id.to_owned(),
                 rel_path: spec.rel_path.to_owned(),
                 kind: spec.kind.to_owned(),
-                exists,
+                exists: true,
                 size_bytes,
                 file_count,
                 is_custom: false,
-            }
+            })
         })
-        .collect()
+        .collect();
+
+    for custom in load_custom_paths_for_home(home) {
+        let full = home.join(&custom.rel_path);
+        let meta = fs::symlink_metadata(&full).ok();
+        let exists = meta
+            .as_ref()
+            .is_some_and(|m| !m.file_type().is_symlink() && (m.is_file() || m.is_dir()));
+        let kind = meta
+            .as_ref()
+            .filter(|m| !m.file_type().is_symlink())
+            .map(|m| if m.is_dir() { "dir" } else { "file" })
+            .unwrap_or(custom.kind.as_str());
+        let (size_bytes, file_count) = if exists { dir_stats(&full) } else { (0, 0) };
+        out.push(SecretsBundleCandidate {
+            id: format!("custom:{}", custom.rel_path),
+            rel_path: custom.rel_path,
+            kind: kind.to_owned(),
+            exists,
+            size_bytes,
+            file_count,
+            is_custom: true,
+        });
+    }
+
+    out
 }
 
 pub fn inspect_custom_path(abs_path: &str) -> Result<SecretsBundleCandidate, String> {
@@ -473,8 +652,31 @@ fn inspect_custom_path_for_home(
         .strip_prefix(&home_canon)
         .map_err(|_| "Custom path must be located inside your HOME directory".to_owned())?;
     let rel_path = validate_rel_path(&rel.to_string_lossy())?;
+    reject_symlink_ancestors(home, &rel_path)?;
     let kind = if meta.is_dir() { "dir" } else { "file" };
     let (size_bytes, file_count) = dir_stats(&target_canon);
+
+    if let Some(preset) = PRESETS.iter().find(|spec| spec.rel_path == rel_path) {
+        return Ok(SecretsBundleCandidate {
+            id: preset.id.to_owned(),
+            rel_path,
+            kind: preset.kind.to_owned(),
+            exists: true,
+            size_bytes,
+            file_count,
+            is_custom: false,
+        });
+    }
+
+    let mut entries = load_custom_paths_for_home(home);
+    if !entries.iter().any(|e| e.rel_path == rel_path) {
+        entries.push(CustomPathEntry {
+            rel_path: rel_path.clone(),
+            kind: kind.to_owned(),
+        });
+        save_custom_paths_for_home(home, &entries)?;
+    }
+
     Ok(SecretsBundleCandidate {
         id: format!("custom:{rel_path}"),
         rel_path,
@@ -484,6 +686,22 @@ fn inspect_custom_path_for_home(
         file_count,
         is_custom: true,
     })
+}
+
+pub fn remove_custom_path(rel_path: &str) -> Result<(), String> {
+    let home = resolve_home()?;
+    remove_custom_path_for_home(&home, rel_path)
+}
+
+fn remove_custom_path_for_home(home: &Path, rel_path: &str) -> Result<(), String> {
+    let normalized = validate_rel_path(rel_path)?;
+    let mut entries = load_custom_paths_for_home(home);
+    let before = entries.len();
+    entries.retain(|entry| entry.rel_path != normalized);
+    if entries.len() != before {
+        save_custom_paths_for_home(home, &entries)?;
+    }
+    Ok(())
 }
 
 pub fn export_bundle(
@@ -917,5 +1135,56 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(key_mode, 0o600);
+    }
+
+    #[test]
+    fn hides_missing_presets_and_persists_custom_paths_across_machines() {
+        let src_home = tempfile::tempdir().unwrap();
+        let dst_home = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+
+        fs::write(src_home.path().join(".zshrc"), b"export DEMO=1\n").unwrap();
+        let custom_dir = src_home.path().join("Documents/my-workspace");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(custom_dir.join("notes.txt"), b"important-notes\n").unwrap();
+
+        // Missing presets (like .aws, .codex/auth.json) must not appear
+        let initial = list_candidates_for_home(src_home.path());
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].rel_path, ".zshrc");
+
+        // Adding a custom folder persists it to .cc-switch/secrets-bundle-custom.json
+        let added = inspect_custom_path_for_home(src_home.path(), &custom_dir).unwrap();
+        assert!(added.is_custom);
+        assert_eq!(added.rel_path, "Documents/my-workspace");
+        assert!(src_home.path().join(CUSTOM_PATHS_REL_PATH).is_file());
+
+        // Reloading candidates now includes .cc-switch/secrets-bundle-custom.json + custom dir
+        let reloaded = list_candidates_for_home(src_home.path());
+        assert!(reloaded
+            .iter()
+            .any(|c| c.rel_path == CUSTOM_PATHS_REL_PATH && !c.is_custom));
+        assert!(reloaded
+            .iter()
+            .any(|c| c.rel_path == "Documents/my-workspace" && c.is_custom));
+
+        // Packing selected items (including persisted custom list) and restoring onto dst_home
+        let bundle_path = out_dir.path().join("cross.enc");
+        let selected: Vec<String> = reloaded.iter().map(|c| c.rel_path.clone()).collect();
+        export_bundle_for_home(src_home.path(), &selected, &bundle_path, "cross-pass").unwrap();
+
+        let preview = preview_bundle_for_home(dst_home.path(), &bundle_path, "cross-pass").unwrap();
+        let all_entries: Vec<String> = preview.entries.iter().map(|e| e.rel_path.clone()).collect();
+        restore_bundle_for_home(dst_home.path(), &bundle_path, "cross-pass", &all_entries).unwrap();
+
+        // On dst_home, custom dir automatically appears in list_candidates_for_home
+        let dst_candidates = list_candidates_for_home(dst_home.path());
+        assert!(dst_candidates
+            .iter()
+            .any(|c| c.rel_path == "Documents/my-workspace" && c.is_custom && c.exists));
+
+        // Removing custom entry cleans up secrets-bundle-custom.json when empty
+        remove_custom_path_for_home(dst_home.path(), "Documents/my-workspace").unwrap();
+        assert!(!dst_home.path().join(CUSTOM_PATHS_REL_PATH).exists());
     }
 }
