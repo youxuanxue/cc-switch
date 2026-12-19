@@ -5,7 +5,10 @@
 //! `aes-256-cbc -pbkdf2 -iter 600000 -salt` passing the passphrase strictly via process env
 //! (`CC_SWITCH_BUNDLE_PASS`) so it never appears on command lines or in logs.
 
-use rusqlite::{backup::Backup, Connection, OpenFlags};
+use rusqlite::{
+    backup::{Backup, StepResult},
+    Connection, OpenFlags,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -22,7 +25,20 @@ const BUNDLE_FORMAT_VERSION: u32 = 1;
 const MANIFEST_ENTRY_NAME: &str = "bundle-manifest.json";
 const OPENSSL_PBKDF2_ITERS: &str = "600000";
 const PASS_ENV_KEY: &str = "CC_SWITCH_BUNDLE_PASS";
-const DIR_SKIP_NAMES: &[&str] = &[".DS_Store", ".git", ".gitignore", "node_modules"];
+const DIR_SKIP_NAMES: &[&str] = &[
+    ".DS_Store",
+    ".git",
+    ".gitignore",
+    "node_modules",
+    "cache.db",
+    "Country.mmdb",
+    "geoip.metadb",
+    "GeoLite2-Country.mmdb",
+    "GeoLite2-ASN.mmdb",
+    "geosite.dat",
+    "geoip.dat",
+];
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const CUSTOM_PATHS_REL_PATH: &str = ".cc-switch/secrets-bundle-custom.json";
 const CUSTOM_PATHS_VERSION: u32 = 1;
 const SCHEDULE_REL_PATH: &str = ".cc-switch/secrets-bundle-schedule.json";
@@ -453,26 +469,60 @@ fn cleanup_sqlite_sidecars(dst: &Path) {
     let _ = fs::remove_file(PathBuf::from(shm));
 }
 
-fn read_file_for_pack(path: &Path, temp_dir: &Path) -> Result<Vec<u8>, String> {
-    let is_sqlite = is_sqlite_path(path);
-    if is_sqlite {
-        let snap_path = temp_dir.join("sqlite-snapshot.db");
-        let _ = fs::remove_file(&snap_path);
-        if let Ok(src) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            if let Ok(mut dst) = Connection::open(&snap_path) {
-                let backup_ok = Backup::new(&src, &mut dst)
-                    .and_then(|b| b.run_to_completion(64, Duration::from_millis(10), None))
-                    .is_ok();
-                drop(dst);
-                drop(src);
-                if backup_ok {
-                    let bytes = fs::read(&snap_path)
-                        .map_err(|e| format!("Failed to read SQLite snapshot: {e}"))?;
-                    let _ = fs::remove_file(&snap_path);
-                    return Ok(bytes);
-                }
+fn is_sqlite_file(path: &Path) -> bool {
+    if !is_sqlite_path(path) {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).is_ok() && &header == SQLITE_HEADER_MAGIC
+}
+
+fn try_sqlite_hot_backup(path: &Path, snap_path: &Path) -> bool {
+    let _ = fs::remove_file(snap_path);
+    let Ok(src) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return false;
+    };
+    let _ = src.busy_timeout(Duration::from_millis(50));
+    let Ok(mut dst) = Connection::open(snap_path) else {
+        return false;
+    };
+    let Ok(backup) = Backup::new(&src, &mut dst) else {
+        return false;
+    };
+
+    let mut busy_retries = 0u32;
+    loop {
+        match backup.step(256) {
+            Ok(StepResult::Done) => return true,
+            Ok(StepResult::More) => {
+                busy_retries = 0;
             }
+            Ok(StepResult::Busy | StepResult::Locked) => {
+                busy_retries += 1;
+                if busy_retries > 20 {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(_) | Err(_) => return false,
         }
+    }
+}
+
+fn read_file_for_pack(path: &Path, temp_dir: &Path) -> Result<Vec<u8>, String> {
+    if is_sqlite_file(path) {
+        let snap_path = temp_dir.join("sqlite-snapshot.db");
+        let backup_ok = try_sqlite_hot_backup(path, &snap_path);
+        if backup_ok {
+            let bytes =
+                fs::read(&snap_path).map_err(|e| format!("Failed to read SQLite snapshot: {e}"))?;
+            let _ = fs::remove_file(&snap_path);
+            return Ok(bytes);
+        }
+        let _ = fs::remove_file(&snap_path);
     }
     fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))
 }
@@ -2013,5 +2063,68 @@ mod tests {
         // Removing custom entry cleans up secrets-bundle-custom.json when empty
         remove_custom_path_for_home(dst_home.path(), "Documents/my-workspace").unwrap();
         assert!(!dst_home.path().join(CUSTOM_PATHS_REL_PATH).exists());
+    }
+
+    #[test]
+    fn skips_clash_runtime_caches_and_does_not_hang_on_non_sqlite_or_exclusively_locked_db() {
+        let src_home = tempfile::tempdir().unwrap();
+        let dst_home = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+
+        // 1. Clash directory with runtime caches (bbolt cache.db + Country.mmdb) + real config.yaml
+        let clash_dir = src_home.path().join(".config/clash");
+        fs::create_dir_all(&clash_dir).unwrap();
+        fs::write(clash_dir.join("config.yaml"), b"port: 7890\n").unwrap();
+        fs::write(clash_dir.join("cache.db"), b"bbolt-non-sqlite-cache").unwrap();
+        fs::write(clash_dir.join("Country.mmdb"), vec![0xab; 1024]).unwrap();
+
+        // 2. Non-SQLite .db file outside skip list must bypass SQLite hot-backup cleanly
+        let bbolt_path = src_home.path().join(".custom-bbolt.db");
+        fs::write(&bbolt_path, b"not-a-sqlite-file-at-all").unwrap();
+        assert!(!is_sqlite_file(&bbolt_path));
+
+        // 3. Real SQLite DB held under an exclusive write transaction must not hang forever
+        let locked_db_path = src_home.path().join(".locked.db");
+        let locker = Connection::open(&locked_db_path).unwrap();
+        locker
+            .execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)", [])
+            .unwrap();
+        locker
+            .execute("INSERT INTO items (id, val) VALUES (1, 'ok')", [])
+            .unwrap();
+        assert!(is_sqlite_file(&locked_db_path));
+        locker
+            .execute_batch("BEGIN EXCLUSIVE; INSERT INTO items (id, val) VALUES (2, 'pending');")
+            .unwrap();
+
+        let bundle_path = out_dir.path().join("lock-safe.enc");
+        let started = std::time::Instant::now();
+        let export = export_bundle_for_home(
+            src_home.path(),
+            &[
+                ".config/clash".to_owned(),
+                ".custom-bbolt.db".to_owned(),
+                ".locked.db".to_owned(),
+            ],
+            &bundle_path,
+            "lock-pass",
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(export.file_count, 3);
+
+        drop(locker);
+
+        let preview = preview_bundle_for_home(dst_home.path(), &bundle_path, "lock-pass").unwrap();
+        let rels: Vec<&str> = preview
+            .entries
+            .iter()
+            .map(|e| e.rel_path.as_str())
+            .collect();
+        assert!(rels.contains(&".config/clash/config.yaml"));
+        assert!(!rels.contains(&".config/clash/cache.db"));
+        assert!(!rels.contains(&".config/clash/Country.mmdb"));
+        assert!(rels.contains(&".custom-bbolt.db"));
+        assert!(rels.contains(&".locked.db"));
     }
 }
