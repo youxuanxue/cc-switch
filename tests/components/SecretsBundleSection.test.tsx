@@ -42,9 +42,10 @@ describe("SecretsBundleSection", () => {
     });
 
     const checkboxes = screen.getAllByRole("checkbox");
-    expect(checkboxes).toHaveLength(2);
+    expect(checkboxes).toHaveLength(3);
     expect(checkboxes[0]).toBeChecked();
     expect(checkboxes[1]).toBeChecked();
+    expect(checkboxes[2]).not.toBeChecked();
   });
 
   it("persists and removes a custom file via backend API", async () => {
@@ -190,5 +191,73 @@ describe("SecretsBundleSection", () => {
       );
     });
     expect(toastSuccess).toHaveBeenCalled();
+  });
+
+  it("configures scheduled iCloud backup, updates Keychain passphrase, and runs backup now", async () => {
+    const saveSchedSpy = vi.spyOn(secretsBundleApi, "saveSchedule");
+    const keychainSpy = vi.spyOn(secretsBundleApi, "setKeychainPassphrase");
+    const runNowSpy = vi.spyOn(secretsBundleApi, "runScheduledBackupNow");
+
+    render(<SecretsBundleSection />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("settings.secretsBundle.keychainReady"),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.change(
+      screen.getByPlaceholderText("settings.secretsBundle.keychainPlaceholder"),
+      { target: { value: "new-keychain-pass" } },
+    );
+    fireEvent.click(
+      screen.getByText("settings.secretsBundle.keychainSaveButton"),
+    );
+    await waitFor(() => {
+      expect(keychainSpy).toHaveBeenCalledWith("new-keychain-pass");
+    });
+
+    fireEvent.click(screen.getByText("settings.secretsBundle.scheduleEnabled"));
+    fireEvent.click(
+      screen.getByText("settings.secretsBundle.scheduleSaveButton"),
+    );
+    await waitFor(() => {
+      expect(saveSchedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          enabled: true,
+          intervalHours: 24,
+          retainCount: 5,
+          targetDir: "/home/tester/iCloud/secrets-bundle",
+        }),
+      );
+    });
+
+    fireEvent.click(
+      screen.getByText("settings.secretsBundle.scheduleRunNowButton"),
+    );
+    await waitFor(() => {
+      expect(saveSchedSpy).toHaveBeenCalledTimes(2);
+      expect(runNowSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(saveSchedSpy.mock.invocationCallOrder[1]).toBeLessThan(
+      runNowSpy.mock.invocationCallOrder[0],
+    );
+
+    // Uncheck all candidates -> Run Now & Save (when enabled) are disabled
+    const checkboxes = screen.getAllByRole("checkbox");
+    fireEvent.click(checkboxes[0]);
+    fireEvent.click(checkboxes[1]);
+    await waitFor(() => {
+      expect(
+        screen
+          .getByText("settings.secretsBundle.scheduleRunNowButton")
+          .closest("button"),
+      ).toBeDisabled();
+      expect(
+        screen
+          .getByText("settings.secretsBundle.scheduleSaveButton")
+          .closest("button"),
+      ).toBeDisabled();
+    });
   });
 });
