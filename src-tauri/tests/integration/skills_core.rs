@@ -1356,3 +1356,41 @@ fn git_catalog_rejects_symlink_payload_before_installation() {
     assert!(skills_core::install(&state.db, &["host-clean".into()]).is_err());
     assert!(skills_core::doctor(&state.db).unwrap().library.is_empty());
 }
+
+#[test]
+fn follow_on_sync_prunes_retired_catalog_skills_and_dangling_links() {
+    let (_guard, home, state) = setup();
+    write_catalog(
+        &home,
+        "rev-1",
+        &[
+            ("keep-skill", false, "keep v1"),
+            ("retire-skill", false, "retire v1"),
+        ],
+    );
+    skills_core::open(&state.db, &["claude".into(), "codex".into()], &[]).unwrap();
+    skills_core::install(&state.db, &["keep-skill".into(), "retire-skill".into()]).unwrap();
+
+    // Simulate the retired library directory already being removed externally,
+    // leaving dangling agent symlinks behind.
+    std::fs::remove_dir_all(library_dir().join("retire-skill")).unwrap();
+    assert!(home
+        .join(".claude/skills/retire-skill")
+        .symlink_metadata()
+        .is_ok());
+
+    write_catalog(&home, "rev-2", &[("keep-skill", false, "keep v2")]);
+    let report = skills_core::sync(&state.db, false).unwrap();
+
+    assert_eq!(report.library.len(), 1);
+    assert_eq!(report.library[0].name, "keep-skill");
+    assert!(report.broken.is_empty());
+    assert!(home
+        .join(".claude/skills/retire-skill")
+        .symlink_metadata()
+        .is_err());
+    assert!(home
+        .join(".codex/skills/retire-skill")
+        .symlink_metadata()
+        .is_err());
+}

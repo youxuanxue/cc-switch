@@ -460,6 +460,7 @@ pub fn sync(db: &Database, check: bool) -> Result<DoctorReport, AppError> {
     let snapshot = snapshot_library(&state)?;
     let result: Result<(), AppError> = (|| {
         if state.follow_catalog {
+            prune_retired_catalog_skills(&mut state, &catalog)?;
             apply_catalog_updates(&mut state, &catalog, None)?;
         }
         state.catalog_ref.repo = catalog.repo.clone();
@@ -1553,6 +1554,42 @@ fn is_historical_claude_cursor_link(root: &Path) -> bool {
         (fs::canonicalize(root), fs::canonicalize(&cursor_root)),
         (Ok(claude), Ok(cursor)) if claude == cursor
     )
+}
+
+fn prune_retired_catalog_skills(
+    state: &mut ControlState,
+    catalog: &LoadedCatalog,
+) -> Result<(), AppError> {
+    if catalog.skills.is_empty() {
+        return Ok(());
+    }
+    let retired: Vec<String> = state
+        .library
+        .iter()
+        .filter(|s| s.provenance == "catalog-managed" && catalog.get(&s.name).is_none())
+        .map(|s| s.name.clone())
+        .collect();
+    if retired.is_empty() {
+        return Ok(());
+    }
+    let agents = parse_agents(&state.in_use_agents)?;
+    for name in &retired {
+        let dir = library_skill_dir(name)?;
+        for agent in &agents {
+            let link = agent.projection_root()?.join(name);
+            if fs::read_link(&link).ok().as_deref() == Some(dir.as_path()) {
+                remove_dir_symlink(&link)?;
+            }
+        }
+        if let Ok(meta) = dir.symlink_metadata() {
+            if !meta.file_type().is_symlink() {
+                fs::remove_dir_all(&dir).map_err(|e| AppError::io(&dir, e))?;
+            }
+        }
+    }
+    let retired_set: HashSet<String> = retired.into_iter().collect();
+    state.library.retain(|s| !retired_set.contains(&s.name));
+    Ok(())
 }
 
 fn apply_catalog_updates(

@@ -314,24 +314,21 @@ export const handlers = [
   http.post(`${TAURI_ENDPOINT}/list_secrets_bundle_candidates`, () =>
     success([
       {
+        id: "ssh",
         relPath: ".ssh",
         kind: "dir",
         exists: true,
         sizeBytes: 4096,
+        fileCount: 2,
         isCustom: false,
       },
       {
+        id: "cc-switch-db",
         relPath: ".cc-switch/cc-switch.db",
         kind: "file",
         exists: true,
         sizeBytes: 102400,
-        isCustom: false,
-      },
-      {
-        relPath: ".aws",
-        kind: "dir",
-        exists: false,
-        sizeBytes: 0,
+        fileCount: 1,
         isCustom: false,
       },
     ]),
@@ -352,6 +349,10 @@ export const handlers = [
         isCustom: true,
       });
     },
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/remove_secrets_bundle_custom_path`, () =>
+    success(null),
   ),
 
   http.post(`${TAURI_ENDPOINT}/export_secrets_bundle`, () =>

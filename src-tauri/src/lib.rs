@@ -2033,6 +2033,7 @@ pub fn run() {
             commands::prune_stale_build_caches,
             commands::list_secrets_bundle_candidates,
             commands::inspect_secrets_bundle_path,
+            commands::remove_secrets_bundle_custom_path,
             commands::export_secrets_bundle,
             commands::preview_secrets_bundle,
             commands::restore_secrets_bundle,
