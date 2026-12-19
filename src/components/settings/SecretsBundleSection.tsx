@@ -172,10 +172,15 @@ export function SecretsBundleSection() {
     }
   };
 
-  const selectedCount = useMemo(
-    () => candidates.filter((c) => c.exists && selected.has(c.relPath)).length,
+  const selectedExistingPaths = useMemo(
+    () =>
+      candidates
+        .filter((c) => c.exists && selected.has(c.relPath))
+        .map((c) => c.relPath),
     [candidates, selected],
   );
+
+  const selectedCount = selectedExistingPaths.length;
 
   const selectedBytes = useMemo(
     () =>
@@ -186,10 +191,7 @@ export function SecretsBundleSection() {
   );
 
   const handleExport = async () => {
-    const paths = candidates
-      .filter((c) => c.exists && selected.has(c.relPath))
-      .map((c) => c.relPath);
-    if (paths.length === 0) return;
+    if (selectedExistingPaths.length === 0) return;
     if (exportPassphrase.trim().length < 4) {
       toast.error(t("settings.secretsBundle.passphraseTooShort"));
       return;
@@ -204,7 +206,7 @@ export function SecretsBundleSection() {
     setExporting(true);
     try {
       const res = await secretsBundleApi.exportBundle(
-        paths,
+        selectedExistingPaths,
         outputPath,
         exportPassphrase,
       );
@@ -308,11 +310,12 @@ export function SecretsBundleSection() {
 
   const handleSaveSchedule = async () => {
     if (!schedDraft) return;
+    if (schedDraft.enabled && selectedExistingPaths.length === 0) return;
     setSavingSchedule(true);
     try {
       const next = await secretsBundleApi.saveSchedule({
         ...schedDraft,
-        selectedRelPaths: [...selected],
+        selectedRelPaths: selectedExistingPaths,
       });
       setSchedule(next);
       setSchedDraft(next.config);
@@ -325,13 +328,28 @@ export function SecretsBundleSection() {
   };
 
   const handleRunScheduleNow = async () => {
+    if (!schedDraft || selectedExistingPaths.length === 0) return;
     setRunningScheduleNow(true);
     try {
+      const saved = await secretsBundleApi.saveSchedule({
+        ...schedDraft,
+        selectedRelPaths: selectedExistingPaths,
+      });
+      setSchedule(saved);
+      setSchedDraft(saved.config);
+
       const next = await secretsBundleApi.runScheduledBackupNow();
       setSchedule(next);
       setSchedDraft(next.config);
       toast.success(t("settings.secretsBundle.scheduleRunSuccess"));
     } catch (err) {
+      try {
+        const latest = await secretsBundleApi.getSchedule();
+        setSchedule(latest);
+        setSchedDraft(latest.config);
+      } catch {
+        // Ignore follow-up refresh failures
+      }
       toast.error(String(err));
     } finally {
       setRunningScheduleNow(false);
@@ -638,8 +656,13 @@ export function SecretsBundleSection() {
                     d
                       ? {
                           ...d,
-                          intervalHours:
-                            Number.parseInt(e.target.value, 10) || 24,
+                          intervalHours: Math.min(
+                            720,
+                            Math.max(
+                              1,
+                              Number.parseInt(e.target.value, 10) || 24,
+                            ),
+                          ),
                         }
                       : d,
                   )
@@ -661,7 +684,13 @@ export function SecretsBundleSection() {
                     d
                       ? {
                           ...d,
-                          retainCount: Number.parseInt(e.target.value, 10) || 5,
+                          retainCount: Math.min(
+                            100,
+                            Math.max(
+                              1,
+                              Number.parseInt(e.target.value, 10) || 5,
+                            ),
+                          ),
                         }
                       : d,
                   )
@@ -744,7 +773,11 @@ export function SecretsBundleSection() {
             <Button
               size="sm"
               variant="outline"
-              disabled={savingSchedule}
+              disabled={
+                savingSchedule ||
+                runningScheduleNow ||
+                (schedDraft.enabled && selectedCount === 0)
+              }
               onClick={() => void handleSaveSchedule()}
             >
               {savingSchedule && (
@@ -754,7 +787,12 @@ export function SecretsBundleSection() {
             </Button>
             <Button
               size="sm"
-              disabled={runningScheduleNow || !schedule?.keychainPassphraseSet}
+              disabled={
+                runningScheduleNow ||
+                savingSchedule ||
+                selectedCount === 0 ||
+                !schedule?.keychainPassphraseSet
+              }
               onClick={() => void handleRunScheduleNow()}
             >
               {runningScheduleNow ? (

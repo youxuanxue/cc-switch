@@ -236,7 +236,28 @@ describe("SecretsBundleSection", () => {
       screen.getByText("settings.secretsBundle.scheduleRunNowButton"),
     );
     await waitFor(() => {
+      expect(saveSchedSpy).toHaveBeenCalledTimes(2);
       expect(runNowSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(saveSchedSpy.mock.invocationCallOrder[1]).toBeLessThan(
+      runNowSpy.mock.invocationCallOrder[0],
+    );
+
+    // Uncheck all candidates -> Run Now & Save (when enabled) are disabled
+    const checkboxes = screen.getAllByRole("checkbox");
+    fireEvent.click(checkboxes[0]);
+    fireEvent.click(checkboxes[1]);
+    await waitFor(() => {
+      expect(
+        screen
+          .getByText("settings.secretsBundle.scheduleRunNowButton")
+          .closest("button"),
+      ).toBeDisabled();
+      expect(
+        screen
+          .getByText("settings.secretsBundle.scheduleSaveButton")
+          .closest("button"),
+      ).toBeDisabled();
     });
   });
 });
