@@ -311,6 +311,85 @@ export const handlers = [
     }),
   ),
 
+  http.post(`${TAURI_ENDPOINT}/list_secrets_bundle_candidates`, () =>
+    success([
+      {
+        relPath: ".ssh",
+        kind: "dir",
+        exists: true,
+        sizeBytes: 4096,
+        isCustom: false,
+      },
+      {
+        relPath: ".cc-switch/cc-switch.db",
+        kind: "file",
+        exists: true,
+        sizeBytes: 102400,
+        isCustom: false,
+      },
+      {
+        relPath: ".aws",
+        kind: "dir",
+        exists: false,
+        sizeBytes: 0,
+        isCustom: false,
+      },
+    ]),
+  ),
+
+  http.post(
+    `${TAURI_ENDPOINT}/inspect_secrets_bundle_path`,
+    async ({ request }) => {
+      const payload = await withJson<{ path: string }>(request);
+      const relPath = payload.path.replace(/^\/home\/[^/]+\//, "");
+      return success({
+        id: `custom:${relPath}`,
+        relPath,
+        kind: "file",
+        exists: true,
+        sizeBytes: 512,
+        fileCount: 1,
+        isCustom: true,
+      });
+    },
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/export_secrets_bundle`, () =>
+    success({
+      outputPath: "/tmp/cc-switch-secrets-20261218.enc",
+      fileCount: 2,
+      totalBytes: 106496,
+      sha256: "deadbeef",
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/preview_secrets_bundle`, () =>
+    success({
+      createdAt: "2026-12-18T12:00:00Z",
+      entries: [
+        {
+          relPath: ".ssh/config",
+          sizeBytes: 128,
+          sha256: "aaa",
+          willOverwrite: true,
+        },
+        {
+          relPath: ".env.local",
+          sizeBytes: 64,
+          sha256: "bbb",
+          willOverwrite: false,
+        },
+      ],
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/restore_secrets_bundle`, () =>
+    success({
+      restoredCount: 2,
+      restoredBytes: 192,
+    }),
+  ),
+
   http.post(
     `${TAURI_ENDPOINT}/classify_session_live_states`,
     async ({ request }) => {

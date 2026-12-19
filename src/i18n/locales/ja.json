@@ -1374,6 +1374,32 @@
       "symlink": "シンボリックリンク",
       "copy": "ファイルコピー",
       "symlinkHint": "シンボリックリンクはディスク容量を節約し、リアルタイム同期を有効にします。注意：Windowsでは管理者権限または開発者モードが必要な場合があります"
+    },
+    "secretsBundle": {
+      "title": "Encrypted Secrets Bundle",
+      "description": "Select local config files or folders under $HOME, encrypt them into a portable .enc bundle with AES-256-CBC (PBKDF2), or preview and selectively restore on another machine.",
+      "packTitle": "Pack & Encrypt",
+      "packHint": "Check preset items or add custom files/folders under $HOME to include in the encrypted bundle.",
+      "addFile": "Add File",
+      "addFolder": "Add Folder",
+      "kindDir": "Folder",
+      "kindFile": "File",
+      "missing": "Not found",
+      "removeCustom": "Remove custom item",
+      "addedCustomToast": "Added ~/{{path}}",
+      "passphrasePlaceholder": "Passphrase (at least 4 characters)",
+      "passphraseTooShort": "Please enter a passphrase of at least 4 characters.",
+      "exportButton": "Encrypt & Export ({{count}} items, {{size}})",
+      "exportSuccess": "Encrypted bundle exported ({{count}} files, {{size}})",
+      "restoreTitle": "Preview & Restore",
+      "restoreHint": "Choose an encrypted .enc bundle, enter its passphrase to preview contents, then confirm selective restore.",
+      "selectBundle": "Choose .enc File",
+      "restorePassphrasePlaceholder": "Bundle passphrase",
+      "previewButton": "Decrypt & Preview",
+      "statusOverwrite": "Overwrite",
+      "statusNew": "New",
+      "confirmRestore": "Restore Selected ({{count}})",
+      "restoreSuccess": "Restored {{count}} files ({{size}})"
     }
   },
   "apps": {
@@ -4052,7 +4078,6 @@
         "upstream-merge": "Align with an upstream repository while preserving fork history and core invariants.",
         "spec-pack": "Refine ideas through Socratic questioning into a layered spec pack ready for implementation.",
         "clash-overlay": "Deterministically merge a Clash subscription with custom local routing rules.",
-        "secrets-bundle": "Encrypt, archive, and restore secrets and configs across machines.",
         "egress-launcher": "Launch CLI or desktop apps pinned to a fixed proxy egress and verify the exit IP.",
         "lightsail-socks": "Establish a parameterized remote SOCKS5 tunnel for local egress reuse."
       },

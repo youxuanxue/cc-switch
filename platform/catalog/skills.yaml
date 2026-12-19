@@ -20,11 +20,6 @@ skills:
     source:
       kind: self
       path: lightsail-socks
-  - name: secrets-bundle
-    recommended: false
-    source:
-      kind: self
-      path: secrets-bundle
   - name: spec-pack
     recommended: false
     source:

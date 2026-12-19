@@ -33,6 +33,7 @@ import type { SettingsSection } from "@/lib/navigation";
 import { AppPageHeader } from "@/components/shell/AppPageHeader";
 import { DirectoryInput } from "@/components/settings/DirectorySettings";
 import { ImportExportSection } from "@/components/settings/ImportExportSection";
+import { SecretsBundleSection } from "@/components/settings/SecretsBundleSection";
 import { BackupListSection } from "@/components/settings/BackupListSection";
 import { WebdavSyncSection } from "@/components/settings/WebdavSyncSection";
 import { AboutSection } from "@/components/settings/AboutSection";
@@ -636,6 +637,17 @@ export function SettingsPage({
                   onExport={exportConfig}
                   onClear={clearSelection}
                 />
+              </div>
+            </SettingsBlock>
+            <SettingsBlock
+              title={t("settings.secretsBundle.title")}
+              help={{
+                title: t("settings.secretsBundle.title"),
+                body: t("settings.secretsBundle.description"),
+              }}
+            >
+              <div className="rounded-panel border border-border bg-surface p-5">
+                <SecretsBundleSection />
               </div>
             </SettingsBlock>
             <SettingsBlock
