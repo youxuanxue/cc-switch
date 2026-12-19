@@ -226,14 +226,14 @@ pub async fn list_db_backups() -> Result<Vec<BackupEntry>, String> {
 pub async fn restore_db_backup(
     state: State<'_, AppState>,
     filename: String,
-) -> Result<String, String> {
+) -> Result<Value, String> {
     restore_db_backup_inner(state.inner().clone(), filename).await
 }
 
 async fn restore_db_backup_inner(
     app_state_for_sync: AppState,
     filename: String,
-) -> Result<String, String> {
+) -> Result<Value, String> {
     let db = app_state_for_sync.db.clone();
     run_with_database_restore_lock(move || {
         tauri::async_runtime::spawn_blocking(move || {
@@ -243,12 +243,10 @@ async fn restore_db_backup_inner(
             };
             let warning =
                 post_sync_warning_from_result(Ok(run_post_import_sync(&app_state_for_sync)));
-            if let Some(message) = warning {
-                // This legacy command returns only the restored filename, so keep
-                // restore success and surface incomplete projection in the log.
+            if let Some(message) = &warning {
                 log::warn!("[Restore] post-import sync warning: {message}");
             }
-            Ok::<_, AppError>(restored)
+            Ok::<_, AppError>(json!({ "backupId": restored, "warning": warning }))
         })
     })
     .await
