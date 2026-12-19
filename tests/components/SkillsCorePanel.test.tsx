@@ -115,9 +115,9 @@ const bundledCatalog: BundledPlatformCatalog = {
       installed: true,
     },
     {
-      name: "clash-overlay",
-      path: "clash-overlay",
-      description: "Go/Cargo cache boundary",
+      name: "spec-pack",
+      path: "spec-pack",
+      description: "Layered spec pack",
       installed: false,
     },
   ],
@@ -173,7 +173,7 @@ describe("SkillsCorePanel", () => {
     fireEvent.click(installAll);
     await waitFor(() => {
       expect(platformApi.installBundledSkills).toHaveBeenCalledWith([
-        "clash-overlay",
+        "spec-pack",
       ]);
     });
   });

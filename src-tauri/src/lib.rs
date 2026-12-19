@@ -2037,6 +2037,13 @@ pub fn run() {
             commands::export_secrets_bundle,
             commands::preview_secrets_bundle,
             commands::restore_secrets_bundle,
+            commands::get_network_governance_snapshot,
+            commands::save_egress_profile,
+            commands::delete_egress_profile,
+            commands::verify_egress_profile_ip,
+            commands::launch_egress_target,
+            commands::toggle_egress_lightsail_tunnel,
+            commands::apply_clash_overlay,
             commands::classify_stale_registered_wts_worktrees,
             commands::remove_stale_registered_wts_worktrees,
             // Cursor Official auth and session recovery

@@ -7,26 +7,6 @@
     "schema": 1,
     "self_packages": [
       {
-        "name": "clash-overlay",
-        "path": "catalog/clash-overlay",
-        "proof": {
-          "algorithm": "sha256-tree-v1",
-          "digest": "070f47c3d3db6b6c3f635d9e60e647ef87a2cfd403ffda00bc2f1b0655ee2259",
-          "file_count": 4,
-          "size": 17740
-        }
-      },
-      {
-        "name": "egress-launcher",
-        "path": "catalog/egress-launcher",
-        "proof": {
-          "algorithm": "sha256-tree-v1",
-          "digest": "cfe85348b7292c8738388f519888b7238f8e79f07a7771617a893ca264f2335d",
-          "file_count": 4,
-          "size": 4700
-        }
-      },
-      {
         "name": "git-worktree-submodule",
         "path": "catalog/git-worktree-submodule",
         "proof": {
@@ -34,16 +14,6 @@
           "digest": "7de3a05f8c4eab55a2b1693541e60ed092bf93fb5ab39af39c36430fbf43664d",
           "file_count": 2,
           "size": 71139
-        }
-      },
-      {
-        "name": "lightsail-socks",
-        "path": "catalog/lightsail-socks",
-        "proof": {
-          "algorithm": "sha256-tree-v1",
-          "digest": "a2da11916473981e9cb3e935c519e05daab56e37aaa40ae4324bcda967f47f91",
-          "file_count": 2,
-          "size": 3827
         }
       },
       {
@@ -77,11 +47,11 @@
         }
       }
     ],
-    "sha256": "7e30ef7192d5e8aa1621913e118669cb11f9553f17d840aad52a87b5764cb2ca",
-    "size": 742,
-    "skill_count": 7
+    "sha256": "61ba8f98d6cfd13d11687cc1f8fb5d21140a5ba558ab3c71906b412012278005",
+    "size": 428,
+    "skill_count": 4
   },
-  "digest": "86fcc2f2da1000bfa12d64d629b2087ed09eb1bbd4a22f55de1663fe4236177b",
+  "digest": "092889b9cc07892d87e52aafe7de283e243f7013824960b8b57d5621821bdbfd",
   "digest_algorithm": "sha256-tree-v1",
   "exclusions": "catalog/exclusions.json",
   "execution_enabled": false,
@@ -90,22 +60,22 @@
     "path": "governance",
     "proof": {
       "algorithm": "sha256-tree-v1",
-      "digest": "a5b573eb6c289b39943d19bd923f68ba003d2f2f2343e2ead610c86c2f57737c",
+      "digest": "c5375ebdd282c42529f4cd84ba838aaddaf7c016ba3f9d373f6538b6de2fb463",
       "file_count": 14,
       "size": 74421
     },
-    "version": "2026-12-18-production.5"
+    "version": "2026-12-18-production.6"
   },
   "infra_source_snapshots": [],
-  "proof_file_count": 49,
+  "proof_file_count": 39,
   "proof_scope": {
     "exclude": [
       "catalog/release.json"
     ],
     "root": "platform"
   },
-  "proof_size": 245554,
+  "proof_size": 213896,
   "provenance": "catalog/provenance.json",
   "schema": "platform-release-envelope-v1",
-  "version": "2026-12-18-production.5"
+  "version": "2026-12-18-production.6"
 }

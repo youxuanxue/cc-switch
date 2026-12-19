@@ -53,6 +53,11 @@ const PRESETS: &[PresetSpec] = &[
         kind: "file",
     },
     PresetSpec {
+        id: "cc-switch-network-governance",
+        rel_path: ".cc-switch/network-governance.json",
+        kind: "file",
+    },
+    PresetSpec {
         id: "ssh",
         rel_path: ".ssh",
         kind: "dir",

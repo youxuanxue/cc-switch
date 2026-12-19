@@ -2482,7 +2482,7 @@ mod tests {
         let first = apply(&fixture.project, &fixture.package).unwrap();
         assert!(first.changed);
         assert_eq!(first.rule_count, 2);
-        assert_eq!(first.skill_count, 7);
+        assert_eq!(first.skill_count, 4);
         assert_eq!(
             fs::read(fixture.project.join(".cursor/rules/product-dev.mdc")).unwrap(),
             fs::read(fixture.package.join("rules/product-dev.mdc")).unwrap()

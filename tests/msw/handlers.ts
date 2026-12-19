@@ -391,6 +391,136 @@ export const handlers = [
     }),
   ),
 
+  http.post(`${TAURI_ENDPOINT}/get_network_governance_snapshot`, () =>
+    success({
+      luluInstalled: true,
+      luluReadable: true,
+      profiles: [
+        {
+          profile: {
+            id: "or4",
+            name: "OR4",
+            proxyHost: "127.0.0.1",
+            proxyPort: 1171,
+            expectedIp: "198.51.100.10",
+            requireLuluIsolation: true,
+            lightsail: { instance: "edge-or4", region: "us-west-2" },
+            targets: [
+              {
+                id: "antigravity",
+                name: "Antigravity",
+                kind: "antigravity",
+                binaryPath:
+                  "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+                processName: "Antigravity",
+                isolatedHome: null,
+                disableQuic: false,
+                stripApiEnv: false,
+                luluComponents: [],
+              },
+            ],
+          },
+          portListening: true,
+          tunnelPid: null,
+          targets: [
+            {
+              config: {
+                id: "antigravity",
+                name: "Antigravity",
+                kind: "antigravity",
+                binaryPath:
+                  "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+                processName: "Antigravity",
+                isolatedHome: null,
+                disableQuic: false,
+                stripApiEnv: false,
+                luluComponents: [],
+              },
+              binaryExists: true,
+              processRunning: false,
+              luluIsolated: true,
+              components: [
+                {
+                  id: "antigravity-app",
+                  label: "Antigravity.app",
+                  status: "isolated",
+                  isolated: true,
+                  hasProxyAllow: true,
+                  hasWildcardBlock: true,
+                  hasNonProxyAllow: false,
+                },
+                {
+                  id: "antigravity-helper",
+                  label: "Antigravity Helper",
+                  status: "isolated",
+                  isolated: true,
+                  hasProxyAllow: true,
+                  hasWildcardBlock: true,
+                  hasNonProxyAllow: false,
+                },
+                {
+                  id: "antigravity-ls",
+                  label: "language_server",
+                  status: "isolated",
+                  isolated: true,
+                  hasProxyAllow: true,
+                  hasWildcardBlock: true,
+                  hasNonProxyAllow: false,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      clashOverlay: {
+        clashDir: "~/.config/clash",
+        status: "drifted",
+        outputFile: "merged.yaml",
+        ruleCount: 42,
+        message: "merged.yaml drifted from overlay merge",
+      },
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/save_egress_profile`, async ({ request }) => {
+    const payload = await withJson<{ profile: unknown }>(request);
+    return success(payload.profile);
+  }),
+
+  http.post(`${TAURI_ENDPOINT}/delete_egress_profile`, () => success(null)),
+
+  http.post(`${TAURI_ENDPOINT}/verify_egress_profile_ip`, () =>
+    success({
+      profileId: "or4",
+      observedIp: "198.51.100.10",
+      expectedIp: "198.51.100.10",
+      matched: true,
+      error: null,
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/launch_egress_target`, () =>
+    success({
+      profileId: "or4",
+      targetId: "antigravity",
+      observedIp: "198.51.100.10",
+      pid: 43210,
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/toggle_egress_lightsail_tunnel`, () =>
+    success(99123),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/apply_clash_overlay`, () =>
+    success({
+      outputPath: "~/.config/clash/merged.yaml",
+      ruleCount: 42,
+      reloaded: true,
+      reloadMessage: "HTTP 204 via 127.0.0.1:9090",
+    }),
+  ),
+
   http.post(
     `${TAURI_ENDPOINT}/classify_session_live_states`,
     async ({ request }) => {
