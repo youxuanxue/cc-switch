@@ -1,6 +1,6 @@
 use crate::services::secrets_bundle::{
     self, SecretsBundleCandidate, SecretsBundleExportResult, SecretsBundlePreviewResult,
-    SecretsBundleRestoreResult,
+    SecretsBundleRestoreResult, SecretsBundleScheduleConfig, SecretsBundleScheduleSnapshot,
 };
 
 #[tauri::command]
@@ -60,4 +60,39 @@ pub async fn restore_secrets_bundle(
     })
     .await
     .map_err(|e| format!("Failed to restore secrets bundle: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_secrets_bundle_schedule() -> Result<SecretsBundleScheduleSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(secrets_bundle::get_schedule_snapshot)
+        .await
+        .map_err(|e| format!("Failed to get secrets bundle schedule: {e}"))?
+}
+
+#[tauri::command]
+pub async fn save_secrets_bundle_schedule(
+    config: SecretsBundleScheduleConfig,
+) -> Result<SecretsBundleScheduleSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || secrets_bundle::save_schedule(config))
+        .await
+        .map_err(|e| format!("Failed to save secrets bundle schedule: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_secrets_bundle_keychain_passphrase(
+    passphrase: Option<String>,
+) -> Result<SecretsBundleScheduleSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        secrets_bundle::update_keychain_passphrase(passphrase)
+    })
+    .await
+    .map_err(|e| format!("Failed to update Keychain passphrase: {e}"))?
+}
+
+#[tauri::command]
+pub async fn run_secrets_bundle_scheduled_backup_now(
+) -> Result<SecretsBundleScheduleSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(secrets_bundle::run_scheduled_backup_now)
+        .await
+        .map_err(|e| format!("Failed to run scheduled secrets bundle backup: {e}"))?
 }

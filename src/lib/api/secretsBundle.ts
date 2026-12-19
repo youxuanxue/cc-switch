@@ -35,6 +35,23 @@ export interface SecretsBundleRestoreResult {
   skippedCount: number;
 }
 
+export interface SecretsBundleScheduleConfig {
+  enabled: boolean;
+  intervalHours: number;
+  retainCount: number;
+  targetDir: string;
+  selectedRelPaths: string[];
+  lastBackupAt?: string | null;
+  lastBackupFile?: string | null;
+  lastError?: string | null;
+}
+
+export interface SecretsBundleScheduleSnapshot {
+  config: SecretsBundleScheduleConfig;
+  keychainPassphraseSet: boolean;
+  defaultIcloudDir?: string | null;
+}
+
 export const secretsBundleApi = {
   async listCandidates(): Promise<SecretsBundleCandidate[]> {
     return await invoke("list_secrets_bundle_candidates");
@@ -80,5 +97,27 @@ export const secretsBundleApi = {
       passphrase,
       selectedRelPaths,
     });
+  },
+
+  async getSchedule(): Promise<SecretsBundleScheduleSnapshot> {
+    return await invoke("get_secrets_bundle_schedule");
+  },
+
+  async saveSchedule(
+    config: SecretsBundleScheduleConfig,
+  ): Promise<SecretsBundleScheduleSnapshot> {
+    return await invoke("save_secrets_bundle_schedule", { config });
+  },
+
+  async setKeychainPassphrase(
+    passphrase: string | null,
+  ): Promise<SecretsBundleScheduleSnapshot> {
+    return await invoke("set_secrets_bundle_keychain_passphrase", {
+      passphrase,
+    });
+  },
+
+  async runScheduledBackupNow(): Promise<SecretsBundleScheduleSnapshot> {
+    return await invoke("run_secrets_bundle_scheduled_backup_now");
   },
 };

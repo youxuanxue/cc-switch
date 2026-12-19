@@ -12,7 +12,8 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -24,6 +25,15 @@ const PASS_ENV_KEY: &str = "CC_SWITCH_BUNDLE_PASS";
 const DIR_SKIP_NAMES: &[&str] = &[".DS_Store", ".git", ".gitignore", "node_modules"];
 const CUSTOM_PATHS_REL_PATH: &str = ".cc-switch/secrets-bundle-custom.json";
 const CUSTOM_PATHS_VERSION: u32 = 1;
+const SCHEDULE_REL_PATH: &str = ".cc-switch/secrets-bundle-schedule.json";
+const KEYCHAIN_SERVICE: &str = "secrets-bundle";
+const LATEST_BUNDLE_NAME: &str = "cc-switch-secrets-latest.enc";
+
+static SCHEDULE_RUN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn schedule_run_lock() -> &'static Mutex<()> {
+    SCHEDULE_RUN_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 struct PresetSpec {
     id: &'static str,
@@ -50,6 +60,11 @@ const PRESETS: &[PresetSpec] = &[
     PresetSpec {
         id: "cc-switch-bundle-custom",
         rel_path: CUSTOM_PATHS_REL_PATH,
+        kind: "file",
+    },
+    PresetSpec {
+        id: "cc-switch-bundle-schedule",
+        rel_path: SCHEDULE_REL_PATH,
         kind: "file",
     },
     PresetSpec {
@@ -957,6 +972,435 @@ fn restore_bundle_for_home(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Scheduled Encrypted Backup (iCloud Drive + Keychain)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretsBundleScheduleConfig {
+    pub enabled: bool,
+    pub interval_hours: u32,
+    pub retain_count: u32,
+    pub target_dir: String,
+    #[serde(default)]
+    pub selected_rel_paths: Vec<String>,
+    #[serde(default)]
+    pub last_backup_at: Option<String>,
+    #[serde(default)]
+    pub last_backup_file: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretsBundleScheduleSnapshot {
+    pub config: SecretsBundleScheduleConfig,
+    pub keychain_passphrase_set: bool,
+    pub default_icloud_dir: Option<String>,
+}
+
+fn default_icloud_bundle_dir(home: &Path) -> Option<PathBuf> {
+    let icloud_root = home.join("Library/Mobile Documents/com~apple~CloudDocs");
+    if icloud_root.is_dir() {
+        Some(icloud_root.join("secrets-bundle"))
+    } else {
+        None
+    }
+}
+
+fn default_schedule_for_home(home: &Path) -> SecretsBundleScheduleConfig {
+    let target = default_icloud_bundle_dir(home)
+        .unwrap_or_else(|| home.join(".cc-switch/secrets-backups"))
+        .to_string_lossy()
+        .into_owned();
+    SecretsBundleScheduleConfig {
+        enabled: false,
+        interval_hours: 24,
+        retain_count: 5,
+        target_dir: target,
+        selected_rel_paths: Vec::new(),
+        last_backup_at: None,
+        last_backup_file: None,
+        last_error: None,
+    }
+}
+
+fn expand_target_dir(home: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Backup target directory cannot be empty".to_owned());
+    }
+    if trimmed == "~" {
+        return Ok(home.to_path_buf());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn load_schedule_for_home(home: &Path) -> SecretsBundleScheduleConfig {
+    if reject_symlink_ancestors(home, SCHEDULE_REL_PATH).is_err() {
+        return default_schedule_for_home(home);
+    }
+    let path = home.join(SCHEDULE_REL_PATH);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return default_schedule_for_home(home);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return default_schedule_for_home(home);
+    }
+    let Ok(raw) = fs::read(&path) else {
+        return default_schedule_for_home(home);
+    };
+    serde_json::from_slice::<SecretsBundleScheduleConfig>(&raw)
+        .unwrap_or_else(|_| default_schedule_for_home(home))
+}
+
+fn save_schedule_for_home(
+    home: &Path,
+    mut config: SecretsBundleScheduleConfig,
+) -> Result<SecretsBundleScheduleConfig, String> {
+    reject_symlink_ancestors(home, SCHEDULE_REL_PATH)?;
+    if config.interval_hours == 0 || config.interval_hours > 720 {
+        return Err("Backup interval must be between 1 and 720 hours".to_owned());
+    }
+    if config.retain_count == 0 || config.retain_count > 100 {
+        return Err("Retain count must be between 1 and 100".to_owned());
+    }
+    let _ = expand_target_dir(home, &config.target_dir)?;
+
+    let mut validated = Vec::with_capacity(config.selected_rel_paths.len());
+    for raw in &config.selected_rel_paths {
+        validated.push(validate_rel_path(raw)?);
+    }
+    config.selected_rel_paths = validated;
+
+    let path = home.join(SCHEDULE_REL_PATH);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
+    }
+    if path.is_file() && config.last_backup_at.is_none() {
+        let prev = load_schedule_for_home(home);
+        config.last_backup_at = prev.last_backup_at;
+        config.last_backup_file = prev.last_backup_file;
+        config.last_error = prev.last_error;
+    }
+
+    let payload = serde_json::to_vec_pretty(&config)
+        .map_err(|e| format!("Failed to serialize schedule config: {e}"))?;
+    write_private_file_atomic(&path, &payload)?;
+    Ok(config)
+}
+
+fn keychain_account_name() -> String {
+    std::env::var("USER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "default".to_owned())
+}
+
+fn has_keychain_passphrase() -> bool {
+    if std::env::consts::OS != "macos" {
+        return false;
+    }
+    let acct = keychain_account_name();
+    let by_acct = Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", &acct])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if by_acct {
+        return true;
+    }
+    Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn read_keychain_passphrase() -> Result<String, String> {
+    if std::env::consts::OS != "macos" {
+        return Err("Keychain passphrase storage is only available on macOS".to_owned());
+    }
+    let acct = keychain_account_name();
+    let out = Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            &acct,
+            "-w",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to run security CLI: {e}"))?;
+    let out = if out.status.success() {
+        out
+    } else {
+        Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to run security CLI: {e}"))?
+    };
+    if !out.status.success() {
+        return Err("No secrets-bundle passphrase found in macOS Login Keychain".to_owned());
+    }
+    let raw = String::from_utf8(out.stdout)
+        .map_err(|_| "Keychain passphrase is not valid UTF-8".to_owned())?;
+    let phrase = raw.trim_end_matches(['\r', '\n']).to_owned();
+    validate_passphrase(&phrase)?;
+    Ok(phrase)
+}
+
+fn set_keychain_passphrase(passphrase: Option<&str>) -> Result<bool, String> {
+    if std::env::consts::OS != "macos" {
+        return Err("Keychain passphrase storage is only available on macOS".to_owned());
+    }
+    let acct = keychain_account_name();
+    match passphrase.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            let _ = Command::new("/usr/bin/security")
+                .args([
+                    "delete-generic-password",
+                    "-s",
+                    KEYCHAIN_SERVICE,
+                    "-a",
+                    &acct,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = Command::new("/usr/bin/security")
+                .args(["delete-generic-password", "-s", KEYCHAIN_SERVICE])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            Ok(false)
+        }
+        Some(phrase) => {
+            validate_passphrase(phrase)?;
+            if phrase.contains('\n') || phrase.contains('\r') {
+                return Err("Passphrase cannot contain newline characters".to_owned());
+            }
+            let escaped = phrase.replace('\\', "\\\\").replace('"', "\\\"");
+            let line = format!(
+                "add-generic-password -U -s \"{KEYCHAIN_SERVICE}\" -a \"{acct}\" -w \"{escaped}\" -T \"/usr/bin/security\"\n"
+            );
+            let mut child = Command::new("/usr/bin/security")
+                .arg("-i")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed to spawn security -i: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(line.as_bytes())
+                    .map_err(|e| format!("Failed to write Keychain command: {e}"))?;
+            }
+            let output = child
+                .wait_with_output()
+                .map_err(|e| format!("Failed waiting for security -i: {e}"))?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !output.status.success() || !stderr.trim().is_empty() {
+                return Err(format!(
+                    "Failed to save passphrase to Keychain: {}",
+                    stderr.trim()
+                ));
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn prune_old_scheduled_bundles(target_dir: &Path, retain_count: usize) {
+    let Ok(entries) = fs::read_dir(target_dir) else {
+        return;
+    };
+    let mut bundles: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let Ok(meta) = fs::symlink_metadata(p) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            name.starts_with("cc-switch-secrets-")
+                && name.ends_with(".enc")
+                && name != LATEST_BUNDLE_NAME
+        })
+        .collect();
+    bundles.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    for old in bundles.into_iter().skip(retain_count) {
+        let _ = fs::remove_file(old);
+    }
+}
+
+fn is_schedule_due(
+    config: &SecretsBundleScheduleConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if !config.enabled || config.interval_hours == 0 {
+        return false;
+    }
+    let Some(last_str) = &config.last_backup_at else {
+        return true;
+    };
+    let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(last_str) else {
+        return true;
+    };
+    (now - last_dt.with_timezone(&chrono::Utc))
+        >= chrono::Duration::hours(i64::from(config.interval_hours))
+}
+
+fn execute_scheduled_backup_for_home(
+    home: &Path,
+    passphrase: &str,
+    force: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<SecretsBundleExportResult>, String> {
+    let _guard = schedule_run_lock()
+        .lock()
+        .map_err(|_| "Schedule lock poisoned".to_owned())?;
+    let mut config = load_schedule_for_home(home);
+    if !force && !is_schedule_due(&config, now) {
+        return Ok(None);
+    }
+
+    let target_dir = expand_target_dir(home, &config.target_dir)?;
+    if fs::symlink_metadata(&target_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        let err = format!(
+            "Refusing symlink backup target directory: {}",
+            target_dir.display()
+        );
+        config.last_error = Some(err.clone());
+        let _ = save_schedule_for_home(home, config);
+        return Err(err);
+    }
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Failed to create target dir {}: {e}", target_dir.display()))?;
+
+    let mut rel_paths: Vec<String> = if config.selected_rel_paths.is_empty() {
+        list_candidates_for_home(home)
+            .into_iter()
+            .filter(|c| c.exists)
+            .map(|c| c.rel_path)
+            .collect()
+    } else {
+        config
+            .selected_rel_paths
+            .iter()
+            .filter(|p| home.join(p).exists())
+            .cloned()
+            .collect()
+    };
+    for extra in [CUSTOM_PATHS_REL_PATH, SCHEDULE_REL_PATH] {
+        if home.join(extra).is_file() && !rel_paths.iter().any(|p| p == extra) {
+            rel_paths.push(extra.to_owned());
+        }
+    }
+
+    let filename = format!("cc-switch-secrets-{}.enc", now.format("%Y%m%d-%H%M%S"));
+    let out_path = target_dir.join(&filename);
+    let res = match export_bundle_for_home(home, &rel_paths, &out_path, passphrase) {
+        Ok(r) => r,
+        Err(err) => {
+            config.last_error = Some(err.clone());
+            let _ = save_schedule_for_home(home, config);
+            return Err(err);
+        }
+    };
+
+    // Update cc-switch-secrets-latest.enc atomically
+    let latest_path = target_dir.join(LATEST_BUNDLE_NAME);
+    if !fs::symlink_metadata(&latest_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(bytes) = fs::read(&out_path) {
+            let _ = write_private_file_atomic(&latest_path, &bytes);
+        }
+    }
+
+    prune_old_scheduled_bundles(&target_dir, config.retain_count as usize);
+
+    config.last_backup_at = Some(now.to_rfc3339());
+    config.last_backup_file = Some(out_path.to_string_lossy().into_owned());
+    config.last_error = None;
+    let _ = save_schedule_for_home(home, config);
+
+    Ok(Some(res))
+}
+
+pub fn get_schedule_snapshot() -> Result<SecretsBundleScheduleSnapshot, String> {
+    let home = resolve_home()?;
+    Ok(SecretsBundleScheduleSnapshot {
+        config: load_schedule_for_home(&home),
+        keychain_passphrase_set: has_keychain_passphrase(),
+        default_icloud_dir: default_icloud_bundle_dir(&home)
+            .map(|p| p.to_string_lossy().into_owned()),
+    })
+}
+
+pub fn save_schedule(
+    config: SecretsBundleScheduleConfig,
+) -> Result<SecretsBundleScheduleSnapshot, String> {
+    let home = resolve_home()?;
+    let saved = save_schedule_for_home(&home, config)?;
+    Ok(SecretsBundleScheduleSnapshot {
+        config: saved,
+        keychain_passphrase_set: has_keychain_passphrase(),
+        default_icloud_dir: default_icloud_bundle_dir(&home)
+            .map(|p| p.to_string_lossy().into_owned()),
+    })
+}
+
+pub fn update_keychain_passphrase(
+    passphrase: Option<String>,
+) -> Result<SecretsBundleScheduleSnapshot, String> {
+    let home = resolve_home()?;
+    let set = set_keychain_passphrase(passphrase.as_deref())?;
+    Ok(SecretsBundleScheduleSnapshot {
+        config: load_schedule_for_home(&home),
+        keychain_passphrase_set: set,
+        default_icloud_dir: default_icloud_bundle_dir(&home)
+            .map(|p| p.to_string_lossy().into_owned()),
+    })
+}
+
+pub fn run_scheduled_backup_now() -> Result<SecretsBundleScheduleSnapshot, String> {
+    let home = resolve_home()?;
+    let passphrase = read_keychain_passphrase()?;
+    let _ = execute_scheduled_backup_for_home(&home, &passphrase, true, chrono::Utc::now())?;
+    get_schedule_snapshot()
+}
+
+pub fn run_scheduled_backup_if_due() -> Result<bool, String> {
+    let home = resolve_home()?;
+    let config = load_schedule_for_home(&home);
+    let now = chrono::Utc::now();
+    if !is_schedule_due(&config, now) {
+        return Ok(false);
+    }
+    let passphrase = read_keychain_passphrase()?;
+    Ok(execute_scheduled_backup_for_home(&home, &passphrase, false, now)?.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,6 +1584,99 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(key_mode, 0o600);
+    }
+
+    #[test]
+    fn scheduled_backup_respects_interval_writes_latest_and_prunes_old_files() {
+        let home = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+
+        fs::write(home.path().join(".zshrc"), b"export SCHED=1\n").unwrap();
+        // Unrelated file in target_dir must never be touched by retention pruning
+        fs::write(target_dir.path().join("notes.txt"), b"keep-me").unwrap();
+
+        let cfg = SecretsBundleScheduleConfig {
+            enabled: false,
+            interval_hours: 24,
+            retain_count: 2,
+            target_dir: target_dir.path().to_string_lossy().into_owned(),
+            selected_rel_paths: vec![".zshrc".to_owned()],
+            last_backup_at: None,
+            last_backup_file: None,
+            last_error: None,
+        };
+        save_schedule_for_home(home.path(), cfg.clone()).unwrap();
+
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-19T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // Disabled -> must skip
+        assert!(
+            execute_scheduled_backup_for_home(home.path(), "sched-pass", false, t0)
+                .unwrap()
+                .is_none()
+        );
+
+        // Enable & run at t0
+        let mut enabled_cfg = cfg;
+        enabled_cfg.enabled = true;
+        save_schedule_for_home(home.path(), enabled_cfg).unwrap();
+        let r0 = execute_scheduled_backup_for_home(home.path(), "sched-pass", false, t0)
+            .unwrap()
+            .expect("first scheduled backup should run");
+        assert_eq!(r0.file_count, 2);
+        assert!(target_dir
+            .path()
+            .join("cc-switch-secrets-20261219-000000.enc")
+            .is_file());
+        assert!(target_dir.path().join(LATEST_BUNDLE_NAME).is_file());
+
+        // 1 hour later (< 24h) -> must skip when force=false
+        let t_early = t0 + chrono::Duration::hours(1);
+        assert!(
+            execute_scheduled_backup_for_home(home.path(), "sched-pass", false, t_early)
+                .unwrap()
+                .is_none()
+        );
+
+        // 25 hours later (t1) and 50 hours later (t2) -> retain_count=2 prunes t0
+        let t1 = t0 + chrono::Duration::hours(25);
+        let t2 = t0 + chrono::Duration::hours(50);
+        execute_scheduled_backup_for_home(home.path(), "sched-pass", false, t1)
+            .unwrap()
+            .unwrap();
+        execute_scheduled_backup_for_home(home.path(), "sched-pass", false, t2)
+            .unwrap()
+            .unwrap();
+
+        assert!(!target_dir
+            .path()
+            .join("cc-switch-secrets-20261219-000000.enc")
+            .exists());
+        assert!(target_dir
+            .path()
+            .join("cc-switch-secrets-20261220-010000.enc")
+            .is_file());
+        assert!(target_dir
+            .path()
+            .join("cc-switch-secrets-20261221-020000.enc")
+            .is_file());
+        assert!(target_dir.path().join(LATEST_BUNDLE_NAME).is_file());
+        assert!(target_dir.path().join("notes.txt").is_file());
+
+        // Verify latest copy is decryptable
+        let preview = preview_bundle_for_home(
+            home.path(),
+            &target_dir.path().join(LATEST_BUNDLE_NAME),
+            "sched-pass",
+        )
+        .unwrap();
+        assert_eq!(preview.entries.len(), 2);
+        assert!(preview.entries.iter().any(|e| e.rel_path == ".zshrc"));
+        assert!(preview
+            .entries
+            .iter()
+            .any(|e| e.rel_path == SCHEDULE_REL_PATH));
     }
 
     #[test]

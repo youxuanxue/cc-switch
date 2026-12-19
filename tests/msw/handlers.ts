@@ -391,6 +391,74 @@ export const handlers = [
     }),
   ),
 
+  http.post(`${TAURI_ENDPOINT}/get_secrets_bundle_schedule`, () =>
+    success({
+      config: {
+        enabled: false,
+        intervalHours: 24,
+        retainCount: 5,
+        targetDir: "/home/tester/iCloud/secrets-bundle",
+        selectedRelPaths: [],
+        lastBackupAt: null,
+        lastBackupFile: null,
+        lastError: null,
+      },
+      keychainPassphraseSet: true,
+      defaultIcloudDir: "/home/tester/iCloud/secrets-bundle",
+    }),
+  ),
+
+  http.post(
+    `${TAURI_ENDPOINT}/save_secrets_bundle_schedule`,
+    async ({ request }) => {
+      const payload = await withJson<{ config: unknown }>(request);
+      return success({
+        config: payload.config,
+        keychainPassphraseSet: true,
+        defaultIcloudDir: "/home/tester/iCloud/secrets-bundle",
+      });
+    },
+  ),
+
+  http.post(
+    `${TAURI_ENDPOINT}/set_secrets_bundle_keychain_passphrase`,
+    async ({ request }) => {
+      const payload = await withJson<{ passphrase: string | null }>(request);
+      return success({
+        config: {
+          enabled: false,
+          intervalHours: 24,
+          retainCount: 5,
+          targetDir: "/home/tester/iCloud/secrets-bundle",
+          selectedRelPaths: [],
+          lastBackupAt: null,
+          lastBackupFile: null,
+          lastError: null,
+        },
+        keychainPassphraseSet: Boolean(payload.passphrase),
+        defaultIcloudDir: "/home/tester/iCloud/secrets-bundle",
+      });
+    },
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/run_secrets_bundle_scheduled_backup_now`, () =>
+    success({
+      config: {
+        enabled: true,
+        intervalHours: 24,
+        retainCount: 5,
+        targetDir: "/home/tester/iCloud/secrets-bundle",
+        selectedRelPaths: [".ssh"],
+        lastBackupAt: "2026-12-19T00:00:00Z",
+        lastBackupFile:
+          "/home/tester/iCloud/secrets-bundle/cc-switch-secrets-20261219-000000.enc",
+        lastError: null,
+      },
+      keychainPassphraseSet: true,
+      defaultIcloudDir: "/home/tester/iCloud/secrets-bundle",
+    }),
+  ),
+
   http.post(`${TAURI_ENDPOINT}/get_network_governance_snapshot`, () =>
     success({
       luluInstalled: true,

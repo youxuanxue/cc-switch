@@ -2,11 +2,16 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
+  Clock,
+  Cloud,
   FileKey2,
   FilePlus2,
+  FolderOpen,
   FolderPlus,
+  KeyRound,
   Loader2,
   Lock,
+  Play,
   RefreshCw,
   Trash2,
   Unlock,
@@ -20,6 +25,8 @@ import {
   secretsBundleApi,
   type SecretsBundleCandidate,
   type SecretsBundlePreviewResult,
+  type SecretsBundleScheduleConfig,
+  type SecretsBundleScheduleSnapshot,
 } from "@/lib/api/secretsBundle";
 import { toast } from "@/lib/toast";
 
@@ -57,13 +64,37 @@ export function SecretsBundleSection() {
   );
   const [restoring, setRestoring] = useState(false);
 
+  // Schedule state
+  const [schedule, setSchedule] =
+    useState<SecretsBundleScheduleSnapshot | null>(null);
+  const [schedDraft, setSchedDraft] =
+    useState<SecretsBundleScheduleConfig | null>(null);
+  const [keychainInput, setKeychainInput] = useState("");
+  const [savingKeychain, setSavingKeychain] = useState(false);
+  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [runningScheduleNow, setRunningScheduleNow] = useState(false);
+
   const loadCandidates = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await secretsBundleApi.listCandidates();
+      const [list, sched] = await Promise.all([
+        secretsBundleApi.listCandidates(),
+        secretsBundleApi.getSchedule(),
+      ]);
       setCandidates(list);
+      setSchedule(sched);
+      setSchedDraft(sched.config);
       setSelected((prev) => {
         if (prev.size > 0) return prev;
+        if (sched.config.selectedRelPaths.length > 0) {
+          const existingSet = new Set(
+            list.filter((c) => c.exists).map((c) => c.relPath),
+          );
+          const picked = sched.config.selectedRelPaths.filter((p) =>
+            existingSet.has(p),
+          );
+          if (picked.length > 0) return new Set(picked);
+        }
         return new Set(list.filter((c) => c.exists).map((c) => c.relPath));
       });
     } catch (err) {
@@ -247,6 +278,63 @@ export function SecretsBundleSection() {
       toast.error(String(err));
     } finally {
       setRestoring(false);
+    }
+  };
+
+  const handlePickScheduleDir = async () => {
+    const picked = await open({ directory: true, multiple: false });
+    if (picked && typeof picked === "string") {
+      setSchedDraft((prev) => (prev ? { ...prev, targetDir: picked } : prev));
+    }
+  };
+
+  const handleSaveKeychain = async (value: string | null) => {
+    setSavingKeychain(true);
+    try {
+      const next = await secretsBundleApi.setKeychainPassphrase(value);
+      setSchedule(next);
+      setKeychainInput("");
+      toast.success(
+        value
+          ? t("settings.secretsBundle.keychainSaved")
+          : t("settings.secretsBundle.keychainCleared"),
+      );
+    } catch (err) {
+      toast.error(String(err));
+    } finally {
+      setSavingKeychain(false);
+    }
+  };
+
+  const handleSaveSchedule = async () => {
+    if (!schedDraft) return;
+    setSavingSchedule(true);
+    try {
+      const next = await secretsBundleApi.saveSchedule({
+        ...schedDraft,
+        selectedRelPaths: [...selected],
+      });
+      setSchedule(next);
+      setSchedDraft(next.config);
+      toast.success(t("settings.secretsBundle.scheduleSaved"));
+    } catch (err) {
+      toast.error(String(err));
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  const handleRunScheduleNow = async () => {
+    setRunningScheduleNow(true);
+    try {
+      const next = await secretsBundleApi.runScheduledBackupNow();
+      setSchedule(next);
+      setSchedDraft(next.config);
+      toast.success(t("settings.secretsBundle.scheduleRunSuccess"));
+    } catch (err) {
+      toast.error(String(err));
+    } finally {
+      setRunningScheduleNow(false);
     }
   };
 
@@ -498,6 +586,200 @@ export function SecretsBundleSection() {
           </div>
         )}
       </div>
+
+      {/* 3. Scheduled Auto-Backup (iCloud Drive + Keychain) */}
+      {schedDraft && (
+        <div className="space-y-3 border-t border-border pt-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="flex items-center gap-1.5 text-sm font-medium">
+                <Clock className="h-4 w-4" />
+                {t("settings.secretsBundle.scheduleTitle")}
+              </h4>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.secretsBundle.scheduleHint")}
+              </p>
+            </div>
+            <Badge
+              variant={
+                schedule?.keychainPassphraseSet ? "secondary" : "outline"
+              }
+              className="gap-1 text-[11px]"
+            >
+              <KeyRound className="h-3 w-3" />
+              {schedule?.keychainPassphraseSet
+                ? t("settings.secretsBundle.keychainReady")
+                : t("settings.secretsBundle.keychainMissing")}
+            </Badge>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <label className="flex cursor-pointer items-center gap-2">
+              <Checkbox
+                checked={schedDraft.enabled}
+                onCheckedChange={(v) =>
+                  setSchedDraft((d) => (d ? { ...d, enabled: Boolean(v) } : d))
+                }
+              />
+              <span>{t("settings.secretsBundle.scheduleEnabled")}</span>
+            </label>
+            <label className="flex items-center gap-1.5">
+              <span className="text-muted-foreground">
+                {t("settings.secretsBundle.scheduleInterval")}
+              </span>
+              <Input
+                type="number"
+                min={1}
+                max={720}
+                className="h-7 w-20 text-xs"
+                value={schedDraft.intervalHours}
+                onChange={(e) =>
+                  setSchedDraft((d) =>
+                    d
+                      ? {
+                          ...d,
+                          intervalHours:
+                            Number.parseInt(e.target.value, 10) || 24,
+                        }
+                      : d,
+                  )
+                }
+              />
+            </label>
+            <label className="flex items-center gap-1.5">
+              <span className="text-muted-foreground">
+                {t("settings.secretsBundle.scheduleRetain")}
+              </span>
+              <Input
+                type="number"
+                min={1}
+                max={100}
+                className="h-7 w-20 text-xs"
+                value={schedDraft.retainCount}
+                onChange={(e) =>
+                  setSchedDraft((d) =>
+                    d
+                      ? {
+                          ...d,
+                          retainCount: Number.parseInt(e.target.value, 10) || 5,
+                        }
+                      : d,
+                  )
+                }
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              className="min-w-[240px] flex-1 font-mono text-xs"
+              placeholder={t("settings.secretsBundle.scheduleTargetDir")}
+              value={schedDraft.targetDir}
+              onChange={(e) =>
+                setSchedDraft((d) =>
+                  d ? { ...d, targetDir: e.target.value } : d,
+                )
+              }
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void handlePickScheduleDir()}
+            >
+              <FolderOpen className="mr-1.5 h-3.5 w-3.5" />
+              {t("settings.secretsBundle.scheduleBrowse")}
+            </Button>
+            {schedule?.defaultIcloudDir &&
+              schedDraft.targetDir !== schedule.defaultIcloudDir && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    setSchedDraft((d) =>
+                      d
+                        ? { ...d, targetDir: schedule.defaultIcloudDir ?? "" }
+                        : d,
+                    )
+                  }
+                >
+                  <Cloud className="mr-1.5 h-3.5 w-3.5" />
+                  {t("settings.secretsBundle.scheduleUseIcloud")}
+                </Button>
+              )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              type="password"
+              className="max-w-xs"
+              placeholder={t("settings.secretsBundle.keychainPlaceholder")}
+              value={keychainInput}
+              disabled={savingKeychain}
+              onChange={(e) => setKeychainInput(e.target.value)}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={savingKeychain || keychainInput.trim().length < 4}
+              onClick={() => void handleSaveKeychain(keychainInput)}
+            >
+              {savingKeychain && (
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              )}
+              {t("settings.secretsBundle.keychainSaveButton")}
+            </Button>
+            {schedule?.keychainPassphraseSet && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={savingKeychain}
+                onClick={() => void handleSaveKeychain(null)}
+              >
+                {t("settings.secretsBundle.keychainClearButton")}
+              </Button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={savingSchedule}
+              onClick={() => void handleSaveSchedule()}
+            >
+              {savingSchedule && (
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              )}
+              {t("settings.secretsBundle.scheduleSaveButton")}
+            </Button>
+            <Button
+              size="sm"
+              disabled={runningScheduleNow || !schedule?.keychainPassphraseSet}
+              onClick={() => void handleRunScheduleNow()}
+            >
+              {runningScheduleNow ? (
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Play className="mr-1.5 h-3.5 w-3.5" />
+              )}
+              {t("settings.secretsBundle.scheduleRunNowButton")}
+            </Button>
+          </div>
+
+          {(schedule?.config.lastBackupAt || schedule?.config.lastError) && (
+            <p className="text-xs text-muted-foreground">
+              {schedule.config.lastError
+                ? t("settings.secretsBundle.scheduleLastError", {
+                    error: schedule.config.lastError,
+                  })
+                : t("settings.secretsBundle.scheduleLastSuccess", {
+                    time: schedule.config.lastBackupAt ?? "",
+                    file: schedule.config.lastBackupFile ?? "",
+                  })}
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -1584,6 +1584,29 @@ pub fn run() {
                     }
                 });
 
+                // Scheduled encrypted secrets bundle backup (e.g. to iCloud Drive using Keychain).
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        interval.tick().await;
+                        match tauri::async_runtime::spawn_blocking(
+                            crate::services::secrets_bundle::run_scheduled_backup_if_due,
+                        )
+                        .await
+                        {
+                            Ok(Ok(true)) => {
+                                log::info!("Scheduled encrypted secrets bundle backup completed")
+                            }
+                            Ok(Ok(false)) => {}
+                            Ok(Err(e)) => log::warn!("Scheduled secrets bundle backup failed: {e}"),
+                            Err(e) => log::warn!("Scheduled secrets bundle task panicked: {e}"),
+                        }
+                    }
+                });
+
                 // Session log usage sync: 启动时同步一次，之后每 10 分钟兜底一次（防 CLI 清理旧会话
                 // 文件前漏导入）；用量页打开时由前端按所选间隔加扫
                 let db_for_session_sync = state.db.clone();
@@ -2037,6 +2060,10 @@ pub fn run() {
             commands::export_secrets_bundle,
             commands::preview_secrets_bundle,
             commands::restore_secrets_bundle,
+            commands::get_secrets_bundle_schedule,
+            commands::save_secrets_bundle_schedule,
+            commands::set_secrets_bundle_keychain_passphrase,
+            commands::run_secrets_bundle_scheduled_backup_now,
             commands::get_network_governance_snapshot,
             commands::save_egress_profile,
             commands::delete_egress_profile,

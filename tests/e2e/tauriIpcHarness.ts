@@ -441,6 +441,24 @@ export async function installTauriIpcHarness(
           return { createdAt: "2026-12-18T00:00:00Z", entries: [] };
         case "restore_secrets_bundle":
           return { restoredCount: 0, restoredBytes: 0 };
+        case "get_secrets_bundle_schedule":
+        case "save_secrets_bundle_schedule":
+        case "set_secrets_bundle_keychain_passphrase":
+        case "run_secrets_bundle_scheduled_backup_now":
+          return {
+            config: {
+              enabled: false,
+              intervalHours: 24,
+              retainCount: 5,
+              targetDir: "/home/e2e/.cc-switch/secrets-backups",
+              selectedRelPaths: [],
+              lastBackupAt: null,
+              lastBackupFile: null,
+              lastError: null,
+            },
+            keychainPassphraseSet: false,
+            defaultIcloudDir: null,
+          };
         case "get_network_governance_snapshot":
           return {
             luluInstalled: true,
