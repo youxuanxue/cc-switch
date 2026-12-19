@@ -441,6 +441,47 @@ export async function installTauriIpcHarness(
           return { createdAt: "2026-12-18T00:00:00Z", entries: [] };
         case "restore_secrets_bundle":
           return { restoredCount: 0, restoredBytes: 0 };
+        case "get_network_governance_snapshot":
+          return {
+            luluInstalled: true,
+            luluReadable: true,
+            profiles: [],
+            clashOverlay: {
+              clashDir: "~/.config/clash",
+              status: "missing_files",
+              outputFile: null,
+              ruleCount: null,
+              message: "Missing overlay.yaml",
+            },
+          };
+        case "save_egress_profile":
+          return rawPayload.profile ?? null;
+        case "delete_egress_profile":
+          return null;
+        case "verify_egress_profile_ip":
+          return {
+            profileId: String(rawPayload.profileId ?? "or4"),
+            observedIp: "198.51.100.10",
+            expectedIp: "198.51.100.10",
+            matched: true,
+            error: null,
+          };
+        case "launch_egress_target":
+          return {
+            profileId: String(rawPayload.profileId ?? "or4"),
+            targetId: String(rawPayload.targetId ?? "antigravity"),
+            observedIp: "198.51.100.10",
+            pid: 12345,
+          };
+        case "toggle_egress_lightsail_tunnel":
+          return null;
+        case "apply_clash_overlay":
+          return {
+            outputPath: "~/.config/clash/merged.yaml",
+            ruleCount: 0,
+            reloaded: false,
+            reloadMessage: "skipped",
+          };
         case "skills_core_doctor":
           if (fixture.skillsCoreDoctorError) {
             throw new Error(fixture.skillsCoreDoctorError);

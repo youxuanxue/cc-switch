@@ -13,10 +13,7 @@
     {
       "exclude": [],
       "include": [
-        "catalog/clash-overlay",
-        "catalog/egress-launcher",
         "catalog/git-worktree-submodule",
-        "catalog/lightsail-socks",
         "catalog/schemas/skills.schema.json",
         "catalog/skills.yaml",
         "catalog/spec-pack",
@@ -36,7 +33,7 @@
         "governance/scripts/preflight_common.py"
       ],
       "repository": "cc-switch",
-      "revision": "be33b95edcc0b87f626a3ccef01a7058544fcfa4"
+      "revision": "623ce09bc1ee4f7ba8d0d5d5c12493f08bef550b"
     }
   ]
 }

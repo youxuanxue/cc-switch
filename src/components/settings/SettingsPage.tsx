@@ -33,6 +33,7 @@ import type { SettingsSection } from "@/lib/navigation";
 import { AppPageHeader } from "@/components/shell/AppPageHeader";
 import { DirectoryInput } from "@/components/settings/DirectorySettings";
 import { ImportExportSection } from "@/components/settings/ImportExportSection";
+import { NetworkGovernanceSection } from "@/components/settings/NetworkGovernanceSection";
 import { SecretsBundleSection } from "@/components/settings/SecretsBundleSection";
 import { BackupListSection } from "@/components/settings/BackupListSection";
 import { WebdavSyncSection } from "@/components/settings/WebdavSyncSection";
@@ -552,6 +553,17 @@ export function SettingsPage({
       case "network":
         return (
           <>
+            <SettingsBlock
+              title={t("settings.networkGovernance.title")}
+              help={{
+                title: t("settings.networkGovernance.title"),
+                body: t("settings.networkGovernance.description"),
+              }}
+            >
+              <div className="rounded-panel border border-border bg-surface p-5">
+                <NetworkGovernanceSection />
+              </div>
+            </SettingsBlock>
             <SettingsBlock
               title={t("settings.advanced.globalProxy.title")}
               help={{

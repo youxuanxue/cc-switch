@@ -1,25 +1,10 @@
 schema: 1
 skills:
-  - name: clash-overlay
-    recommended: false
-    source:
-      kind: self
-      path: clash-overlay
-  - name: egress-launcher
-    recommended: false
-    source:
-      kind: self
-      path: egress-launcher
   - name: git-worktree-submodule
     recommended: true
     source:
       kind: self
       path: git-worktree-submodule
-  - name: lightsail-socks
-    recommended: false
-    source:
-      kind: self
-      path: lightsail-socks
   - name: spec-pack
     recommended: false
     source:
