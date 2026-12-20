@@ -219,12 +219,8 @@ pub fn default_chatgpt_components() -> Vec<LuluComponentSpec> {
             rule_key_prefix: "node_repl:".to_owned(),
             path_contains: "cua_node/bin/node_repl".to_owned(),
         },
-        LuluComponentSpec {
-            id: "chatgpt-skydive".to_owned(),
-            label: "Skydive".to_owned(),
-            rule_key_prefix: "com.openai.sky.dive:".to_owned(),
-            path_contains: "Skydive.app/Contents/MacOS/Skydive".to_owned(),
-        },
+        // Skydive is launched via macOS LaunchServices without inherited proxy env and uses WebRTC (443/3478);
+        // route its traffic via process-based proxy / TUN routing instead of LuLu wildcard blocking (which causes SIGPIPE).
     ]
 }
 
@@ -2100,10 +2096,6 @@ mod tests {
                         "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl",
                     ),
                 ),
-                (
-                    "com.openai.sky.dive:Team",
-                    isolated_rules("/tmp/codex/skydive/Skydive.app/Contents/MacOS/Skydive"),
-                ),
             ],
         );
 
@@ -2138,10 +2130,10 @@ mod tests {
 
         let (cg_ok, cg_audits) = audit_target_lulu(Some(&groups), &cg_target, "127.0.0.1", 1171);
         assert!(cg_ok);
-        assert_eq!(cg_audits.len(), 5);
+        assert_eq!(cg_audits.len(), 4);
         assert!(cg_audits.iter().all(|c| c.status == "isolated"));
 
-        // Now leak language_server (*:* allow) & miss Skydive wildcard block -> both must FAIL
+        // Now leak language_server (*:* allow) & miss node_repl wildcard block -> both must FAIL
         build_nskeyed_lulu_plist(
             &plist_path,
             vec![
@@ -2173,9 +2165,9 @@ mod tests {
                     ],
                 ),
                 (
-                    "com.openai.sky.dive:Team",
+                    "node_repl:Team",
                     vec![(
-                        "/tmp/Skydive.app/Contents/MacOS/Skydive",
+                        "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl",
                         1,
                         "127.0.0.1",
                         "1171",
@@ -2193,7 +2185,7 @@ mod tests {
         let (cg_ok2, cg_audits2) =
             audit_target_lulu(Some(&bad_groups), &cg_target, "127.0.0.1", 1171);
         assert!(!cg_ok2);
-        assert_eq!(cg_audits2[4].status, "missing_wildcard_block");
+        assert_eq!(cg_audits2[3].status, "missing_wildcard_block");
 
         // Fail-closed launcher must reject unisolated target
         let home = tempfile::tempdir().unwrap();
@@ -2357,7 +2349,7 @@ mod tests {
         assert_eq!(p.expected_ip, "198.51.100.10");
         assert_eq!(p.targets.len(), 2);
         assert_eq!(p.targets[0].lulu_components.len(), 3);
-        assert_eq!(p.targets[1].lulu_components.len(), 5);
+        assert_eq!(p.targets[1].lulu_components.len(), 4);
         assert_eq!(
             p.targets[1].isolated_home.as_deref(),
             Some(".config/chatgpt0/codex")
