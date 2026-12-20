@@ -220,7 +220,7 @@ pub fn default_chatgpt_components() -> Vec<LuluComponentSpec> {
             path_contains: "cua_node/bin/node_repl".to_owned(),
         },
         // Skydive is launched via macOS LaunchServices without inherited proxy env and uses WebRTC (443/3478);
-        // its traffic is routed via ClashX (OR4-1171) + sing-box TUN instead of LuLu wildcard blocking (which causes SIGPIPE).
+        // route its traffic via process-based proxy / TUN routing instead of LuLu wildcard blocking (which causes SIGPIPE).
     ]
 }
 
