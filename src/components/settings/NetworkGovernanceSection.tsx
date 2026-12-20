@@ -90,12 +90,6 @@ const DEFAULT_CHATGPT_TARGET: EgressTargetConfig = {
       ruleKeyPrefix: "node_repl:",
       pathContains: "cua_node/bin/node_repl",
     },
-    {
-      id: "chatgpt-skydive",
-      label: "Skydive",
-      ruleKeyPrefix: "com.openai.sky.dive:",
-      pathContains: "Skydive.app/Contents/MacOS/Skydive",
-    },
   ],
 };
 
