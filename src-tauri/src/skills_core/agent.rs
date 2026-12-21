@@ -108,6 +108,14 @@ impl AgentToken {
         }
     }
 
+    /// Antigravity（agy 1.5.29+ 与桌面版 2.42+）只接受配置目录下的真实目录：
+    /// - CLI、桌面版和 IDE 都从共享的 `~/.gemini/config/skills` 读取；
+    /// - 指向配置目录外部的 symlink 会触发 agy 的保护边界，技能列得出来但读不了；
+    /// - Windows 扫描时跳过 junction / 符号链接（#10422）。
+    pub fn requires_copy_projection(self) -> bool {
+        matches!(self, Self::Antigravity)
+    }
+
     pub fn projection_root(self) -> Result<PathBuf, AppError> {
         match self {
             Self::Cursor => Ok(cursor_skills_dir()),
@@ -127,11 +135,10 @@ pub fn cursor_skills_dir() -> PathBuf {
     get_home_dir().join(".cursor").join("skills")
 }
 
+/// `~/.gemini/config/skills`：CLI、桌面版和 IDE 共享的全局 Skill 目录。
+/// 复用 `agy_config::customizations_dir()`，跟随设置里的 Antigravity 配置目录覆盖。
 pub fn antigravity_skills_dir() -> PathBuf {
-    get_home_dir()
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("skills")
+    crate::agy_config::customizations_dir().join("skills")
 }
 
 /// Remove a directory symlink without touching its target.

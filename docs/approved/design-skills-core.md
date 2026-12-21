@@ -166,7 +166,7 @@ description 从来源 `SKILL.md` 派生；catalog 不维护第二份 metadata。
 | `antigravity` | 新身份 | 可在用 |
 | — | `ClaudeDesktop` / `OpenClaw` | v1 不用 |
 
-除 `cursor` / `antigravity` 外，现网路径以 `SkillService::get_app_skills_dir` 为 SSOT（单元测试固定）。`antigravity` 为 `~/.gemini/antigravity-cli/skills/<name>`。`claude` 就是 Claude Code 的逐条投影根，不再绕开它。
+除 `cursor` / `antigravity` 外，现网路径以 `SkillService::get_app_skills_dir` 为 SSOT（单元测试固定）。`antigravity` 为 `~/.gemini/config/skills/<name>`（CLI / 桌面版 / IDE 共享目录，跟随 Antigravity 配置目录覆盖），且以真实目录复制投影（agy 1.5.29+ 与桌面版不读配置目录外部的链接）。`claude` 就是 Claude Code 的逐条投影根，不再绕开它。
 
 **Claude 与 Cursor 各自投影。** 勾选的是 Agent，不是历史耦合布局。两边都在用时各自写到同一中央库，互不耦合；只勾其中一个则只写那一侧。旧 token `claude-cursor` fail closed，提示改用 `claude` / `cursor`。
 
