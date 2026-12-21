@@ -121,7 +121,7 @@ pub fn open(db: &Database, agents: &[String], skills: &[String]) -> Result<(), A
                 proof: Some(tree_proof(&library_skill_dir(&cand.name)?)?),
             });
         }
-        project_all_with_claimed(&next, &claimed_field_links, &mut replaced_links)?;
+        project_all_with_claimed(&next, &claimed_field_links, &BTreeMap::new(), &mut replaced_links)?;
         save_state(db, &next)?;
         write_marker(&next)?;
         Ok(())
@@ -138,6 +138,7 @@ pub fn install(db: &Database, names: &[String]) -> Result<(), AppError> {
     let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     let catalog = load_catalog()?;
+    let prior = ledger_hashes(&state);
     let mut snapshot = snapshot_library(&state)?;
     let result = (|| {
         for name in names {
@@ -171,7 +172,7 @@ pub fn install(db: &Database, names: &[String]) -> Result<(), AppError> {
             repo: catalog.repo.clone(),
             revision: catalog.revision.clone(),
         };
-        project_all(&state)?;
+        project_all_with_prior(&state, &prior)?;
         save_state(db, &state)?;
         write_marker(&state)?;
         Ok(())
@@ -190,8 +191,9 @@ pub fn uninstall(db: &Database, names: &[String]) -> Result<(), AppError> {
         .map(|name| sanitize_skill_name(name))
         .collect::<Result<HashSet<_>, _>>()?;
     let library = library_root()?;
-    let roots = parse_agents(&state.in_use_agents)?
-        .into_iter()
+    let agents = parse_agents(&state.in_use_agents)?;
+    let roots = agents
+        .iter()
         .map(|agent| agent.projection_root())
         .collect::<Result<Vec<_>, _>>()?;
     for root in &roots {
@@ -202,7 +204,8 @@ pub fn uninstall(db: &Database, names: &[String]) -> Result<(), AppError> {
             )));
         }
     }
-    let mut links = Vec::new();
+    // (projection path, library dir, whether the projection is a real copy)
+    let mut projections = Vec::new();
     // Validate the whole batch before touching even the first projection. A stale
     // UI selection or a CLI argument is not proof that Core owns a directory.
     for name in &names {
@@ -221,10 +224,23 @@ pub fn uninstall(db: &Database, names: &[String]) -> Result<(), AppError> {
                 "技能副本缺失或已变更，拒绝卸载: {name}"
             )));
         }
-        for root in &roots {
+        for (agent, root) in agents.iter().zip(&roots) {
             let link = root.join(name);
+            if agent.requires_copy_projection() {
+                if link.symlink_metadata().is_err() {
+                    continue;
+                }
+                if !is_real_directory(&link) || content_hash(&link)? != entry.content_hash {
+                    return Err(AppError::InvalidInput(format!(
+                        "非受管投影，拒绝卸载: {}",
+                        link.display()
+                    )));
+                }
+                projections.push((link, dir.clone(), true));
+                continue;
+            }
             match fs::read_link(&link) {
-                Ok(target) if target == dir => links.push((link, target)),
+                Ok(target) if target == dir => projections.push((link, target, false)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 _ => {
                     return Err(AppError::InvalidInput(format!(
@@ -244,14 +260,24 @@ pub fn uninstall(db: &Database, names: &[String]) -> Result<(), AppError> {
     let mut next = state.clone();
     next.library.retain(|s| !names.contains(&s.name));
     let result = (|| {
-        for (link, target) in &links {
-            if fs::read_link(link).as_ref().ok() != Some(target) {
-                return Err(AppError::InvalidInput(format!(
-                    "投影已变更: {}",
-                    link.display()
-                )));
+        for (path, target, copy) in &projections {
+            if *copy {
+                if !is_real_directory(path) || content_hash(path)? != content_hash(target)? {
+                    return Err(AppError::InvalidInput(format!(
+                        "投影已变更: {}",
+                        path.display()
+                    )));
+                }
+                fs::remove_dir_all(path).map_err(|e| AppError::io(path, e))?;
+            } else {
+                if fs::read_link(path).as_ref().ok() != Some(target) {
+                    return Err(AppError::InvalidInput(format!(
+                        "投影已变更: {}",
+                        path.display()
+                    )));
+                }
+                remove_dir_symlink(path)?;
             }
-            remove_dir_symlink(link)?;
             detached += 1;
         }
         for name in names {
@@ -271,8 +297,13 @@ pub fn uninstall(db: &Database, names: &[String]) -> Result<(), AppError> {
                 failures.push(format!("{}: {e}", backup.display()));
             }
         }
-        for (link, target) in &links[..detached] {
-            if let Err(e) = symlink_dir(target, link) {
+        for (path, target, copy) in &projections[..detached] {
+            let restored = if *copy {
+                copy_dir(target, path)
+            } else {
+                symlink_dir(target, path)
+            };
+            if let Err(e) = restored {
                 failures.push(e.to_string());
             }
         }
@@ -361,6 +392,7 @@ pub fn import_paths(db: &Database, paths: &[PathBuf]) -> Result<(), AppError> {
             }
         }
     }
+    let prior = ledger_hashes(&state);
     let mut snapshot = snapshot_library(&state)?;
     let result = (|| {
         for (name, path) in sources {
@@ -393,7 +425,7 @@ pub fn import_paths(db: &Database, paths: &[PathBuf]) -> Result<(), AppError> {
                 .map_err(|e| AppError::io(&field, e))?;
             snapshot.fields.push((field, temp));
         }
-        project_all(&state)?;
+        project_all_with_prior(&state, &prior)?;
         save_state(db, &state)?;
         write_marker(&state)?;
         Ok(())
@@ -457,6 +489,7 @@ pub fn sync(db: &Database, check: bool) -> Result<DoctorReport, AppError> {
     let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     let catalog = load_catalog()?;
+    let prior = ledger_hashes(&state);
     let snapshot = snapshot_library(&state)?;
     let result: Result<(), AppError> = (|| {
         if state.follow_catalog {
@@ -467,7 +500,7 @@ pub fn sync(db: &Database, check: bool) -> Result<DoctorReport, AppError> {
         if state.follow_catalog {
             state.catalog_ref.revision = catalog.revision.clone();
         }
-        project_all(&state)?;
+        project_all_with_prior(&state, &prior)?;
         save_state(db, &state)?;
         write_marker(&state)?;
         Ok(())
@@ -483,12 +516,13 @@ pub fn upgrade(db: &Database, name: Option<String>) -> Result<(), AppError> {
     let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;
     let catalog = load_catalog()?;
+    let prior = ledger_hashes(&state);
     let snapshot = snapshot_library(&state)?;
     let result = (|| {
         apply_catalog_updates(&mut state, &catalog, name.as_deref())?;
         state.catalog_ref.repo = catalog.repo.clone();
         state.catalog_ref.revision = catalog.revision.clone();
-        project_all(&state)?;
+        project_all_with_prior(&state, &prior)?;
         save_state(db, &state)?;
         write_marker(&state)?;
         Ok(())
@@ -516,6 +550,7 @@ pub fn save_local_draft(db: &Database, name: &str, body: &str) -> Result<(), App
     let dir = library_skill_dir(name)?;
     let skill_md = dir.join("SKILL.md");
     let backup = fs::read(&skill_md).map_err(|e| AppError::io(&skill_md, e))?;
+    let prior = ledger_hashes(&state);
     let snapshot = snapshot_library(&state)?;
     let result = (|| {
         fs::write(
@@ -528,7 +563,7 @@ pub fn save_local_draft(db: &Database, name: &str, body: &str) -> Result<(), App
             slot.content_hash = hash;
             slot.proof = Some(tree_proof(&dir)?);
         }
-        project_all(&state)?;
+        project_all_with_prior(&state, &prior)?;
         save_state(db, &state)?;
         write_marker(&state)?;
         Ok(())
@@ -690,11 +725,7 @@ pub fn portable_profile_matches(
         }
         for agent in &state.in_use_agents {
             let token = AgentToken::parse(agent)?;
-            if fs::read_link(token.projection_root()?.join(&entry.name))
-                .ok()
-                .as_ref()
-                != Some(&dir)
-            {
+            if !projection_matches(token, &token.projection_root()?.join(&entry.name), &dir)? {
                 return Ok(false);
             }
         }
@@ -773,8 +804,8 @@ fn validate_restore_prestate(
             )));
         }
         for entry in &previous.library {
-            let link = root.join(&entry.name);
-            if fs::read_link(&link).ok().as_ref() != Some(&library.join(&entry.name)) {
+            let dest = root.join(&entry.name);
+            if !projection_matches(token, &dest, &library.join(&entry.name))? {
                 return Err(AppError::Conflict(format!(
                     "已有投影缺失或非 Core 所有: {agent}/{}",
                     entry.name
@@ -1069,9 +1100,11 @@ pub fn rollback_portable_profile(
         }
     }
 
-    // Remove only links absent from the original (agent, member) matrix.
+    // Remove only projections absent from the original (agent, member) matrix.
     for agent in &agents {
-        let root = AgentToken::parse(agent)?.projection_root()?;
+        let token = AgentToken::parse(agent)?;
+        let root = token.projection_root()?;
+        let copy = token.requires_copy_projection();
         let mut names = previous
             .library
             .iter()
@@ -1090,6 +1123,40 @@ pub fn rollback_portable_profile(
                 && previous.library.iter().any(|entry| entry.name == name);
             let link = root.join(&name);
             let dir = library.join(&name);
+            if copy {
+                if originally_projected {
+                    match fs::symlink_metadata(&link) {
+                        Ok(metadata) if is_real_directory(&link) && metadata.is_dir() => {
+                            if content_hash(&link)? != content_hash(&dir)? {
+                                return Err(AppError::Conflict(format!(
+                                    "原投影已被外来目录替换: {}",
+                                    link.display()
+                                )));
+                            }
+                        }
+                        Ok(_) => {
+                            return Err(AppError::Conflict(format!(
+                                "原投影已被外来文件替换: {}",
+                                link.display()
+                            )))
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            copy_dir(&dir, &link)?;
+                        }
+                        Err(error) => return Err(AppError::io(&link, error)),
+                    }
+                } else if link.symlink_metadata().is_ok() {
+                    if !is_real_directory(&link) || content_hash(&link)? != content_hash(&dir)? {
+                        return Err(AppError::Conflict(format!(
+                            "新投影已被外来文件替换: {}",
+                            link.display()
+                        )));
+                    }
+                    fs::remove_dir_all(&link).map_err(|error| AppError::io(&link, error))?;
+                    crate::platform::transaction::test_failpoint("rollback_first_remove");
+                }
+                continue;
+            }
             if originally_projected {
                 match fs::symlink_metadata(&link) {
                     Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -1183,7 +1250,8 @@ fn rollback_partial_profile(
     names.sort();
     names.dedup();
     for agent in &attempted.in_use_agents {
-        let root = AgentToken::parse(agent)?.projection_root()?;
+        let token = AgentToken::parse(agent)?;
+        let root = token.projection_root()?;
         for name in &names {
             let was_original = previous.in_use_agents.contains(agent)
                 && previous.library.iter().any(|entry| &entry.name == name);
@@ -1191,7 +1259,15 @@ fn rollback_partial_profile(
                 continue;
             }
             let link = root.join(name);
-            if fs::read_link(&link).ok().as_ref() == Some(&library.join(name)) {
+            let dir = library.join(name);
+            if token.requires_copy_projection() {
+                if is_real_directory(&link)
+                    && is_real_directory(&dir)
+                    && content_hash(&link)? == content_hash(&dir)?
+                {
+                    fs::remove_dir_all(&link).map_err(|error| AppError::io(&link, error))?;
+                }
+            } else if fs::read_link(&link).ok().as_ref() == Some(&dir) {
                 remove_dir_symlink(&link)?;
             }
         }
@@ -1412,8 +1488,9 @@ pub(crate) fn migrate_library(
     new: &Path,
     persist: impl FnOnce() -> Result<(), AppError>,
 ) -> anyhow::Result<()> {
-    let roots = parse_agents(&state.in_use_agents)?
-        .into_iter()
+    let agents = parse_agents(&state.in_use_agents)?;
+    let roots = agents
+        .iter()
         .map(|agent| agent.projection_root())
         .collect::<Result<Vec<_>, _>>()?;
     anyhow::ensure!(
@@ -1429,8 +1506,15 @@ pub(crate) fn migrate_library(
             root.display()
         );
     }
+    struct ProjectionMove {
+        link: PathBuf,
+        name: String,
+        copy: bool,
+        previous: Option<PathBuf>,
+        target: PathBuf,
+    }
     let mut moves = Vec::new();
-    let mut links = Vec::new();
+    let mut projections = Vec::new();
     for entry in &state.library {
         let name = sanitize_skill_name(&entry.name)?;
         let source = old.join(&name);
@@ -1445,14 +1529,36 @@ pub(crate) fn migrate_library(
             target.display()
         );
         let canonical = source.canonicalize()?;
-        for root in &roots {
+        let source_hash = content_hash(&source)?;
+        for (agent, root) in agents.iter().zip(&roots) {
             let link = root.join(&name);
-            anyhow::ensure!(
-                link.is_symlink() && link.canonicalize()? == canonical,
-                "Projection is missing or foreign: {}",
-                link.display()
-            );
-            links.push((link.clone(), fs::read_link(link)?, target.clone()));
+            if agent.requires_copy_projection() {
+                anyhow::ensure!(
+                    is_real_directory(&link) && content_hash(&link)? == source_hash,
+                    "Projection is missing or foreign: {}",
+                    link.display()
+                );
+                projections.push(ProjectionMove {
+                    link,
+                    name: name.clone(),
+                    copy: true,
+                    previous: None,
+                    target: target.clone(),
+                });
+            } else {
+                anyhow::ensure!(
+                    link.is_symlink() && link.canonicalize()? == canonical,
+                    "Projection is missing or foreign: {}",
+                    link.display()
+                );
+                projections.push(ProjectionMove {
+                    link: link.clone(),
+                    name: name.clone(),
+                    copy: false,
+                    previous: Some(fs::read_link(link)?),
+                    target: target.clone(),
+                });
+            }
         }
         moves.push((source, target));
     }
@@ -1464,10 +1570,22 @@ pub(crate) fn migrate_library(
             fs::rename(source, target)?;
             moved += 1;
         }
-        for (link, _, target) in &links {
-            remove_dir_symlink(link)?;
-            detached += 1;
-            symlink_dir(target, link)?;
+        for projection in &projections {
+            if projection.copy {
+                anyhow::ensure!(
+                    is_real_directory(&projection.link)
+                        && content_hash(&projection.link)? == content_hash(&projection.target)?,
+                    "Projection changed during migration: {}",
+                    projection.link.display()
+                );
+                fs::remove_dir_all(&projection.link)?;
+                detached += 1;
+                copy_dir(&projection.target, &projection.link)?;
+            } else {
+                remove_dir_symlink(&projection.link)?;
+                detached += 1;
+                symlink_dir(&projection.target, &projection.link)?;
+            }
         }
         persist()?;
         Ok(())
@@ -1479,15 +1597,38 @@ pub(crate) fn migrate_library(
                 failures.push(format!("{}: {err}", source.display()));
             }
         }
-        for (link, previous, target) in links[..detached].iter().rev() {
-            let restore = || -> Result<(), AppError> {
-                if fs::read_link(link).as_ref().ok() == Some(target) {
-                    remove_dir_symlink(link)?;
-                }
-                symlink_dir(previous, link)
+        for projection in projections[..detached].iter().rev() {
+            let restored = if projection.copy {
+                let source = old.join(&projection.name);
+                let restore = || -> Result<(), AppError> {
+                    if projection.link.symlink_metadata().is_ok() {
+                        if !is_real_directory(&projection.link) {
+                            return Err(AppError::Conflict(format!(
+                                "回滚时投影已被外来文件替换: {}",
+                                projection.link.display()
+                            )));
+                        }
+                        fs::remove_dir_all(&projection.link)
+                            .map_err(|e| AppError::io(&projection.link, e))?;
+                    }
+                    copy_dir(&source, &projection.link)
+                };
+                restore()
+            } else {
+                let previous = projection
+                    .previous
+                    .as_deref()
+                    .expect("symlink projection keeps previous target");
+                let restore = || -> Result<(), AppError> {
+                    if fs::read_link(&projection.link).as_ref().ok() == Some(&projection.target) {
+                        remove_dir_symlink(&projection.link)?;
+                    }
+                    symlink_dir(previous, &projection.link)
+                };
+                restore()
             };
-            if let Err(err) = restore() {
-                failures.push(format!("{}: {err}", link.display()));
+            if let Err(err) = restored {
+                failures.push(format!("{}: {err}", projection.link.display()));
             }
         }
         if !failures.is_empty() {
@@ -1498,14 +1639,29 @@ pub(crate) fn migrate_library(
     Ok(())
 }
 
+type PriorHashes = BTreeMap<String, String>;
+
+fn ledger_hashes(state: &ControlState) -> PriorHashes {
+    state
+        .library
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.content_hash.clone()))
+        .collect()
+}
+
 fn project_all(state: &ControlState) -> Result<(), AppError> {
+    project_all_with_prior(state, &BTreeMap::new())
+}
+
+fn project_all_with_prior(state: &ControlState, prior: &PriorHashes) -> Result<(), AppError> {
     let mut ignored = Vec::new();
-    project_all_with_claimed(state, &HashSet::new(), &mut ignored)
+    project_all_with_claimed(state, &HashSet::new(), prior, &mut ignored)
 }
 
 fn project_all_with_claimed(
     state: &ControlState,
     claimed_field_links: &HashSet<PathBuf>,
+    prior: &PriorHashes,
     replaced_links: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), AppError> {
     for token_s in &state.in_use_agents {
@@ -1515,10 +1671,110 @@ fn project_all_with_claimed(
         for skill in &state.library {
             let dest = root.join(&skill.name);
             let src = library_skill_dir(&skill.name)?;
-            replace_with_symlink_inner(&dest, &src, claimed_field_links, replaced_links)?;
+            if token.requires_copy_projection() {
+                let prior_hash = prior
+                    .get(&skill.name)
+                    .map(String::as_str)
+                    .or(Some(skill.content_hash.as_str()));
+                replace_with_copy_inner(&dest, &src, prior_hash, replaced_links)?;
+            } else {
+                replace_with_symlink_inner(&dest, &src, claimed_field_links, replaced_links)?;
+            }
         }
     }
     Ok(())
+}
+
+/// Whether a projection currently holds the exact Core library copy for this
+/// agent: symlink agents compare the link target, copy agents compare content.
+pub(crate) fn projection_matches(
+    token: AgentToken,
+    dest: &Path,
+    library_dir: &Path,
+) -> Result<bool, AppError> {
+    if token.requires_copy_projection() {
+        if !is_real_directory(dest) || !is_real_directory(library_dir) {
+            return Ok(false);
+        }
+        Ok(content_hash(dest)? == content_hash(library_dir)?)
+    } else {
+        Ok(fs::read_link(dest).ok().as_deref() == Some(library_dir))
+    }
+}
+
+fn replace_with_copy_inner(
+    dest: &Path,
+    src: &Path,
+    prior_hash: Option<&str>,
+    replaced_links: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), AppError> {
+    if !src.is_dir() {
+        return Err(AppError::InvalidInput(format!(
+            "投影源目录缺失，拒绝处理目标: {}",
+            src.display()
+        )));
+    }
+    if dest.exists() || dest.symlink_metadata().is_ok() {
+        let meta = fs::symlink_metadata(dest).map_err(|e| AppError::io(dest, e))?;
+        if meta.file_type().is_symlink() {
+            // An old managed link is upgraded to a real copy: agy 1.5.29+ refuses
+            // links that resolve outside the shared config directory.
+            if fs::read_link(dest).is_ok_and(|target| target == src) {
+                let original = fs::read_link(dest).map_err(|e| AppError::io(dest, e))?;
+                replace_projection_with_copy(src, dest)?;
+                replaced_links.push((dest.to_path_buf(), original));
+                return Ok(());
+            }
+            return Err(AppError::InvalidInput(format!(
+                "投影 symlink 不是当前库拥有的目标，拒绝替换: {}",
+                dest.display()
+            )));
+        } else if meta.is_dir() {
+            let dest_hash = content_hash(dest)?;
+            if dest_hash == content_hash(src)? {
+                return Ok(());
+            }
+            if prior_hash == Some(dest_hash.as_str()) {
+                replace_projection_with_copy(src, dest)?;
+                return Ok(());
+            }
+            return Err(AppError::InvalidInput(format!(
+                "投影目标是外来目录，拒绝覆盖: {}",
+                dest.display()
+            )));
+        } else {
+            return Err(AppError::InvalidInput(format!(
+                "投影目标被占用: {}",
+                dest.display()
+            )));
+        }
+    } else if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
+    }
+    replace_projection_with_copy(src, dest)
+}
+
+fn replace_projection_with_copy(src: &Path, dest: &Path) -> Result<(), AppError> {
+    let parent = dest.parent().ok_or_else(|| {
+        AppError::InvalidInput(format!("投影目标没有父目录: {}", dest.display()))
+    })?;
+    fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
+    let temp = tempfile::tempdir_in(parent).map_err(|e| AppError::io(parent, e))?;
+    let staging = temp.path().join("skill");
+    copy_dir(src, &staging)?;
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            remove_dir_symlink(dest)?;
+        } else if meta.is_dir() {
+            fs::remove_dir_all(dest).map_err(|e| AppError::io(dest, e))?;
+        } else {
+            return Err(AppError::InvalidInput(format!(
+                "投影目标被占用: {}",
+                dest.display()
+            )));
+        }
+    }
+    fs::rename(&staging, dest).map_err(|e| AppError::io(dest, e))
 }
 
 fn ensure_real_projection_root(token: AgentToken, root: &Path) -> Result<(), AppError> {
@@ -1575,9 +1831,17 @@ fn prune_retired_catalog_skills(
     let agents = parse_agents(&state.in_use_agents)?;
     for name in &retired {
         let dir = library_skill_dir(name)?;
+        let dir_hash = content_hash(&dir).ok();
         for agent in &agents {
             let link = agent.projection_root()?.join(name);
-            if fs::read_link(&link).ok().as_deref() == Some(dir.as_path()) {
+            if agent.requires_copy_projection() {
+                if is_real_directory(&link)
+                    && dir_hash.is_some()
+                    && content_hash(&link).ok() == dir_hash
+                {
+                    fs::remove_dir_all(&link).map_err(|e| AppError::io(&link, e))?;
+                }
+            } else if fs::read_link(&link).ok().as_deref() == Some(dir.as_path()) {
                 remove_dir_symlink(&link)?;
             }
         }
@@ -1669,6 +1933,7 @@ fn inspect_runtime(
     duplicate: &mut Vec<String>,
 ) -> Result<(), AppError> {
     let lib_names: HashSet<_> = state.library.iter().map(|s| s.name.as_str()).collect();
+    let library = library_root()?;
     for token_s in &state.in_use_agents {
         let token = AgentToken::parse(token_s)?;
         let roots = vec![token.projection_root()?];
@@ -1702,6 +1967,12 @@ fn inspect_runtime(
                     continue;
                 }
                 if lib_names.contains(name.as_str()) {
+                    if token.requires_copy_projection()
+                        && !projection_matches(token, &path, &library.join(&name))?
+                    {
+                        broken.push(path.display().to_string());
+                        continue;
+                    }
                     aligned += 1;
                     if let Ok(md) = fs::read_to_string(path.join("SKILL.md")) {
                         desc_chars += md.chars().count();
@@ -1759,11 +2030,48 @@ fn restore_snapshot(db: &Database, snapshot: LibrarySnapshot) -> Result<(), AppE
             let _ = fs::remove_dir(parent);
         }
     }
+    let agents = parse_agents(&snapshot.state.in_use_agents)?;
+    // Copy projections are not links, so drop the Core-owned copies whose
+    // content is about to change or disappear before the library is restored.
+    let mut touched: HashSet<String> = snapshot.created.iter().cloned().collect();
+    touched.extend(snapshot.dirs.keys().cloned());
+    for agent in &agents {
+        if !agent.requires_copy_projection() {
+            continue;
+        }
+        let root = agent.projection_root()?;
+        for name in &touched {
+            let dest = root.join(name);
+            if !is_real_directory(&dest) {
+                continue;
+            }
+            let dest_hash = content_hash(&dest)?;
+            let lib = library_skill_dir(name)?;
+            let lib_hash = if is_real_directory(&lib) {
+                Some(content_hash(&lib)?)
+            } else {
+                None
+            };
+            let backup_hash = snapshot
+                .dirs
+                .get(name)
+                .and_then(|backup| backup.as_ref())
+                .and_then(|backup| content_hash(backup.path()).ok());
+            if lib_hash.as_deref() == Some(dest_hash.as_str())
+                || backup_hash.as_deref() == Some(dest_hash.as_str())
+            {
+                fs::remove_dir_all(&dest).map_err(|e| AppError::io(&dest, e))?;
+            }
+        }
+    }
     // Roll back only the paths this batch created, not every directory absent
     // from the SQLite library (the shared root may also contain foreign skills).
     for name in snapshot.created {
         let dest = library_skill_dir(&name)?;
-        for agent in parse_agents(&snapshot.state.in_use_agents)? {
+        for agent in &agents {
+            if agent.requires_copy_projection() {
+                continue;
+            }
             let link = agent.projection_root()?.join(&name);
             if fs::read_link(&link).is_ok_and(|target| target == dest) {
                 remove_dir_symlink(&link)?;
@@ -1792,11 +2100,14 @@ fn rollback_open(
     replaced_links: &[(PathBuf, PathBuf)],
 ) -> Result<(), AppError> {
     for (dest, original_target) in replaced_links {
-        if dest
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-        {
-            let _ = remove_dir_symlink(dest);
+        match dest.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let _ = remove_dir_symlink(dest);
+            }
+            Ok(meta) if meta.is_dir() => {
+                let _ = fs::remove_dir_all(dest);
+            }
+            _ => {}
         }
         let _ = symlink_dir(original_target, dest);
     }

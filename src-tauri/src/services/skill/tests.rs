@@ -4870,7 +4870,15 @@ fn core_zip_import_projects_drafts_and_rejects_the_entire_conflicting_batch() {
     for agent in crate::skills_core::parse_agents(&agents).unwrap() {
         for name in ["a", "b"] {
             let path = agent.projection_root().unwrap().join(name);
-            assert_eq!(fs::read_link(path).unwrap(), library.join(name));
+            if agent.requires_copy_projection() {
+                assert!(!path.is_symlink());
+                assert_eq!(
+                    fs::read_to_string(path.join("SKILL.md")).unwrap(),
+                    fs::read_to_string(library.join(name).join("SKILL.md")).unwrap()
+                );
+            } else {
+                assert_eq!(fs::read_link(path).unwrap(), library.join(name));
+            }
         }
     }
     let marker = get_app_config_dir().join("skills-control.json");
@@ -4895,7 +4903,7 @@ fn core_zip_projection_failure_leaves_no_partial_links_or_foreign_deletions() {
     let _location = StorageLocationGuard::set(&home, SkillStorageLocation::CcSwitch);
     let db = Arc::new(Database::memory().unwrap());
     crate::skills_core::open(&db, &["cursor".into(), "antigravity".into()], &[]).unwrap();
-    let blocked = temp.path().join(".gemini/antigravity-cli/skills");
+    let blocked = temp.path().join(".gemini/config/skills");
     fs::remove_dir(&blocked).unwrap();
     fs::write(&blocked, "blocked").unwrap();
     let library = SkillService::get_ssot_dir().unwrap();
@@ -4918,6 +4926,45 @@ fn core_zip_projection_failure_leaves_no_partial_links_or_foreign_deletions() {
         .unwrap()
         .library
         .is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn core_antigravity_projects_real_copies_at_shared_config_skills() {
+    let temp = tempdir().unwrap();
+    let home = TestHomeGuard::set(temp.path());
+    let _catalog = EnvVars::new().remove("CC_SWITCH_CATALOG");
+    let _location = StorageLocationGuard::set(&home, SkillStorageLocation::CcSwitch);
+    let db = Arc::new(Database::memory().unwrap());
+    let source = temp.path().join("draft-src/demo");
+    write_skill(&source, "demo");
+    crate::skills_core::open(&db, &["cursor".into(), "antigravity".into()], &[]).unwrap();
+    let library = SkillService::get_ssot_dir().unwrap();
+    crate::skills_core::import_paths(&db, &[source]).unwrap();
+
+    let projected = temp.path().join(".gemini/config/skills/demo");
+    assert!(!projected.is_symlink());
+    assert!(projected.join("SKILL.md").is_file());
+    assert_eq!(
+        fs::read_to_string(projected.join("SKILL.md")).unwrap(),
+        fs::read_to_string(library.join("demo/SKILL.md")).unwrap()
+    );
+    assert!(!temp
+        .path()
+        .join(".gemini/antigravity-cli/skills/demo")
+        .exists());
+
+    crate::skills_core::save_local_draft(&db, "demo", "Updated body").unwrap();
+    assert!(fs::read_to_string(projected.join("SKILL.md"))
+        .unwrap()
+        .contains("Updated body"));
+    let report = crate::skills_core::doctor(&db).unwrap();
+    assert!(report.projections.iter().all(|p| p.aligned), "{report:?}");
+
+    crate::skills_core::uninstall(&db, &["demo".into()]).unwrap();
+    assert!(!projected.exists());
+    assert!(!library.join("demo").exists());
 }
 
 #[test]

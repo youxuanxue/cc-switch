@@ -19,8 +19,9 @@ pub use ops::{
     preview_first_open, save_local_draft, sync, uninstall, upgrade,
 };
 pub(crate) use ops::{
-    export_portable_profile, portable_profile_matches, portable_state, restore_portable_profile,
-    rollback_portable_profile, validate_portable_profile_restore, PortableRollbackLayout,
+    export_portable_profile, portable_profile_matches, portable_state, projection_matches,
+    restore_portable_profile, rollback_portable_profile, validate_portable_profile_restore,
+    PortableRollbackLayout,
 };
 pub(crate) use state::{load_state, marker_path};
 pub use state::{

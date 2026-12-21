@@ -1344,17 +1344,31 @@ impl PlatformService {
                 Err(error) => errors.push(format!("proof_unavailable:{}:{error}", entry.name)),
             }
             for agent in &state.in_use_agents {
-                let link = match skills_core::AgentToken::parse(agent)
-                    .and_then(|token| token.projection_root())
-                {
+                let token = match skills_core::AgentToken::parse(agent) {
+                    Ok(token) => token,
+                    Err(error) => {
+                        errors.push(format!("projection_unavailable:{agent}:{error}"));
+                        continue;
+                    }
+                };
+                let link = match token.projection_root() {
                     Ok(root) => root.join(&entry.name),
                     Err(error) => {
                         errors.push(format!("projection_unavailable:{agent}:{error}"));
                         continue;
                     }
                 };
-                if fs::read_link(&link).ok().as_ref() != Some(&dir) {
-                    errors.push(format!("projection_mismatch:{agent}/{}", entry.name));
+                match skills_core::projection_matches(token, &link, &dir) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        errors.push(format!("projection_mismatch:{agent}/{}", entry.name));
+                    }
+                    Err(error) => {
+                        errors.push(format!(
+                            "projection_unavailable:{agent}/{}:{error}",
+                            entry.name
+                        ));
+                    }
                 }
             }
         }
