@@ -5015,7 +5015,7 @@ fn core_antigravity_import_rollback_keeps_the_original_field_directory() {
     fs::remove_file(&marker).unwrap();
     fs::create_dir(&marker).unwrap();
 
-    assert!(crate::skills_core::import_paths(&db, &[field.clone()]).is_err());
+    assert!(crate::skills_core::import_paths(&db, std::slice::from_ref(&field)).is_err());
     assert!(field.join("SKILL.md").is_file());
     assert!(field.join(".git").is_dir());
     assert!(!SkillService::get_ssot_dir().unwrap().join("field").exists());
