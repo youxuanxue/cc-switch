@@ -121,7 +121,12 @@ pub fn open(db: &Database, agents: &[String], skills: &[String]) -> Result<(), A
                 proof: Some(tree_proof(&library_skill_dir(&cand.name)?)?),
             });
         }
-        project_all_with_claimed(&next, &claimed_field_links, &BTreeMap::new(), &mut replaced_links)?;
+        project_all_with_claimed(
+            &next,
+            &claimed_field_links,
+            &BTreeMap::new(),
+            &mut replaced_links,
+        )?;
         save_state(db, &next)?;
         write_marker(&next)?;
         Ok(())
@@ -1676,7 +1681,13 @@ fn project_all_with_claimed(
                     .get(&skill.name)
                     .map(String::as_str)
                     .or(Some(skill.content_hash.as_str()));
-                replace_with_copy_inner(&dest, &src, prior_hash, replaced_links)?;
+                replace_with_copy_inner(
+                    &dest,
+                    &src,
+                    prior_hash,
+                    claimed_field_links,
+                    replaced_links,
+                )?;
             } else {
                 replace_with_symlink_inner(&dest, &src, claimed_field_links, replaced_links)?;
             }
@@ -1706,6 +1717,7 @@ fn replace_with_copy_inner(
     dest: &Path,
     src: &Path,
     prior_hash: Option<&str>,
+    claimed_field_links: &HashSet<PathBuf>,
     replaced_links: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), AppError> {
     if !src.is_dir() {
@@ -1718,8 +1730,14 @@ fn replace_with_copy_inner(
         let meta = fs::symlink_metadata(dest).map_err(|e| AppError::io(dest, e))?;
         if meta.file_type().is_symlink() {
             // An old managed link is upgraded to a real copy: agy 1.5.29+ refuses
-            // links that resolve outside the shared config directory.
-            if fs::read_link(dest).is_ok_and(|target| target == src) {
+            // links that resolve outside the shared config directory. During
+            // first open, a field symlink explicitly chosen as an ingestion
+            // candidate may be adopted once its content matches the ingested copy.
+            let owned = fs::read_link(dest).is_ok_and(|target| target == src);
+            let claimed = claimed_field_links.contains(dest)
+                && dest.is_dir()
+                && content_hash(dest)? == content_hash(src)?;
+            if owned || claimed {
                 let original = fs::read_link(dest).map_err(|e| AppError::io(dest, e))?;
                 replace_projection_with_copy(src, dest)?;
                 replaced_links.push((dest.to_path_buf(), original));
@@ -1755,9 +1773,9 @@ fn replace_with_copy_inner(
 }
 
 fn replace_projection_with_copy(src: &Path, dest: &Path) -> Result<(), AppError> {
-    let parent = dest.parent().ok_or_else(|| {
-        AppError::InvalidInput(format!("投影目标没有父目录: {}", dest.display()))
-    })?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| AppError::InvalidInput(format!("投影目标没有父目录: {}", dest.display())))?;
     fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
     let temp = tempfile::tempdir_in(parent).map_err(|e| AppError::io(parent, e))?;
     let staging = temp.path().join("skill");
@@ -2020,10 +2038,21 @@ fn snapshot_library(state: &ControlState) -> Result<LibrarySnapshot, AppError> {
 }
 
 fn restore_snapshot(db: &Database, snapshot: LibrarySnapshot) -> Result<(), AppError> {
+    let restored_fields: HashSet<PathBuf> = snapshot
+        .fields
+        .iter()
+        .map(|(field, _)| field.clone())
+        .collect();
     for (field, backup) in snapshot.fields {
         let original = backup.keep().join("original");
-        if field.is_symlink() {
-            remove_dir_symlink(&field)?;
+        match field.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => remove_dir_symlink(&field)?,
+            Ok(meta) if meta.is_dir() => {
+                fs::remove_dir_all(&field).map_err(|e| AppError::io(&field, e))?;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(AppError::io(&field, error)),
         }
         fs::rename(&original, &field).map_err(|e| AppError::io(&original, e))?;
         if let Some(parent) = original.parent() {
@@ -2042,13 +2071,17 @@ fn restore_snapshot(db: &Database, snapshot: LibrarySnapshot) -> Result<(), AppE
         let root = agent.projection_root()?;
         for name in &touched {
             let dest = root.join(name);
-            if !is_real_directory(&dest) {
+            // A restored field directory is the user's original input, never a
+            // Core-owned projection, even when its content matches the library.
+            if restored_fields.contains(&dest) || !is_real_directory(&dest) {
                 continue;
             }
-            let dest_hash = content_hash(&dest)?;
+            let Ok(dest_hash) = content_hash(&dest) else {
+                continue;
+            };
             let lib = library_skill_dir(name)?;
             let lib_hash = if is_real_directory(&lib) {
-                Some(content_hash(&lib)?)
+                content_hash(&lib).ok()
             } else {
                 None
             };

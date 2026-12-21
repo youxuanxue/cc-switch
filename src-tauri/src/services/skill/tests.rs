@@ -4967,6 +4967,92 @@ fn core_antigravity_projects_real_copies_at_shared_config_skills() {
     assert!(!library.join("demo").exists());
 }
 
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn core_antigravity_open_adopts_a_legacy_field_symlink_as_copy() {
+    let temp = tempdir().unwrap();
+    let home = TestHomeGuard::set(temp.path());
+    let _catalog = EnvVars::new().remove("CC_SWITCH_CATALOG");
+    let _location = StorageLocationGuard::set(&home, SkillStorageLocation::CcSwitch);
+    let db = Arc::new(Database::memory().unwrap());
+    let external = temp.path().join("legacy-src/demo");
+    write_skill(&external, "demo");
+    let field_root = temp.path().join(".gemini/config/skills");
+    fs::create_dir_all(&field_root).unwrap();
+    let field = field_root.join("demo");
+    std::os::unix::fs::symlink(&external, &field).unwrap();
+
+    crate::skills_core::open(&db, &["antigravity".into()], &["demo".into()]).unwrap();
+    let library = SkillService::get_ssot_dir().unwrap();
+    assert!(!field.is_symlink());
+    assert_eq!(
+        fs::read_to_string(field.join("SKILL.md")).unwrap(),
+        fs::read_to_string(library.join("demo/SKILL.md")).unwrap()
+    );
+    assert!(crate::skills_core::doctor(&db)
+        .unwrap()
+        .projections
+        .iter()
+        .all(|p| p.aligned));
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn core_antigravity_import_rollback_keeps_the_original_field_directory() {
+    let temp = tempdir().unwrap();
+    let home = TestHomeGuard::set(temp.path());
+    let _catalog = EnvVars::new().remove("CC_SWITCH_CATALOG");
+    let _location = StorageLocationGuard::set(&home, SkillStorageLocation::CcSwitch);
+    let db = Arc::new(Database::memory().unwrap());
+    crate::skills_core::open(&db, &["antigravity".into()], &[]).unwrap();
+    let field = temp.path().join(".gemini/config/skills/field");
+    write_skill(&field, "field");
+    fs::create_dir(field.join(".git")).unwrap();
+    // Make the final marker write fail after the projection copy succeeded.
+    let marker = get_app_config_dir().join("skills-control.json");
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+
+    assert!(crate::skills_core::import_paths(&db, &[field.clone()]).is_err());
+    assert!(field.join("SKILL.md").is_file());
+    assert!(field.join(".git").is_dir());
+    assert!(!SkillService::get_ssot_dir().unwrap().join("field").exists());
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn core_storage_moves_antigravity_copy_projections() {
+    let temp = tempdir().unwrap();
+    let home = TestHomeGuard::set(temp.path());
+    let _catalog = EnvVars::new().remove("CC_SWITCH_CATALOG");
+    let _location = StorageLocationGuard::set(&home, SkillStorageLocation::CcSwitch);
+    let db = Arc::new(Database::memory().unwrap());
+    let source = temp.path().join("draft-src/demo");
+    write_skill(&source, "demo");
+    crate::skills_core::open(&db, &["antigravity".into()], &[]).unwrap();
+    crate::skills_core::import_paths(&db, &[source]).unwrap();
+    let projected = temp.path().join(".gemini/config/skills/demo");
+    assert!(projected.join("SKILL.md").is_file());
+
+    let result = SkillService::migrate_storage(&db, SkillStorageLocation::Unified).unwrap();
+    assert_eq!(result.migrated_count, 1);
+    let new_library = temp.path().join(".agents/skills/demo");
+    assert!(new_library.join("SKILL.md").is_file());
+    assert!(!projected.is_symlink());
+    assert_eq!(
+        fs::read_to_string(projected.join("SKILL.md")).unwrap(),
+        fs::read_to_string(new_library.join("SKILL.md")).unwrap()
+    );
+    assert!(crate::skills_core::doctor(&db)
+        .unwrap()
+        .projections
+        .iter()
+        .all(|p| p.aligned));
+}
+
 #[test]
 #[serial_test::serial]
 fn install_from_zip_reports_skills_skipped_for_taken_directory() {
