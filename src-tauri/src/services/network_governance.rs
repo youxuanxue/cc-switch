@@ -12,7 +12,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const STORE_REL_PATH: &str = ".cc-switch/network-governance.json";
 const STORE_VERSION: u32 = 1;
@@ -878,6 +878,21 @@ fn resolve_isolated_home(home: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
+struct PreparedTargetLaunch {
+    command: Command,
+    resolved_iso: Option<PathBuf>,
+    via_launch_services: bool,
+}
+
+/// Returns the enclosing `.app` bundle for a binary path, e.g.
+/// `/Applications/ChatGPT.app/Contents/MacOS/ChatGPT` -> `/Applications/ChatGPT.app`.
+fn app_bundle_for_binary(binary_path: &str) -> Option<PathBuf> {
+    Path::new(binary_path)
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|ext| ext == "app"))
+        .map(Path::to_path_buf)
+}
+
 fn prepare_target_launch(
     home: &Path,
     profile: &EgressProfile,
@@ -885,7 +900,7 @@ fn prepare_target_launch(
     lulu_plist: &Path,
     lulu_prefs_plist: &Path,
     require_ext_process: bool,
-) -> Result<(Command, Option<PathBuf>), String> {
+) -> Result<PreparedTargetLaunch, String> {
     // Gate 1: LuLu firewall runtime + isolation audit across every configured component
     if profile.require_lulu_isolation && !target.lulu_components.is_empty() {
         check_lulu_runtime_active(lulu_prefs_plist, require_ext_process)?;
@@ -925,35 +940,19 @@ fn prepare_target_launch(
     }
 
     let proxy_url = format!("socks5://{}:{}", profile.proxy_host, profile.proxy_port);
-    let mut cmd = Command::new(&target.binary_path);
-    cmd.env("HTTP_PROXY", &proxy_url)
-        .env("HTTPS_PROXY", &proxy_url)
-        .env("ALL_PROXY", &proxy_url)
-        .env("http_proxy", &proxy_url)
-        .env("https_proxy", &proxy_url)
-        .env("all_proxy", &proxy_url)
-        .env("NO_PROXY", "localhost,127.0.0.1,::1")
-        .env("no_proxy", "localhost,127.0.0.1,::1")
-        .arg(format!("--proxy-server={proxy_url}"));
-
+    let mut env_vars: Vec<(&str, String)> = vec![
+        ("HTTP_PROXY", proxy_url.clone()),
+        ("HTTPS_PROXY", proxy_url.clone()),
+        ("ALL_PROXY", proxy_url.clone()),
+        ("http_proxy", proxy_url.clone()),
+        ("https_proxy", proxy_url.clone()),
+        ("all_proxy", proxy_url.clone()),
+        ("NO_PROXY", "localhost,127.0.0.1,::1".to_owned()),
+        ("no_proxy", "localhost,127.0.0.1,::1".to_owned()),
+    ];
+    let mut app_args: Vec<String> = vec![format!("--proxy-server={proxy_url}")];
     if target.disable_quic {
-        cmd.arg("--disable-quic");
-    }
-
-    if target.strip_api_env {
-        for key in [
-            "TOKENKEY_API_KEY",
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "OPENAI_API_BASE",
-            "CODEX_API_KEY",
-            "NEWAPI_API_KEY",
-            "NEW_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_BASE_URL",
-        ] {
-            cmd.env_remove(key);
-        }
+        app_args.push("--disable-quic".to_owned());
     }
 
     let mut resolved_iso = None;
@@ -966,17 +965,84 @@ fn prepare_target_launch(
                     iso.join("config.toml").display()
                 ));
             }
-            cmd.env("CODEX_HOME", &iso);
-            cmd.arg(format!("--user-data-dir={}", iso.join("browser").display()));
+            env_vars.push(("CODEX_HOME", iso.to_string_lossy().into_owned()));
+            app_args.push(format!("--user-data-dir={}", iso.join("browser").display()));
             resolved_iso = Some(iso);
         }
     }
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    // Launch `.app` bundles through LaunchServices (`open`) instead of spawning the
+    // bundle binary directly. A directly spawned child inherits the launcher's TCC
+    // identity ("responsible process"), so an App Management grant on ChatGPT itself
+    // would not apply to its helper refresh (chmod/ditto into CODEX_HOME/skydive and
+    // computer-use bundles fail with EPERM). LaunchServices gives the app its own TCC
+    // identity, matching a Finder/Dock launch.
+    let (command, via_launch_services) =
+        if let Some(bundle) = app_bundle_for_binary(&target.binary_path) {
+            let mut cmd = Command::new("/usr/bin/open");
+            cmd.arg("-n").arg("-a").arg(&bundle);
+            for (key, value) in &env_vars {
+                cmd.arg("--env").arg(format!("{key}={value}"));
+            }
+            cmd.arg("--args").args(&app_args);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            (cmd, true)
+        } else {
+            let mut cmd = Command::new(&target.binary_path);
+            for (key, value) in &env_vars {
+                cmd.env(key, value);
+            }
+            if target.strip_api_env {
+                for key in [
+                    "TOKENKEY_API_KEY",
+                    "OPENAI_API_KEY",
+                    "OPENAI_BASE_URL",
+                    "OPENAI_API_BASE",
+                    "CODEX_API_KEY",
+                    "NEWAPI_API_KEY",
+                    "NEW_API_KEY",
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_BASE_URL",
+                ] {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd.args(&app_args);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            (cmd, false)
+        };
 
-    Ok((cmd, resolved_iso))
+    Ok(PreparedTargetLaunch {
+        command,
+        resolved_iso,
+        via_launch_services,
+    })
+}
+
+/// Waits for a LaunchServices-launched process to show up and returns its pid.
+fn wait_for_launched_pid(process_name: &str, timeout: Duration) -> Option<u32> {
+    if process_name.trim().is_empty() {
+        return None;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(output) = Command::new("pgrep").args(["-x", process_name]).output() {
+            if let Some(pid) = String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .find_map(|s| s.parse::<u32>().ok())
+            {
+                return Some(pid);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 pub async fn launch_egress_target(
@@ -998,7 +1064,7 @@ pub async fn launch_egress_target(
         .ok_or_else(|| format!("Egress target not found: {target_id}"))?;
 
     // Gates 1 & 2 before network probe
-    let (mut cmd, _) = prepare_target_launch(
+    let mut prepared = prepare_target_launch(
         &home,
         &profile,
         &target,
@@ -1017,15 +1083,42 @@ pub async fn launch_egress_target(
     let observed_ip = check.observed_ip.unwrap_or_default();
 
     // Gate 4: Isolated detached spawn
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to launch {}: {e}", target.name))?;
+    let pid = if prepared.via_launch_services {
+        let output = prepared
+            .command
+            .output()
+            .map_err(|e| format!("Failed to launch {}: {e}", target.name))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(if detail.is_empty() {
+                format!(
+                    "Failed to launch {}: open exited with {}",
+                    target.name, output.status
+                )
+            } else {
+                format!("Failed to launch {}: {detail}", target.name)
+            });
+        }
+        wait_for_launched_pid(&target.process_name, Duration::from_secs(5)).ok_or_else(|| {
+            format!(
+                "Launched {} via LaunchServices but process '{}' did not appear",
+                target.name, target.process_name
+            )
+        })?
+    } else {
+        prepared
+            .command
+            .spawn()
+            .map_err(|e| format!("Failed to launch {}: {e}", target.name))?
+            .id()
+    };
 
     Ok(EgressLaunchResult {
         profile_id: profile.id,
         target_id: target.id,
         observed_ip,
-        pid: child.id(),
+        pid,
     })
 }
 
@@ -2331,6 +2424,82 @@ mod tests {
             .err()
             .unwrap();
         assert!(clash_err.contains("Unsafe Clash output filename"));
+    }
+
+    #[test]
+    fn launches_app_bundles_via_launch_services_with_env_and_args() {
+        let home = tempfile::tempdir().unwrap();
+        let iso = home.path().join("iso");
+        fs::create_dir_all(&iso).unwrap();
+        fs::write(iso.join("config.toml"), "").unwrap();
+        let bundle = home.path().join("Fake.app");
+        let bin = bundle.join("Contents/MacOS/Fake");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+
+        let target = EgressTargetConfig {
+            id: "chatgpt".to_owned(),
+            name: "ChatGPT".to_owned(),
+            kind: "chatgpt".to_owned(),
+            binary_path: bin.to_string_lossy().into_owned(),
+            process_name: "nonexistent-proc".to_owned(),
+            isolated_home: Some("iso".to_owned()),
+            disable_quic: true,
+            strip_api_env: true,
+            lulu_components: Vec::new(),
+        };
+        let profile = EgressProfile {
+            id: "or4".to_owned(),
+            name: "OR4".to_owned(),
+            proxy_host: "127.0.0.1".to_owned(),
+            proxy_port: 1171,
+            expected_ip: "198.51.100.10".to_owned(),
+            require_lulu_isolation: false,
+            lightsail: None,
+            targets: vec![target.clone()],
+        };
+
+        let prepared = prepare_target_launch(
+            home.path(),
+            &profile,
+            &target,
+            Path::new("/nonexistent/rules.plist"),
+            Path::new("/nonexistent/prefs.plist"),
+            false,
+        )
+        .unwrap();
+        assert!(prepared.via_launch_services);
+        assert_eq!(prepared.resolved_iso.as_deref(), Some(iso.as_path()));
+        assert_eq!(prepared.command.get_program(), "/usr/bin/open");
+
+        let args: Vec<String> = prepared
+            .command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&args[0..3], ["-n", "-a", bundle.to_string_lossy().as_ref()]);
+        let has_env = |kv: &str| args.windows(2).any(|w| w[0] == "--env" && w[1] == kv);
+        assert!(has_env("HTTP_PROXY=socks5://127.0.0.1:1171"));
+        assert!(has_env("NO_PROXY=localhost,127.0.0.1,::1"));
+        assert!(has_env(&format!("CODEX_HOME={}", iso.display())));
+
+        let args_pos = args.iter().position(|a| a == "--args").unwrap();
+        let app_args = &args[args_pos + 1..];
+        assert!(app_args.contains(&"--proxy-server=socks5://127.0.0.1:1171".to_owned()));
+        assert!(app_args.contains(&"--disable-quic".to_owned()));
+        assert!(app_args.contains(&format!(
+            "--user-data-dir={}",
+            iso.join("browser").display()
+        )));
+    }
+
+    #[test]
+    fn non_bundle_binaries_still_spawn_directly() {
+        assert_eq!(app_bundle_for_binary("/bin/sh"), None);
+        assert_eq!(
+            app_bundle_for_binary("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
+            Some(PathBuf::from("/Applications/ChatGPT.app"))
+        );
     }
 
     #[test]
