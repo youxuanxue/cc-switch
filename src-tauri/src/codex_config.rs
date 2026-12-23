@@ -325,6 +325,16 @@ pub fn get_codex_config_dir() -> PathBuf {
         return custom;
     }
 
+    // Codex Desktop and embedded runtimes can isolate their state by setting
+    // CODEX_HOME. Keep CC Switch pointed at the same config root so provider,
+    // auth, history, and Skills operations address the runtime the user is
+    // actually running.
+    if let Some(config_dir) = std::env::var_os("CODEX_HOME") {
+        if !config_dir.is_empty() {
+            return PathBuf::from(config_dir);
+        }
+    }
+
     get_home_dir().join(".codex")
 }
 
