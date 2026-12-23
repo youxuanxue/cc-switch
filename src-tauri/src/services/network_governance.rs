@@ -2288,7 +2288,7 @@ mod tests {
         .unwrap();
         fs::write(
             clash_dir.join("custom/overlay.yaml"),
-            "output: merged.yaml\nrules_proxy_to_airport: true\nrules_proxy_target: GFW-Gate\nrules_add:\n  - DOMAIN-SUFFIX,openai.com,Cursor\nmatch_rule: MATCH,Final\n",
+            "output: merged.yaml\nrules_add:\n  - DOMAIN-SUFFIX,openai.com,Cursor\nmatch_rule: MATCH,Final\n",
         )
         .unwrap();
 
@@ -2299,7 +2299,7 @@ mod tests {
         let (out_path, rule_count, _, _) = apply_clash_overlay_for_dir(&clash_dir, false).unwrap();
         assert_eq!(rule_count, 3);
         let merged_text = fs::read_to_string(&out_path).unwrap();
-        assert!(merged_text.contains("GFW-Gate"));
+        assert!(merged_text.contains("DOMAIN-SUFFIX,example.com,Proxy"));
         assert!(merged_text.contains("MATCH,Final"));
 
         let status2 = inspect_clash_overlay_for_dir(&clash_dir);
