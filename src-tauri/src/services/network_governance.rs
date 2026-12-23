@@ -18,7 +18,8 @@ const STORE_REL_PATH: &str = ".cc-switch/network-governance.json";
 const STORE_VERSION: u32 = 1;
 const LULU_RULES_PLIST_PATH: &str = "/Library/Objective-See/LuLu/rules.plist";
 const LULU_PREFS_PLIST_PATH: &str = "/Library/Objective-See/LuLu/preferences.plist";
-const DEFAULT_CLASH_OUTPUT: &str = "shadowsocks_1856687.yaml";
+const DEFAULT_CLASH_OUTPUT: &str = "shadowsocks_2001286.yaml";
+const DEFAULT_CLASH_SUBSCRIPTION: &str = "shadowsocks_2001286.yaml";
 const DEFAULT_CLASH_FALLBACK: &str = "01856687-ed72-4162-b1a1-44c199a00d05.yaml";
 const IPIFY_URL: &str = "https://api.ipify.org";
 
@@ -1647,14 +1648,20 @@ fn inspect_clash_overlay_for_dir(clash_dir: &Path) -> ClashOverlayStatus {
         };
     }
 
-    let sub_path = clash_dir.join("subscription/raw.yaml");
+    let preferred_sub_path = clash_dir.join(DEFAULT_CLASH_SUBSCRIPTION);
+    let raw_sub_path = clash_dir.join("subscription/raw.yaml");
+    let sub_path = if preferred_sub_path.is_file() {
+        preferred_sub_path.clone()
+    } else {
+        raw_sub_path.clone()
+    };
     if !sub_path.is_file() {
         return ClashOverlayStatus {
             clash_dir: dir_str,
             status: "missing_files".to_owned(),
             output_file: None,
             rule_count: None,
-            message: format!("Missing {}", sub_path.display()),
+            message: format!("Missing {} or {}", preferred_sub_path.display(), raw_sub_path.display()),
         };
     }
 
@@ -1788,18 +1795,26 @@ fn apply_clash_overlay_for_dir(
     if !overlay_path.is_file() {
         return Err(format!("Missing overlay file: {}", overlay_path.display()));
     }
-    let sub_path = clash_dir.join("subscription/raw.yaml");
+    // Prefer the current provider export. `raw.yaml` remains a compatibility
+    // fallback for machines that have not received the new bundle yet.
+    let preferred_sub_path = clash_dir.join(DEFAULT_CLASH_SUBSCRIPTION);
+    let raw_sub_path = clash_dir.join("subscription/raw.yaml");
+    let sub_path = if preferred_sub_path.is_file() {
+        preferred_sub_path
+    } else {
+        raw_sub_path.clone()
+    };
     if !sub_path.is_file() {
         let fallback = clash_dir.join(DEFAULT_CLASH_FALLBACK);
         if bootstrap && fallback.is_file() {
-            if let Some(parent) = sub_path.parent() {
+            if let Some(parent) = raw_sub_path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
             }
-            fs::copy(&fallback, &sub_path)
+            fs::copy(&fallback, &raw_sub_path)
                 .map_err(|e| format!("Failed to bootstrap subscription: {e}"))?;
         } else {
-            return Err(format!("Missing subscription file: {}", sub_path.display()));
+            return Err(format!("Missing subscription file: {} or {}", preferred_sub_path.display(), raw_sub_path.display()));
         }
     }
 
