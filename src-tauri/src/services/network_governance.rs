@@ -1226,30 +1226,6 @@ fn normalize_rule(rule: &str) -> String {
     s.to_owned()
 }
 
-fn parse_rule_target(rule: &str) -> Option<String> {
-    let parts: Vec<&str> = rule.split(',').map(|p| p.trim()).collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    if parts.last().copied() == Some("no-resolve") && parts.len() >= 3 {
-        Some(parts[parts.len() - 2].to_owned())
-    } else {
-        Some(parts[parts.len() - 1].to_owned())
-    }
-}
-
-fn set_rule_target(rule: &str, target: &str) -> String {
-    let mut parts: Vec<String> = rule.split(',').map(|p| p.trim().to_owned()).collect();
-    if parts.last().map(String::as_str) == Some("no-resolve") && parts.len() >= 3 {
-        let idx = parts.len() - 2;
-        parts[idx] = target.to_owned();
-    } else if parts.len() >= 2 {
-        let idx = parts.len() - 1;
-        parts[idx] = target.to_owned();
-    }
-    parts.join(",")
-}
-
 fn rule_identity(rule: &str) -> String {
     let parts: Vec<&str> = rule.split(',').map(|p| p.trim()).collect();
     if parts.last().copied() == Some("no-resolve") && parts.len() >= 3 {
@@ -1273,44 +1249,6 @@ fn load_yaml_mapping(path: &Path) -> Result<Mapping, String> {
         .ok_or_else(|| format!("Expected YAML mapping in {}", path.display()))
 }
 
-fn apply_edge_trojan_passwords(overlay: &mut Mapping, clash_dir: &Path) -> Result<(), String> {
-    let secrets_path = clash_dir.join("custom/edge-trojan.local.yaml");
-    if !secrets_path.is_file() {
-        return Ok(());
-    }
-    let secrets = load_yaml_mapping(&secrets_path)?;
-    let Some(passwords) = secrets
-        .get(yaml_key("passwords"))
-        .and_then(|v| v.as_mapping())
-    else {
-        return Ok(());
-    };
-    let Some(YamlValue::Sequence(proxies)) = overlay.get_mut(yaml_key("proxies")) else {
-        return Ok(());
-    };
-    for proxy in proxies.iter_mut() {
-        let Some(p_map) = proxy.as_mapping_mut() else {
-            continue;
-        };
-        if p_map.get(yaml_key("type")).and_then(|v| v.as_str()) != Some("trojan") {
-            continue;
-        }
-        let Some(name) = p_map
-            .get(yaml_key("name"))
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        if let Some(pw) = passwords.get(yaml_key(&name)) {
-            if pw.as_str().is_some_and(|s| !s.is_empty()) {
-                p_map.insert(yaml_key("password"), pw.clone());
-            }
-        }
-    }
-    Ok(())
-}
-
 fn append_unique_strings(seq: &mut Sequence, items: &[YamlValue]) {
     let mut seen: HashSet<String> = seq
         .iter()
@@ -1327,7 +1265,6 @@ fn append_unique_strings(seq: &mut Sequence, items: &[YamlValue]) {
 
 fn merge_clash_mappings(subscription: &Mapping, overlay: &Mapping) -> Mapping {
     let mut merged = subscription.clone();
-    let custom_group_names = ["Edge-Fingerprint", "Cursor", "Airport", "GFW-Gate", "Final"];
 
     // 1. Proxies
     let mut proxies = merged
@@ -1375,14 +1312,7 @@ fn merge_clash_mappings(subscription: &Mapping, overlay: &Mapping) -> Mapping {
         .unwrap_or_default();
     let mut new_groups = prepend;
     for g in groups {
-        let name = g
-            .as_mapping()
-            .and_then(|m| m.get(yaml_key("name")))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if !custom_group_names.contains(&name) {
-            new_groups.push(g);
-        }
+        new_groups.push(g);
     }
     merged.insert(yaml_key("proxy-groups"), YamlValue::Sequence(new_groups));
 
@@ -1487,33 +1417,6 @@ fn merge_clash_mappings(subscription: &Mapping, overlay: &Mapping) -> Mapping {
             .any(|p| r == p || r.starts_with(&format!("{p},")))
     });
 
-    let preserve_targets: HashSet<String> = overlay
-        .get(yaml_key("preserve_rule_targets"))
-        .and_then(|v| v.as_sequence())
-        .map(|seq| {
-            seq.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let proxy_target = overlay
-        .get(yaml_key("rules_proxy_target"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("GFW-Gate");
-    if overlay
-        .get(yaml_key("rules_proxy_to_airport"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        for r in &mut rules {
-            if let Some(target) = parse_rule_target(r) {
-                if target == "Proxy" && !preserve_targets.contains(&target) {
-                    *r = set_rule_target(r, proxy_target);
-                }
-            }
-        }
-    }
-
     let prepend_rules: Vec<String> = overlay
         .get(yaml_key("rules_prepend"))
         .and_then(|v| v.as_sequence())
@@ -1552,13 +1455,14 @@ fn merge_clash_mappings(subscription: &Mapping, overlay: &Mapping) -> Mapping {
         rules.insert(insert_at + idx, r);
     }
 
-    let match_rule = overlay
+    if let Some(match_rule) = overlay
         .get(yaml_key("match_rule"))
         .and_then(|v| v.as_str())
         .map(normalize_rule)
-        .unwrap_or_else(|| "MATCH,Final".to_owned());
-    rules.retain(|r| !r.starts_with("MATCH,"));
-    rules.push(match_rule);
+    {
+        rules.retain(|r| !r.starts_with("MATCH,"));
+        rules.push(match_rule);
+    }
 
     merged.insert(
         yaml_key("rules"),
@@ -1661,11 +1565,15 @@ fn inspect_clash_overlay_for_dir(clash_dir: &Path) -> ClashOverlayStatus {
             status: "missing_files".to_owned(),
             output_file: None,
             rule_count: None,
-            message: format!("Missing {} or {}", preferred_sub_path.display(), raw_sub_path.display()),
+            message: format!(
+                "Missing {} or {}",
+                preferred_sub_path.display(),
+                raw_sub_path.display()
+            ),
         };
     }
 
-    let Ok(mut overlay) = load_yaml_mapping(&overlay_path) else {
+    let Ok(overlay) = load_yaml_mapping(&overlay_path) else {
         return ClashOverlayStatus {
             clash_dir: dir_str,
             status: "missing_files".to_owned(),
@@ -1674,15 +1582,6 @@ fn inspect_clash_overlay_for_dir(clash_dir: &Path) -> ClashOverlayStatus {
             message: "Invalid overlay.yaml".to_owned(),
         };
     };
-    if apply_edge_trojan_passwords(&mut overlay, clash_dir).is_err() {
-        return ClashOverlayStatus {
-            clash_dir: dir_str,
-            status: "missing_files".to_owned(),
-            output_file: None,
-            rule_count: None,
-            message: "Invalid edge-trojan.local.yaml".to_owned(),
-        };
-    }
     let Ok(subscription) = load_yaml_mapping(&sub_path) else {
         return ClashOverlayStatus {
             clash_dir: dir_str,
@@ -1814,12 +1713,15 @@ fn apply_clash_overlay_for_dir(
             fs::copy(&fallback, &raw_sub_path)
                 .map_err(|e| format!("Failed to bootstrap subscription: {e}"))?;
         } else {
-            return Err(format!("Missing subscription file: {} or {}", preferred_sub_path.display(), raw_sub_path.display()));
+            return Err(format!(
+                "Missing subscription file: {} or {}",
+                preferred_sub_path.display(),
+                raw_sub_path.display()
+            ));
         }
     }
 
-    let mut overlay = load_yaml_mapping(&overlay_path)?;
-    apply_edge_trojan_passwords(&mut overlay, clash_dir)?;
+    let overlay = load_yaml_mapping(&overlay_path)?;
     let subscription = load_yaml_mapping(&sub_path)?;
     let raw_output_name = overlay
         .get(yaml_key("output"))
