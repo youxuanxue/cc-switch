@@ -1800,7 +1800,7 @@ fn apply_clash_overlay_for_dir(
     let preferred_sub_path = clash_dir.join(DEFAULT_CLASH_SUBSCRIPTION);
     let raw_sub_path = clash_dir.join("subscription/raw.yaml");
     let sub_path = if preferred_sub_path.is_file() {
-        preferred_sub_path
+        preferred_sub_path.clone()
     } else {
         raw_sub_path.clone()
     };
