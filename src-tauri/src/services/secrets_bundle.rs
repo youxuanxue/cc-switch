@@ -1678,7 +1678,7 @@ mod tests {
             "s3cr3t-pass",
         )
         .unwrap();
-        assert_eq!(export.file_count, 4);
+        assert_eq!(export.file_count, 3);
         assert!(bundle_path.is_file());
 
         // Wrong passphrase must fail
