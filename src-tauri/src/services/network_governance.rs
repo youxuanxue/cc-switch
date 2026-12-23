@@ -1266,6 +1266,15 @@ fn append_unique_strings(seq: &mut Sequence, items: &[YamlValue]) {
 fn merge_clash_mappings(subscription: &Mapping, overlay: &Mapping) -> Mapping {
     let mut merged = subscription.clone();
 
+    // Keep explicitly managed listener settings in the generated config. This
+    // is required for LAN clients such as FlClash on a phone. Other top-level
+    // subscription settings remain untouched unless handled below.
+    for key in ["allow-lan", "bind-address"] {
+        if let Some(value) = overlay.get(yaml_key(key)) {
+            merged.insert(yaml_key(key), value.clone());
+        }
+    }
+
     // 1. Proxies
     let mut proxies = merged
         .get(yaml_key("proxies"))
@@ -2288,7 +2297,7 @@ mod tests {
         .unwrap();
         fs::write(
             clash_dir.join("custom/overlay.yaml"),
-            "output: merged.yaml\nrules_add:\n  - DOMAIN-SUFFIX,openai.com,Cursor\nmatch_rule: MATCH,Final\n",
+            "output: merged.yaml\nallow-lan: true\nbind-address: 0.0.0.0\nrules_add:\n  - DOMAIN-SUFFIX,openai.com,Cursor\nmatch_rule: MATCH,Final\n",
         )
         .unwrap();
 
@@ -2300,6 +2309,8 @@ mod tests {
         assert_eq!(rule_count, 3);
         let merged_text = fs::read_to_string(&out_path).unwrap();
         assert!(merged_text.contains("DOMAIN-SUFFIX,example.com,Proxy"));
+        assert!(merged_text.contains("allow-lan: true"));
+        assert!(merged_text.contains("bind-address: 0.0.0.0"));
         assert!(merged_text.contains("MATCH,Final"));
 
         let status2 = inspect_clash_overlay_for_dir(&clash_dir);
