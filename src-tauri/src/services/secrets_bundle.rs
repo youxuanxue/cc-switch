@@ -2075,6 +2075,11 @@ mod tests {
         let clash_dir = src_home.path().join(".config/clash");
         fs::create_dir_all(&clash_dir).unwrap();
         fs::write(clash_dir.join("config.yaml"), b"port: 7890\n").unwrap();
+        fs::write(
+            clash_dir.join("flclash-or4.yaml"),
+            b"mixed-port: 7890\nallow-lan: true\nbind-address: 0.0.0.0\n",
+        )
+        .unwrap();
         fs::write(clash_dir.join("cache.db"), b"bbolt-non-sqlite-cache").unwrap();
         fs::write(clash_dir.join("Country.mmdb"), vec![0xab; 1024]).unwrap();
 
@@ -2111,7 +2116,7 @@ mod tests {
         )
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert_eq!(export.file_count, 3);
+        assert_eq!(export.file_count, 4);
 
         drop(locker);
 
@@ -2122,6 +2127,7 @@ mod tests {
             .map(|e| e.rel_path.as_str())
             .collect();
         assert!(rels.contains(&".config/clash/config.yaml"));
+        assert!(rels.contains(&".config/clash/flclash-or4.yaml"));
         assert!(!rels.contains(&".config/clash/cache.db"));
         assert!(!rels.contains(&".config/clash/Country.mmdb"));
         assert!(rels.contains(&".custom-bbolt.db"));
