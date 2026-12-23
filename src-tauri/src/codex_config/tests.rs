@@ -6,6 +6,23 @@ use serial_test::serial;
 mod reasoning_overrides;
 
 #[test]
+#[serial]
+fn codex_config_dir_uses_codex_home_when_set() {
+    let previous = std::env::var_os("CODEX_HOME");
+    std::env::set_var("CODEX_HOME", "/tmp/cc-switch-codex-home");
+
+    assert_eq!(
+        get_codex_config_dir(),
+        std::path::PathBuf::from("/tmp/cc-switch-codex-home")
+    );
+
+    match previous {
+        Some(value) => std::env::set_var("CODEX_HOME", value),
+        None => std::env::remove_var("CODEX_HOME"),
+    }
+}
+
+#[test]
 fn preserving_codex_owned_mcp_keeps_the_live_entry_and_drops_stale_proposed_copy() {
     let live = r#"
 [mcp_servers.node_repl]
