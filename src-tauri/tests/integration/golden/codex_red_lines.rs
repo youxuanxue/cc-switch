@@ -796,6 +796,8 @@ fn auth_cleanup_failure_is_a_warning() {
         ProviderService::current(&state, AppType::Codex).expect("current"),
         "relay"
     );
+    // 清掉伪造的 auth.json 目录，别把下一个测试的 reset 当成唯一兜底。
+    let _ = std::fs::remove_dir_all(get_codex_auth_path());
 }
 
 async fn use_ephemeral_proxy_port(state: &AppState) {
