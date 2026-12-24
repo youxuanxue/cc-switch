@@ -1425,22 +1425,105 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const LEGACY_DEV_RULES_START_PREFIX: &str = "<!-- dev-rules:codex BEGIN";
+const LEGACY_DEV_RULES_END: &str = "<!-- dev-rules:codex END -->";
+const RETIRED_LEGACY_RULES: &[&str] = &["dev-rules-convention.mdc"];
+
+fn strip_legacy_dev_rules_block(content: &str) -> String {
+    let mut text = content.to_owned();
+    while let Some(start) = text.find(LEGACY_DEV_RULES_START_PREFIX) {
+        let Some(end_rel) = text[start..].find(LEGACY_DEV_RULES_END) else {
+            break;
+        };
+        let mut block_end = start + end_rel + LEGACY_DEV_RULES_END.len();
+        if text[block_end..].starts_with("\r\n") {
+            block_end += 2;
+        } else if text[block_end..].starts_with('\n') {
+            block_end += 1;
+        }
+        let before = &text[..start];
+        let after = &text[block_end..];
+        text = if before.trim().is_empty() {
+            after.trim_start_matches(['\r', '\n']).to_owned()
+        } else if after.trim().is_empty() {
+            format!("{}\n", before.trim_end_matches(['\r', '\n']))
+        } else {
+            format!(
+                "{}\n\n{}",
+                before.trim_end_matches(['\r', '\n']),
+                after.trim_start_matches(['\r', '\n'])
+            )
+        };
+    }
+    text
+}
+
+fn ensure_trailing_newline(mut text: String) -> String {
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
 fn upsert_agents_managed_block(project_root: &Path, claude_md: &str) -> Result<(), String> {
     const START: &str = "<!-- cc-switch-platform:managed:start -->";
     const END: &str = "<!-- cc-switch-platform:managed:end -->";
     let block = format!("{START}\n{}\n{END}", claude_md.trim());
     let agents_path = project_root.join("AGENTS.md");
     let next = if let Ok(existing) = fs::read_to_string(&agents_path) {
-        if let (Some(s), Some(e)) = (existing.find(START), existing.find(END)) {
-            let after = &existing[e + END.len()..];
-            format!("{}{}{}", &existing[..s], block, after)
+        let cleaned = strip_legacy_dev_rules_block(&existing);
+        if cleaned.trim().is_empty() {
+            format!("{block}\n")
+        } else if let (Some(s), Some(e)) = (cleaned.find(START), cleaned.find(END)) {
+            if s < e {
+                let after = &cleaned[e + END.len()..];
+                ensure_trailing_newline(format!("{}{}{}", &cleaned[..s], block, after))
+            } else {
+                ensure_trailing_newline(format!(
+                    "{block}\n\n{}",
+                    cleaned.trim_start_matches(['\r', '\n'])
+                ))
+            }
         } else {
-            format!("{block}\n\n{existing}")
+            ensure_trailing_newline(format!(
+                "{block}\n\n{}",
+                cleaned.trim_start_matches(['\r', '\n'])
+            ))
         }
     } else {
         format!("{block}\n")
     };
     fs::write(&agents_path, next).map_err(|e| format!("write AGENTS.md: {e}"))
+}
+
+fn sync_cursor_rules(gov_src: &Path, project_root: &Path) -> Result<(), String> {
+    let rules_dst = project_root.join(".cursor/rules");
+    let rules_src = gov_src.join("rules");
+    if rules_src.is_dir() {
+        fs::create_dir_all(&rules_dst).map_err(|e| format!("create .cursor/rules: {e}"))?;
+        for entry in fs::read_dir(&rules_src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.path().is_file() {
+                fs::copy(entry.path(), rules_dst.join(entry.file_name()))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    for retired in RETIRED_LEGACY_RULES {
+        let legacy_path = rules_dst.join(retired);
+        match fs::symlink_metadata(&legacy_path) {
+            Ok(_) => fs::remove_file(&legacy_path)
+                .map_err(|e| format!("remove retired rule {}: {e}", legacy_path.display()))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "inspect retired rule {}: {err}",
+                    legacy_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1511,19 +1594,8 @@ pub async fn platform_apply_project(
         }
     }
 
-    // 3. Sync .cursor/rules/*.mdc
-    let rules_src = gov_src.join("rules");
-    if rules_src.is_dir() {
-        let rules_dst = project_root.join(".cursor/rules");
-        fs::create_dir_all(&rules_dst).map_err(|e| format!("create .cursor/rules: {e}"))?;
-        for entry in fs::read_dir(&rules_src).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if entry.path().is_file() {
-                fs::copy(entry.path(), rules_dst.join(entry.file_name()))
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-    }
+    // 3. Sync .cursor/rules/*.mdc and remove retired legacy rules
+    sync_cursor_rules(&gov_src, &project_root)?;
 
     // 4. Upsert AGENTS.md managed block
     if let Ok(claude_md) = fs::read_to_string(gov_src.join("global/CLAUDE.md")) {
@@ -2131,5 +2203,93 @@ mod tests {
         assert_eq!(encoded["action"], operations::PROFILE_RESTORE);
         assert!(encoded.get("binding").is_none());
         assert!(encoded.get("expires_at_unix_ms").is_none());
+    }
+
+    #[test]
+    fn upsert_agents_managed_block_strips_legacy_dev_rules_blocks() {
+        let temp = tempfile::tempdir().unwrap();
+        let claude_md = "# Managed Rules\n\nFollow platform governance.\n";
+        let expected_managed = format!(
+            "<!-- cc-switch-platform:managed:start -->\n{}\n<!-- cc-switch-platform:managed:end -->",
+            claude_md.trim()
+        );
+        let legacy_block = "<!-- dev-rules:codex BEGIN — generated, do not edit by hand -->\n\nold dev-rules text\n\n<!-- dev-rules:codex END -->";
+
+        // 1. Managed block followed by legacy block (china / yyy-grandma layout)
+        let agents_path = temp.path().join("AGENTS.md");
+        fs::write(
+            &agents_path,
+            format!("{expected_managed}\n\n{legacy_block}\n"),
+        )
+        .unwrap();
+        upsert_agents_managed_block(temp.path(), claude_md).unwrap();
+        assert_eq!(
+            fs::read_to_string(&agents_path).unwrap(),
+            format!("{expected_managed}\n")
+        );
+
+        // 2. Legacy block followed by managed block (zhifu layout)
+        fs::write(
+            &agents_path,
+            format!("{legacy_block}\n\n{expected_managed}\n"),
+        )
+        .unwrap();
+        upsert_agents_managed_block(temp.path(), claude_md).unwrap();
+        assert_eq!(
+            fs::read_to_string(&agents_path).unwrap(),
+            format!("{expected_managed}\n")
+        );
+
+        // 3. Legacy block + project-specific prose + managed block (sub2api layout)
+        let project_prose = "# Project Notes\n\nKeep this section.";
+        fs::write(
+            &agents_path,
+            format!("{legacy_block}\n\n{project_prose}\n\n{expected_managed}\n"),
+        )
+        .unwrap();
+        upsert_agents_managed_block(temp.path(), claude_md).unwrap();
+        let updated = fs::read_to_string(&agents_path).unwrap();
+        assert_eq!(updated, format!("{project_prose}\n\n{expected_managed}\n"));
+        assert!(!updated.contains(LEGACY_DEV_RULES_START_PREFIX));
+        assert!(!updated.contains(LEGACY_DEV_RULES_END));
+
+        // 4. Fresh migration with only legacy dev-rules block
+        fs::write(&agents_path, format!("{legacy_block}\n")).unwrap();
+        upsert_agents_managed_block(temp.path(), claude_md).unwrap();
+        assert_eq!(
+            fs::read_to_string(&agents_path).unwrap(),
+            format!("{expected_managed}\n")
+        );
+    }
+
+    #[test]
+    fn sync_cursor_rules_removes_retired_legacy_rule_and_preserves_custom_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let gov_src = temp.path().join("gov");
+        let rules_src = gov_src.join("rules");
+        fs::create_dir_all(&rules_src).unwrap();
+        fs::write(rules_src.join("product-dev.mdc"), b"product dev rule\n").unwrap();
+
+        let project_root = temp.path().join("project");
+        let rules_dst = project_root.join(".cursor/rules");
+        fs::create_dir_all(&rules_dst).unwrap();
+        fs::write(
+            rules_dst.join("dev-rules-convention.mdc"),
+            b"legacy convention\n",
+        )
+        .unwrap();
+        fs::write(rules_dst.join("custom-project.mdc"), b"custom rule\n").unwrap();
+
+        sync_cursor_rules(&gov_src, &project_root).unwrap();
+
+        assert!(!rules_dst.join("dev-rules-convention.mdc").exists());
+        assert_eq!(
+            fs::read_to_string(rules_dst.join("product-dev.mdc")).unwrap(),
+            "product dev rule\n"
+        );
+        assert_eq!(
+            fs::read_to_string(rules_dst.join("custom-project.mdc")).unwrap(),
+            "custom rule\n"
+        );
     }
 }
