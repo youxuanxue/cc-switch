@@ -30,6 +30,10 @@ pub fn ensure_test_home() -> &'static Path {
         std::env::set_var("LOCALAPPDATA", base.join("AppData").join("Local"));
         // Pi 配置目录优先认 PI_CODING_AGENT_DIR：开发者 shell 里设了它，Pi 相关测试会写进真实目录
         std::env::remove_var("PI_CODING_AGENT_DIR");
+        // Codex 配置目录优先认 CODEX_HOME（见 codex_config::get_codex_config_dir）：
+        // 从 Codex 会话里跑测试时它指向真实配置目录，不清掉的话测试会把
+        // auth.json / config.toml / skills 写进开发者的真实 Codex 目录。
+        std::env::remove_var("CODEX_HOME");
         base
     })
     .as_path()
