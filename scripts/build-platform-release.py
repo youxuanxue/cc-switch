@@ -10,7 +10,7 @@ import stat
 import struct
 import sys
 
-VERSION = "2026-12-25-production.7"
+VERSION = "2026-12-25-production.8"
 ALGORITHM = "sha256-tree-v1"
 GENERATOR_CONTRACT = "platform-generator-v1"
 
