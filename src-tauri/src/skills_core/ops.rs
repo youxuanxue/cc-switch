@@ -538,6 +538,76 @@ pub fn upgrade(db: &Database, name: Option<String>) -> Result<(), AppError> {
     result
 }
 
+/// Refresh installed bundled skills whose local library copy has not been modified by the user.
+pub fn refresh_bundled_skills(
+    db: &Database,
+    bundled_dirs: &[(String, PathBuf)],
+) -> Result<usize, AppError> {
+    if bundled_dirs.is_empty() {
+        return Ok(0);
+    }
+    let _guard = skill_state_write_guard();
+    let mut state = load_state(db)?;
+    if !state.is_open() {
+        return Ok(0);
+    }
+
+    let bundled_by_lower: std::collections::HashMap<String, &PathBuf> = bundled_dirs
+        .iter()
+        .map(|(name, dir)| (name.to_lowercase(), dir))
+        .collect();
+
+    let mut to_refresh: Vec<(String, PathBuf)> = Vec::new();
+    for entry in &state.library {
+        let Some(src_dir) = bundled_by_lower.get(&entry.name.to_lowercase()) else {
+            continue;
+        };
+        if !src_dir.join("SKILL.md").is_file() {
+            continue;
+        }
+        let src_hash = content_hash(src_dir)?;
+        let dir = library_skill_dir(&entry.name)?;
+        if dir.exists() {
+            let disk_hash = content_hash(&dir)?;
+            // Preserve user hand-edits in the library copy.
+            if disk_hash != entry.content_hash {
+                continue;
+            }
+            if src_hash == entry.content_hash {
+                continue;
+            }
+        }
+        to_refresh.push((entry.name.clone(), (*src_dir).clone()));
+    }
+    if to_refresh.is_empty() {
+        return Ok(0);
+    }
+
+    let prior = ledger_hashes(&state);
+    let snapshot = snapshot_library(&state)?;
+    let result: Result<(), AppError> = (|| {
+        for (name, src_dir) in &to_refresh {
+            ingest_skill(src_dir, name)?;
+            let dir = library_skill_dir(name)?;
+            let hash = content_hash(&dir)?;
+            let proof = tree_proof(&dir)?;
+            if let Some(slot) = state.library.iter_mut().find(|s| s.name == *name) {
+                slot.content_hash = hash;
+                slot.proof = Some(proof);
+            }
+        }
+        project_all_with_prior(&state, &prior)?;
+        save_state(db, &state)?;
+        write_marker(&state)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        restore_snapshot(db, snapshot)?;
+    }
+    result?;
+    Ok(to_refresh.len())
+}
+
 pub fn save_local_draft(db: &Database, name: &str, body: &str) -> Result<(), AppError> {
     let _guard = skill_state_write_guard();
     let mut state = require_open(db)?;

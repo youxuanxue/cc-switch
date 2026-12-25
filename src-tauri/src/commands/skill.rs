@@ -438,8 +438,21 @@ pub async fn skills_core_import(
 #[tauri::command]
 pub fn skills_core_sync(
     check: bool,
+    app: tauri::AppHandle,
     app_state: State<'_, AppState>,
 ) -> Result<crate::skills_core::DoctorReport, String> {
+    if !check {
+        if let Ok(platform_root) = super::platform::resolve_bundled_platform_root(&app) {
+            if let Ok(entries) = super::platform::load_bundled_self_skills(&platform_root) {
+                let bundled_dirs: Vec<(String, std::path::PathBuf)> = entries
+                    .into_iter()
+                    .map(|(name, _, dir)| (name, dir))
+                    .collect();
+                crate::skills_core::refresh_bundled_skills(&app_state.db, &bundled_dirs)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     crate::skills_core::sync(&app_state.db, check).map_err(|e| e.to_string())
 }
 

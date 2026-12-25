@@ -5053,6 +5053,77 @@ fn core_storage_moves_antigravity_copy_projections() {
         .all(|p| p.aligned));
 }
 
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn refresh_bundled_skills_updates_unmodified_and_preserves_dirty_or_uninstalled() {
+    let temp = tempdir().unwrap();
+    let home = TestHomeGuard::set(temp.path());
+    let _catalog = EnvVars::new().remove("CC_SWITCH_CATALOG");
+    let _location = StorageLocationGuard::set(&home, SkillStorageLocation::CcSwitch);
+    let db = Arc::new(Database::memory().unwrap());
+
+    let bundled_root = temp.path().join("bundled");
+    let installed_src = bundled_root.join("xj-review");
+    let uninstalled_src = bundled_root.join("spec-pack");
+    write_skill(&installed_src, "xj-review");
+    write_skill(&uninstalled_src, "spec-pack");
+
+    crate::skills_core::open(&db, &["cursor".into(), "antigravity".into()], &[]).unwrap();
+    crate::skills_core::import_paths(&db, std::slice::from_ref(&installed_src)).unwrap();
+
+    let library = SkillService::get_ssot_dir().unwrap();
+    let antigravity_proj = temp.path().join(".gemini/config/skills/xj-review/SKILL.md");
+    let cursor_proj = temp.path().join(".cursor/skills/xj-review/SKILL.md");
+
+    // 1. Update bundled source -> refresh updates library and all projections.
+    fs::write(
+        installed_src.join("SKILL.md"),
+        "---\nname: xj-review\ndescription: v2\n---\n# v2\n",
+    )
+    .unwrap();
+    let bundled_dirs = vec![
+        ("xj-review".to_string(), installed_src.clone()),
+        ("spec-pack".to_string(), uninstalled_src.clone()),
+    ];
+    let updated = crate::skills_core::refresh_bundled_skills(&db, &bundled_dirs).unwrap();
+    assert_eq!(updated, 1);
+    assert!(fs::read_to_string(library.join("xj-review/SKILL.md"))
+        .unwrap()
+        .contains("v2"));
+    assert!(fs::read_to_string(&antigravity_proj)
+        .unwrap()
+        .contains("v2"));
+    assert!(fs::read_to_string(&cursor_proj).unwrap().contains("v2"));
+    // Uninstalled bundled skill must not be auto-installed.
+    assert!(!library.join("spec-pack").exists());
+
+    // 2. Idempotent when source is unchanged.
+    assert_eq!(
+        crate::skills_core::refresh_bundled_skills(&db, &bundled_dirs).unwrap(),
+        0
+    );
+
+    // 3. Hand-edited local copy must not be overwritten even if bundled changes again.
+    fs::write(
+        library.join("xj-review/SKILL.md"),
+        "---\nname: xj-review\ndescription: user-edit\n---\n# user-edit\n",
+    )
+    .unwrap();
+    fs::write(
+        installed_src.join("SKILL.md"),
+        "---\nname: xj-review\ndescription: v3\n---\n# v3\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::skills_core::refresh_bundled_skills(&db, &bundled_dirs).unwrap(),
+        0
+    );
+    assert!(fs::read_to_string(library.join("xj-review/SKILL.md"))
+        .unwrap()
+        .contains("user-edit"));
+}
+
 #[test]
 #[serial_test::serial]
 fn install_from_zip_reports_skills_skipped_for_taken_directory() {
