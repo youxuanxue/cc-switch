@@ -134,7 +134,7 @@ def scan_file_for_refs(
         # comma / colon / start-end) to avoid false positives like prototype/ matching
         # prototype/* (a branch pattern, not a path).
         pat = re.compile(
-            r"""(^|[\s"',:=\[\(`])""" + re.escape(deleted_path) + r"""(\s|["',:\]\)\`]|$)"""
+            r"""(^|[\s"',:=\[\(`])""" + re.escape(deleted_path) + r"""(\s|["',:\]\)`]|$)"""
         )
         for i, line in enumerate(lines, start=1):
             if pat.search(line):
