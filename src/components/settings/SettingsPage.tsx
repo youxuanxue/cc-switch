@@ -45,6 +45,7 @@ import { ConnectivityCheckConfigPanel } from "@/components/usage/ConnectivityChe
 import { IpDiagnostics } from "@/components/settings/IpDiagnostics";
 import { LogConfigPanel } from "@/components/settings/LogConfigPanel";
 import { GeneralSection } from "@/components/settings/sections/GeneralSection";
+import { LidAwakeSettings } from "@/components/settings/LidAwakeSettings";
 import {
   AppConfigSection,
   getDirtyDirectoryApps,
@@ -531,6 +532,7 @@ export function SettingsPage({
             onAutoSave={handleAutoSave}
             onOpenApps={onOpenApps}
           />
+          <LidAwakeSettings />
         );
       case "appConfig":
         return (
