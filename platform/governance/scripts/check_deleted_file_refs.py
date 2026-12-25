@@ -186,12 +186,12 @@ def _self_test() -> int:
             failures.append(f"scan_file_for_refs boundary FP: expected no hit, got {no_hits}")
 
         # Root docs, .github/, and .cursor/rules/ discovery (excluding CHANGELOG.md)
-        (root / "README.md").write_text("Run `scripts/old_tool.py`.\n", encoding="utf-8")
+        (root / "README.md").write_text("Run `sample/old_tool.py`.\n", encoding="utf-8")
         (root / "README_ZH.md").write_text("说明\n", encoding="utf-8")
-        (root / "CHANGELOG.md").write_text("Removed `scripts/old_tool.py`.\n", encoding="utf-8")
+        (root / "CHANGELOG.md").write_text("Removed `sample/old_tool.py`.\n", encoding="utf-8")
         gh = root / ".github" / "workflows"
         gh.mkdir(parents=True)
-        (gh / "ci.yml").write_text("run: python3 scripts/old_tool.py\n", encoding="utf-8")
+        (gh / "ci.yml").write_text("run: python3 sample/old_tool.py\n", encoding="utf-8")
         rules = root / ".cursor" / "rules"
         rules.mkdir(parents=True)
         (rules / "sample.mdc").write_text("rule\n", encoding="utf-8")
@@ -207,8 +207,8 @@ def _self_test() -> int:
             failures.append(f"find_repo_doc_and_ci_files: expected {expected_discovered}, got {discovered}")
 
         for rel in ("README.md", ".github/workflows/ci.yml"):
-            ref_hits = scan_file_for_refs(root / rel, ["scripts/old_tool.py"], root)
-            if len(ref_hits) != 1 or ref_hits[0][0] != "scripts/old_tool.py":
+            ref_hits = scan_file_for_refs(root / rel, ["sample/old_tool.py"], root)
+            if len(ref_hits) != 1 or ref_hits[0][0] != "sample/old_tool.py":
                 failures.append(f"scan_file_for_refs in {rel}: expected 1 hit, got {ref_hits}")
 
     if failures:
