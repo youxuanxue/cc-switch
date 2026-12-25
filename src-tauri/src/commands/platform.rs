@@ -972,7 +972,7 @@ struct BundledSkillSource {
     path: String,
 }
 
-fn resolve_bundled_platform_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(super) fn resolve_bundled_platform_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Ok(resource_dir) = app.path().resource_dir() {
         let candidate = resource_dir.join("platform");
         if candidate.join("catalog/skills.yaml").is_file() {
@@ -1026,7 +1026,7 @@ fn read_skill_md_description(skill_dir: &Path) -> String {
     String::new()
 }
 
-fn load_bundled_self_skills(
+pub(super) fn load_bundled_self_skills(
     platform_root: &Path,
 ) -> Result<Vec<(String, String, PathBuf)>, String> {
     let raw = fs::read_to_string(platform_root.join("catalog/skills.yaml"))
@@ -1271,14 +1271,16 @@ pub async fn platform_install_bundled_skills(
             .map(|item| item.name.to_lowercase())
             .collect();
         let mut to_import = Vec::new();
+        let mut to_refresh = Vec::new();
         let mut names_to_adopt = Vec::new();
         for name in requested {
-            if existing.contains(&name.to_lowercase()) {
-                continue;
-            }
             let dir = by_name
                 .get(&name)
                 .ok_or_else(|| format!("unknown_bundled_skill:{name}"))?;
+            if existing.contains(&name.to_lowercase()) {
+                to_refresh.push((name, dir.clone()));
+                continue;
+            }
             names_to_adopt.push(name);
             to_import.push(dir.clone());
         }
@@ -1300,6 +1302,10 @@ pub async fn platform_install_bundled_skills(
                 }
             }
             crate::skills_core::import_paths(&state.db, &to_import).map_err(|e| e.to_string())?;
+        }
+        if !to_refresh.is_empty() {
+            crate::skills_core::refresh_bundled_skills(&state.db, &to_refresh)
+                .map_err(|e| e.to_string())?;
         }
         if current.in_use_agents.iter().any(|a| a == "claude") {
             let _ = sync_global_claude_md_from(&platform_root);

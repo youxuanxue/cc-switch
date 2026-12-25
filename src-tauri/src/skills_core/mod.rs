@@ -16,7 +16,7 @@ pub(crate) use git_source::{validate_package_typed, validate_source, PackageVali
 pub(crate) use ops::migrate_library;
 pub use ops::{
     agents_add, agents_remove, doctor, doctor_json, follow_catalog, import_paths, install, open,
-    preview_first_open, save_local_draft, sync, uninstall, upgrade,
+    preview_first_open, refresh_bundled_skills, save_local_draft, sync, uninstall, upgrade,
 };
 pub(crate) use ops::{
     export_portable_profile, portable_profile_matches, portable_state, projection_matches,
