@@ -54,6 +54,10 @@ export function nativeSessionDeleteHint(session: SessionMeta) {
       return "sessionManager.zcodeDeleteHint";
     case "qoder":
       return "qoder.deleteSessionHint";
+    case "openclaw":
+      return session.sourcePath?.startsWith("openclaw-sqlite:")
+        ? "sessionManager.openclawDeleteHint"
+        : undefined;
   }
 }
 

@@ -23,7 +23,12 @@ const workflow = parse(
   jobs: {
     changes: { outputs: Record<string, string>; steps: Step[] };
     frontend: { if: string; steps: Step[] };
-    backend: { if: string; steps: Step[] };
+    backend: { if: string; env: Record<string, unknown>; steps: Step[] };
+    "backend-windows-clippy": {
+      if: string;
+      env: Record<string, unknown>;
+      steps: Step[];
+    };
     "frontend-contracts": { if: string; steps: Step[] };
     platform: { if: string; steps: Step[] };
     "ci-gate": { needs: string[] };
@@ -116,9 +121,14 @@ function scopeFor(
   });
 }
 
-function commandsFor(scope: Record<string, boolean>, os: string) {
+function commandsFor(
+  scope: Record<string, boolean>,
+  os: string,
+  event = "pull_request",
+) {
   return runStep(commandStep, {
     RUNNER_OS: os,
+    EVENT_NAME: event,
     MACOS_FULL: String(scope.macos_full),
     MACOS_CLIPPY: String(scope.macos_clippy),
     MACOS_INTEGRATION: String(scope.macos_integration),
@@ -167,7 +177,7 @@ describe("CI backend scope", () => {
       run_check_only: false,
     });
     expect(commandsFor(scope, "Windows")).toEqual({
-      run_clippy: true,
+      run_clippy: false,
       run_tests: true,
       run_lib_tests: false,
       run_integration_tests: false,
@@ -196,7 +206,7 @@ describe("CI backend scope", () => {
       const scope = scopeFor([file]);
       expect(scope.backend).toBe(true);
       expect(commandsFor(scope, "Windows")).toEqual({
-        run_clippy: true,
+        run_clippy: false,
         run_tests: true,
         run_lib_tests: false,
         run_integration_tests: false,
@@ -288,6 +298,30 @@ describe("CI backend scope", () => {
     },
   );
 
+  it("runs Windows clippy in its own PR job and keeps it in the cache-saving job elsewhere", () => {
+    for (const event of ["push", "schedule", "workflow_dispatch"]) {
+      const scope = scopeFor(ordinaryBackend, [], event);
+      expect(commandsFor(scope, "Windows", event).run_clippy).toBe(true);
+    }
+    const { backend, "backend-windows-clippy": clippy } = workflow.jobs;
+    expect(clippy.if).toBe(
+      "needs.changes.outputs.backend == 'true' && github.event_name == 'pull_request'",
+    );
+    const cache = (steps: Step[]) =>
+      steps.find((s) => s.name === "Cache Rust dependencies")!.with;
+    const run = (steps: Step[]) => steps.find((s) => s.name === "Clippy")!.run;
+    // 缓存只读、key 和环境变量与 backend 一致，否则会存下残缺缓存或整套重编依赖
+    expect(cache(clippy.steps)).toEqual({
+      ...cache(backend.steps),
+      "save-if": false,
+    });
+    expect(clippy.env).toEqual(backend.env);
+    expect(run(clippy.steps)).toBe(
+      "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    );
+    expect(workflow.jobs["ci-gate"].needs).toContain("backend-windows-clippy");
+  });
+
   it("still skips backend on a main push with no backend changes", () => {
     expect(scopeFor(["README.md"], [], "push").backend).toBe(false);
   });
@@ -319,7 +353,7 @@ describe("CI backend scope", () => {
     expect(macosLibTests.if).toBe(
       "steps.scope.outputs.run_lib_tests == 'true'",
     );
-    expect(String(macosLibTests.env?.CARGO_INCREMENTAL)).toBe("1");
+    expect(macosLibTests.env?.CARGO_INCREMENTAL).toBeUndefined();
     expect(macosLibTests.run).toContain("--lib");
     const macosIntTests = workflow.jobs.backend.steps.find(
       (s) => s.name === "Run macOS integration tests",
@@ -327,7 +361,7 @@ describe("CI backend scope", () => {
     expect(macosIntTests.if).toBe(
       "steps.scope.outputs.run_integration_tests == 'true'",
     );
-    expect(String(macosIntTests.env?.CARGO_INCREMENTAL)).toBe("1");
+    expect(macosIntTests.env?.CARGO_INCREMENTAL).toBeUndefined();
     expect(macosIntTests.run).toContain("--test '*'");
     const wslSteps = workflow.jobs.backend.steps.filter((s) =>
       s.name.includes("WSL2"),

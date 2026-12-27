@@ -2,6 +2,8 @@ use super::*;
 use crate::test_support::EnvVars;
 use tempfile::tempdir;
 
+mod update_fetch;
+
 #[test]
 fn skill_state_lock_allows_snapshots_but_excludes_writers() {
     let first_reader = skill_state_read_guard();
@@ -2589,6 +2591,155 @@ fn uninstall_keeps_a_dangling_link_to_another_path_when_the_managed_copy_is_miss
     );
 }
 
+/// #2279：主副本在 CC Switch 之外被删掉后，只有真的缺文件的记录会被列出和移除。
+#[test]
+#[serial_test::serial]
+fn missing_skills_are_listed_and_only_their_records_are_removed() {
+    let temp = tempdir().unwrap();
+    let _home = TestHomeGuard::set(temp.path());
+    let _location = StorageLocationGuard::set(&_home, SkillStorageLocation::CcSwitch);
+    let _pi_dir = crate::pi_config::test_support::TestAgentDir::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let ssot = SkillService::get_ssot_dir().unwrap();
+
+    let kept = poisoned_skill("owner/repo:kept", "kept");
+    let gone = poisoned_skill("owner/repo:gone", "gone");
+    // 目录名非法的旧记录不参与，仍由普通卸载处理
+    let invalid = poisoned_skill("owner/repo:hidden", ".hidden");
+    for skill in [&kept, &gone, &invalid] {
+        db.save_skill(skill).unwrap();
+    }
+    write_skill(&ssot.join("kept"), "kept");
+
+    assert_eq!(
+        SkillService::list_missing(&db).unwrap(),
+        std::slice::from_ref(&gone.id)
+    );
+
+    let ids = [
+        kept.id.clone(),
+        gone.id.clone(),
+        invalid.id.clone(),
+        "owner/repo:unknown".to_string(),
+    ];
+    assert_eq!(
+        SkillService::remove_missing(&db, &ids).unwrap(),
+        std::slice::from_ref(&gone.id)
+    );
+    assert!(db.get_installed_skill(&gone.id).unwrap().is_none());
+    assert!(db.get_installed_skill(&kept.id).unwrap().is_some());
+    assert!(db.get_installed_skill(&invalid.id).unwrap().is_some());
+    assert!(ssot.join("kept").join("SKILL.md").exists());
+    assert!(SkillService::list_missing(&db).unwrap().is_empty());
+}
+
+/// 改过配置目录但还没重启：数据库仍是旧目录里的，不能拿新目录判断缺失。
+#[test]
+#[serial_test::serial]
+fn missing_skills_are_not_reported_while_the_database_is_from_another_directory() {
+    let temp = tempdir().unwrap();
+    let _home = TestHomeGuard::set(temp.path());
+    let _location = StorageLocationGuard::set(&_home, SkillStorageLocation::CcSwitch);
+    let _pi_dir = crate::pi_config::test_support::TestAgentDir::new();
+    let skill = poisoned_skill("owner/repo:skill", "test-skill");
+    let ids = std::slice::from_ref(&skill.id);
+    let open_in = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        let db = Database::memory().unwrap();
+        let mut on_disk = rusqlite::Connection::open(dir.join("cc-switch.db")).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            rusqlite::backup::Backup::new(&conn, &mut on_disk)
+                .unwrap()
+                .run_to_completion(100, std::time::Duration::ZERO, None)
+                .unwrap();
+        }
+        *db.conn.lock().unwrap() = on_disk;
+        let db = Arc::new(db);
+        db.save_skill(&skill).unwrap();
+        db
+    };
+
+    let elsewhere = open_in(&temp.path().join("old-config-dir"));
+    assert!(SkillService::list_missing(&elsewhere).unwrap().is_empty());
+    assert!(SkillService::remove_missing(&elsewhere, ids)
+        .unwrap()
+        .is_empty());
+    assert!(elsewhere.get_installed_skill(&skill.id).unwrap().is_some());
+
+    let current = open_in(&crate::config::get_app_config_dir());
+    assert_eq!(SkillService::list_missing(&current).unwrap(), ids);
+}
+
+/// 没有主副本可比对，应用目录里的真实目录可能是用户自己的：全部保留，也不因此拒绝移除。
+#[test]
+#[serial_test::serial]
+fn removing_missing_skills_keeps_real_directories_in_apps() {
+    let temp = tempdir().unwrap();
+    let _home = TestHomeGuard::set(temp.path());
+    let _location = StorageLocationGuard::set(&_home, SkillStorageLocation::CcSwitch);
+    let _pi_dir = crate::pi_config::test_support::TestAgentDir::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let mut skill = poisoned_skill("owner/repo:skill", "test-skill");
+    let apps = [AppType::Claude, AppType::Agy, AppType::Pi];
+    for app in &apps {
+        skill.apps.set_enabled_for(app, true);
+        write_skill(
+            &SkillService::get_app_skills_dir(app)
+                .unwrap()
+                .join("test-skill"),
+            "mine",
+        );
+    }
+    db.save_skill(&skill).unwrap();
+
+    let removed = SkillService::remove_missing(&db, std::slice::from_ref(&skill.id)).unwrap();
+
+    assert_eq!(removed, [skill.id.clone()]);
+    for app in &apps {
+        let dir = SkillService::get_app_skills_dir(app)
+            .unwrap()
+            .join("test-skill");
+        assert!(dir.join("SKILL.md").exists(), "{app:?} copy must be kept");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn removing_missing_skills_cleans_only_links_to_the_main_copy() {
+    let temp = tempdir().unwrap();
+    let _home = TestHomeGuard::set(temp.path());
+    let _location = StorageLocationGuard::set(&_home, SkillStorageLocation::CcSwitch);
+    let _pi_dir = crate::pi_config::test_support::TestAgentDir::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let skill = poisoned_skill("owner/repo:skill", "test-skill");
+    db.save_skill(&skill).unwrap();
+    let source = SkillService::get_ssot_dir().unwrap().join("test-skill");
+    let elsewhere = temp.path().join("elsewhere");
+    let link = |app: &AppType, target: &Path| {
+        let native = SkillService::get_app_skills_dir(app)
+            .unwrap()
+            .join("test-skill");
+        fs::create_dir_all(target).unwrap();
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        SkillService::create_symlink(target, &native).map(|_| native)
+    };
+    let managed = link(&AppType::Claude, &source);
+    let foreign = link(&AppType::Codex, &elsewhere);
+    #[cfg(windows)]
+    if managed.is_err() || foreign.is_err() {
+        return;
+    }
+    let (managed, foreign) = (managed.unwrap(), foreign.unwrap());
+    fs::remove_dir_all(&source).unwrap();
+
+    let removed = SkillService::remove_missing(&db, std::slice::from_ref(&skill.id)).unwrap();
+
+    assert_eq!(removed, std::slice::from_ref(&skill.id));
+    assert!(!SkillService::is_symlink(&managed));
+    assert!(SkillService::is_symlink(&foreign));
+}
+
 #[test]
 #[serial_test::serial]
 fn uninstall_does_not_remove_a_preserved_pi_skill_through_another_app() {
@@ -4787,7 +4938,7 @@ async fn check_updates_report_lists_unreadable_repos() {
     db.save_skill(&installed).expect("seed installed skill");
 
     let report = SkillService::new()
-        .check_updates_report(&db)
+        .check_updates_report(&db, None)
         .await
         .expect("check updates report");
 
@@ -5243,6 +5394,64 @@ fn resync_all_apps_leaves_openclaw_skills_dir_alone() {
     assert!(own_skill.exists());
 }
 
+#[test]
+#[serial_test::serial]
+fn stepcode_skills_path_and_safe_sync() {
+    let home = tempdir().expect("home");
+    let _home = TestHomeGuard::set(home.path());
+    let _agent = crate::stepcode_config::test_support::TestAgentDir::new();
+
+    let expected_dir =
+        crate::stepcode_config::get_stepcode_skills_dir().expect("stepcode skills dir");
+    assert_eq!(
+        SkillService::get_app_skills_dir(&AppType::StepCode).expect("app skills dir"),
+        expected_dir
+    );
+
+    let ssot_dir = SkillService::get_ssot_dir().expect("ssot dir");
+    write_skill(&ssot_dir.join("demo-skill"), "managed");
+
+    let db = Arc::new(Database::memory().expect("memory db"));
+    let mut skill = poisoned_skill("owner/repo:demo", "demo-skill");
+    skill.name = "demo".to_string();
+    skill.apps = SkillApps::default();
+    db.save_skill(&skill).expect("seed skill");
+
+    // Pre-existing unmanaged skill with different content must be protected during bulk sync and toggle.
+    let native_path = expected_dir.join("demo-skill");
+    write_skill(&native_path, "user custom");
+    SkillService::sync_to_app(&db, &AppType::StepCode).expect("unselected native dir preserved");
+    assert!(native_path.join("SKILL.md").exists());
+    assert!(
+        SkillService::toggle_app(&db, &skill.id, &AppType::StepCode, true).is_err(),
+        "conflicting unmanaged Step Code skill must not be overwritten"
+    );
+
+    // Removing the conflict allows clean enable & disable via toggle_app.
+    fs::remove_dir_all(&native_path).unwrap();
+    SkillService::toggle_app(&db, &skill.id, &AppType::StepCode, true)
+        .expect("enable stepcode skill");
+    assert!(native_path.join("SKILL.md").exists());
+    assert!(
+        db.get_installed_skill(&skill.id)
+            .unwrap()
+            .unwrap()
+            .apps
+            .stepcode
+    );
+
+    SkillService::toggle_app(&db, &skill.id, &AppType::StepCode, false)
+        .expect("disable stepcode skill");
+    assert!(!native_path.exists() && !SkillService::is_symlink(&native_path));
+    assert!(
+        !db.get_installed_skill(&skill.id)
+            .unwrap()
+            .unwrap()
+            .apps
+            .stepcode
+    );
+}
+
 /// 没开开发者模式时 `create_symlink` 退回目录联接；检测、校验和删除都按 std 把 junction
 /// 当符号链接的语义写，这里直接建一个 junction 锁住这些前提。
 #[cfg(windows)]
@@ -5308,7 +5517,7 @@ fn agy_skills_dir_honors_override_dir() {
 
 #[cfg(unix)]
 #[test]
-fn update_skips_external_pi_symlink_instead_of_failing() {
+fn update_skips_external_pi_family_symlink_instead_of_failing() {
     let temp = tempdir().expect("tempdir");
     let source = temp.path().join("source");
     let external = temp.path().join("agents-skills").join("test-skill");
@@ -5318,10 +5527,12 @@ fn update_skips_external_pi_symlink_instead_of_failing() {
     fs::create_dir_all(destination.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&external, &destination).unwrap();
 
-    let pi =
-        SkillService::inspect_update_destination(&AppType::Pi, &source, &destination, "test-skill")
-            .expect("Pi conflict is skipped, not fatal");
-    assert!(pi.is_none());
+    for app in [AppType::Pi, AppType::Omp, AppType::StepCode] {
+        let deployment =
+            SkillService::inspect_update_destination(&app, &source, &destination, "test-skill")
+                .expect("external skill is skipped");
+        assert!(deployment.is_none(), "{app:?}");
+    }
     // 外部软链原样保留
     assert_eq!(fs::read_link(&destination).unwrap(), external);
 

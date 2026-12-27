@@ -149,8 +149,6 @@ describe("Turkish locale", () => {
       "grokBuild.rawConfig",
       "codexConfig.configToml",
       "providerPreset.plan.aksk",
-      "mcp.envPlaceholder",
-      "skills.searchSource.skillssh",
     ];
 
     for (const key of exactLiterals) {
@@ -187,15 +185,10 @@ describe("Korean locale", () => {
     const translations = flattenStrings(ko);
     const exactLiterals = [
       "codexConfig.authJsonPlaceholder",
-      "mcp.presets.fetch.name",
-      "mcp.presets.time.name",
-      "mcp.presets.memory.name",
-      "mcp.presets.sequential-thinking.name",
       "hermes.form.modelIdPlaceholder",
       "openclaw.modelIdPlaceholder",
       "opencode.headerNamePlaceholder",
       "skills.repo.branchPlaceholder",
-      "omo.schemaUrl",
       "opencode.extraOptionKeyPlaceholder",
       "opencode.modelExtraFieldKeyPlaceholder",
       "opencode.modelOptionKeyPlaceholder",
@@ -204,8 +197,6 @@ describe("Korean locale", () => {
       "grokBuild.rawConfig",
       "codexConfig.configToml",
       "providerPreset.plan.aksk",
-      "mcp.envPlaceholder",
-      "skills.searchSource.skillssh",
     ];
 
     for (const key of exactLiterals) {
@@ -250,8 +241,6 @@ describe("Russian locale", () => {
       "grokBuild.rawConfig",
       "codexConfig.configToml",
       "providerPreset.plan.aksk",
-      "mcp.envPlaceholder",
-      "skills.searchSource.skillssh",
     ];
     for (const key of exactLiterals.filter((key) => translations.has(key))) {
       expect(translations.get(key), key).toBe(reference.get(key));

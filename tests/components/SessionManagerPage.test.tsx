@@ -716,6 +716,7 @@ describe("SessionManagerPage", () => {
         codebuddy: false,
         zcode: false,
         qoder: false,
+        stepcode: false,
       },
     });
     renderPage("codex");
@@ -1213,6 +1214,7 @@ describe("SessionManagerPage", () => {
         codebuddy: false,
         zcode: false,
         qoder: false,
+        stepcode: false,
       },
     });
     setSessionFixtures(
