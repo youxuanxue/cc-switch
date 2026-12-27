@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback } from "react";
 import {
   useMutation,
   useQuery,
@@ -23,7 +23,6 @@ import {
   skillRepoConfigKey,
 } from "@/hooks/useSkills.helpers";
 import { readLocalCache, writeLocalCache } from "@/lib/localCache";
-import { subscribeWindowFocus } from "@/lib/windowActivity";
 import { runSequentialBulkAction } from "@/lib/utils/sequentialBulkAction";
 
 /**
@@ -290,29 +289,6 @@ export function useUninstallSkill() {
         queryClient.invalidateQueries({ queryKey: ["skills", "backups"] }),
         queryClient.invalidateQueries({ queryKey: ["skills", "unmanaged"] }),
       ]),
-  });
-}
-
-/**
- * 主副本已经不在的 Skill（ID）。key 挂在 installed 下面：安装、恢复、导入等让列表失效时，
- * 这里跟着重查。Query 自带的回焦刷新只在窗口隐藏过才触发，所以另外订阅窗口焦点：
- * 在文件管理器里删完文件切回来就能看到。
- */
-export function useMissingSkills() {
-  const queryClient = useQueryClient();
-  useEffect(
-    () =>
-      subscribeWindowFocus(
-        () =>
-          void queryClient.invalidateQueries({
-            queryKey: ["skills", "installed", "missing"],
-          }),
-      ),
-    [queryClient],
-  );
-  return useQuery({
-    queryKey: ["skills", "installed", "missing"],
-    queryFn: () => skillsApi.getMissing(),
   });
 }
 
@@ -636,18 +612,6 @@ export function useInstallSkillsFromZip() {
 }
 
 // ========== 更新检测 ==========
-
-/**
- * 检查 Skills 更新（手动触发）；结果里带着没读到的仓库
- */
-export function useCheckSkillUpdates() {
-  return useQuery({
-    queryKey: ["skills", "updates"],
-    queryFn: () => skillsApi.checkUpdates(),
-    enabled: false,
-    staleTime: 5 * 60 * 1000,
-  });
-}
 
 export function useCheckSelectedSkillUpdates() {
   const queryClient = useQueryClient();

@@ -1010,7 +1010,8 @@
         "window": "Open a new window"
       },
       "openModeDescription": "When iTerm already has a window, new and resumed sessions open a tab by default",
-      "fallbackHint": "Use the system default if the selected terminal is unavailable."
+      "fallbackHint": "Use the system default if the selected terminal is unavailable.",
+      "description": "Choose which terminal app to use when clicking the terminal button"
     },
     "configDirectoryDescription": "When using Claude Code or Codex in environments like WSL, you can manually specify the configuration directory to the one in WSL to keep provider data consistent with the main environment.",
     "appConfigDir": "CC Switch Configuration Directory",
@@ -3589,14 +3590,19 @@
       "addSuccess": "Repository {{owner}}/{{name}} added, detected {{count}} skills",
       "addFailed": "Failed to add",
       "removeSuccess": "Repository {{owner}}/{{name}} removed",
-      "skillCount": "{{count}} skills detected"
+      "skillCount": "{{count}} skills detected",
+      "description": "Add or remove GitHub / GitLab / Gitea skill repository sources",
+      "path": "Skills Path"
     },
     "installedSearchAriaLabel": "Search installed skills",
     "skillssh": {
       "installs": "{{count}} installs",
       "loading": "Searching skills.sh...",
       "error": "Failed to search skills.sh",
-      "poweredBy": "Powered by skills.sh"
+      "poweredBy": "Powered by skills.sh",
+      "searchPlaceholder": "Search skills.sh (min 2 chars)...",
+      "loadMore": "Load More",
+      "noResults": "No skills found for \"{{query}}\""
     },
     "importSuccess": "Successfully imported {{count}} skills",
     "noUnmanagedFound": "No skills to import found. All skills are already managed by CC Switch.",
@@ -3616,7 +3622,10 @@
       "deleteConfirmTitle": "Delete Backup",
       "deleteConfirmMessage": "Are you sure you want to delete the backup for \"{{name}}\"? This action cannot be undone.",
       "success": "Skill {{name}} restored from backup",
-      "failed": "Failed to restore from backup"
+      "failed": "Failed to restore from backup",
+      "button": "Restore Backup",
+      "description": "Choose a Skills backup to restore its files locally and add it back to the current list.",
+      "path": "Backup path"
     },
     "installFromZip": {
       "button": "Install from ZIP",
@@ -3793,7 +3802,63 @@
       "actionRecover": "Recovery",
       "stage": "Stage",
       "noPlan": "No active plan. Any input change discards the current plan and grant."
-    }
+    },
+    "manage": "Skills",
+    "title": "Skills Management",
+    "description": "Discover and install skills from popular repositories to extend Claude Code/Codex/Gemini capabilities",
+    "refresh": "Refresh",
+    "refreshing": "Refreshing...",
+    "repoManager": "Repository Management",
+    "count": "{{count}} skills",
+    "empty": "No skills available",
+    "emptyDescription": "Add skill repositories to discover available skills",
+    "installed": "Installed",
+    "installing": "Installing...",
+    "uninstalling": "Uninstalling...",
+    "view": "View",
+    "noDescription": "No description",
+    "loadFailed": "Failed to load",
+    "installSuccess": "Skill {{name}} installed",
+    "uninstallFailed": "Failed to uninstall",
+    "updating": "Updating...",
+    "updateAll": "Update All ({{count}})",
+    "updatingAll": "Updating...",
+    "search": "Search Skills",
+    "searchPlaceholder": "Search skill name or repo...",
+    "installedSearchPlaceholder": "Search installed skill name, description, or repo...",
+    "noInstalledSearchResults": "No installed skills match your search",
+    "searchSource": {
+      "repos": "Repos",
+      "skillssh": "skills.sh"
+    },
+    "filter": {
+      "placeholder": "Filter by status",
+      "all": "All",
+      "installed": "Installed",
+      "uninstalled": "Not installed",
+      "repo": "Filter by repo"
+    },
+    "noResults": "No matching skills found",
+    "noInstalled": "No skills installed",
+    "noInstalledDescription": "Discover and install skills from repositories, or import existing skills",
+    "discover": "Discover Skills",
+    "import": "Import Existing",
+    "importDescription": "Select skills to import into CC Switch unified management",
+    "importSelected": "Import Selected ({{count}})",
+    "unmanagedAvailable": "Skills available to import",
+    "foundIn": "Found in",
+    "local": "Local",
+    "uninstallConfirm": "Are you sure you want to uninstall \"{{name}}\"? This will remove the skill from all apps and create a local backup first.",
+    "uninstallInMainPanel": "Please uninstall skills from the main panel",
+    "notFound": "Skill not found",
+    "apps": {
+      "claude": "Claude",
+      "codex": "Codex",
+      "gemini": "Gemini",
+      "opencode": "OpenCode",
+      "openclaw": "OpenClaw"
+    },
+    "backToInstalled": "Back to installed"
   },
   "deeplink": {
     "confirmImport": "Confirm Import Provider",

@@ -1626,7 +1626,7 @@ export function buildAdditiveSections(input: AdditiveInput): ProviderSection[] {
     let isDefault = false;
     let removeReason: string | undefined = piBlocked;
 
-    if (appHas(app, "piFamily")) {
+    if (appHas(app, "piFamily") && app !== "stepcode") {
       const config = p.settingsConfig as {
         models?: { id?: string; name?: string }[];
       };

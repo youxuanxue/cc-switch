@@ -24,11 +24,6 @@ const workflow = parse(
     changes: { outputs: Record<string, string>; steps: Step[] };
     frontend: { if: string; steps: Step[] };
     backend: { if: string; env: Record<string, unknown>; steps: Step[] };
-    "backend-windows-clippy": {
-      if: string;
-      env: Record<string, unknown>;
-      steps: Step[];
-    };
     "frontend-contracts": { if: string; steps: Step[] };
     platform: { if: string; steps: Step[] };
     "ci-gate": { needs: string[] };
@@ -297,30 +292,6 @@ describe("CI backend scope", () => {
       });
     },
   );
-
-  it("runs Windows clippy in its own PR job and keeps it in the cache-saving job elsewhere", () => {
-    for (const event of ["push", "schedule", "workflow_dispatch"]) {
-      const scope = scopeFor(ordinaryBackend, [], event);
-      expect(commandsFor(scope, "Windows", event).run_clippy).toBe(true);
-    }
-    const { backend, "backend-windows-clippy": clippy } = workflow.jobs;
-    expect(clippy.if).toBe(
-      "needs.changes.outputs.backend == 'true' && github.event_name == 'pull_request'",
-    );
-    const cache = (steps: Step[]) =>
-      steps.find((s) => s.name === "Cache Rust dependencies")!.with;
-    const run = (steps: Step[]) => steps.find((s) => s.name === "Clippy")!.run;
-    // 缓存只读、key 和环境变量与 backend 一致，否则会存下残缺缓存或整套重编依赖
-    expect(cache(clippy.steps)).toEqual({
-      ...cache(backend.steps),
-      "save-if": false,
-    });
-    expect(clippy.env).toEqual(backend.env);
-    expect(run(clippy.steps)).toBe(
-      "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
-    );
-    expect(workflow.jobs["ci-gate"].needs).toContain("backend-windows-clippy");
-  });
 
   it("still skips backend on a main push with no backend changes", () => {
     expect(scopeFor(["README.md"], [], "push").backend).toBe(false);

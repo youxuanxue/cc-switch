@@ -1010,7 +1010,8 @@
         "window": "新しいウィンドウを開く"
       },
       "openModeDescription": "iTerm に既存ウィンドウがある場合、新規/再開セッションは既定で新しいタブを開きます",
-      "fallbackHint": "Use the system default if the selected terminal is unavailable."
+      "fallbackHint": "Use the system default if the selected terminal is unavailable.",
+      "description": "ターミナルボタンをクリックした時に使用するターミナルアプリを選択"
     },
     "configDirectoryDescription": "WSL などで Claude Code や Codex を使う場合、ここで設定ディレクトリを WSL 側に合わせるとデータを揃えられます。",
     "appConfigDir": "CC Switch 設定ディレクトリ",
@@ -3589,14 +3590,19 @@
       "addSuccess": "リポジトリ {{owner}}/{{name}} を追加しました。検出スキル: {{count}} 件",
       "addFailed": "追加に失敗しました",
       "removeSuccess": "リポジトリ {{owner}}/{{name}} を削除しました",
-      "skillCount": "{{count}} 件のスキルを検出"
+      "skillCount": "{{count}} 件のスキルを検出",
+      "description": "GitHub / GitLab / Gitea のスキルリポジトリソースを追加または削除します",
+      "path": "スキルパス"
     },
     "installedSearchAriaLabel": "インストール済みスキルを検索",
     "skillssh": {
       "installs": "{{count}} インストール",
       "loading": "skills.sh を検索中...",
       "error": "skills.sh の検索に失敗しました",
-      "poweredBy": "Powered by skills.sh"
+      "poweredBy": "Powered by skills.sh",
+      "searchPlaceholder": "skills.sh を検索（2文字以上）...",
+      "loadMore": "さらに読み込む",
+      "noResults": "\"{{query}}\" に該当するスキルがありません"
     },
     "importSuccess": "{{count}} 件のスキルをインポートしました",
     "noUnmanagedFound": "インポートするスキルが見つかりませんでした。すべてのスキルは CC Switch で管理されています。",
@@ -3616,7 +3622,10 @@
       "deleteConfirmTitle": "バックアップを削除",
       "deleteConfirmMessage": "スキルバックアップ「{{name}}」を削除しますか？この操作は元に戻せません。",
       "success": "スキル {{name}} をバックアップから復元しました",
-      "failed": "バックアップからの復元に失敗しました"
+      "failed": "バックアップからの復元に失敗しました",
+      "button": "バックアップから復元",
+      "description": "Skills バックアップを選択して、ローカルにファイルを復元し、現在の一覧へ戻します。",
+      "path": "バックアップパス"
     },
     "installFromZip": {
       "button": "ZIP からインストール",
@@ -3793,7 +3802,63 @@
       "actionRecover": "リカバリ",
       "stage": "ステージ",
       "noPlan": "有効なプランがありません。入力を変更すると現在のプランと grant は破棄されます。"
-    }
+    },
+    "manage": "Skills",
+    "title": "Skills 管理",
+    "description": "人気リポジトリからスキルを探してインストールし、Claude Code/Codex/Gemini を拡張",
+    "refresh": "更新",
+    "refreshing": "更新中...",
+    "repoManager": "リポジトリ管理",
+    "count": "{{count}} 個のスキル",
+    "empty": "スキルがありません",
+    "emptyDescription": "スキルリポジトリを追加して探索してください",
+    "installed": "インストール済み",
+    "installing": "インストール中...",
+    "uninstalling": "アンインストール中...",
+    "view": "表示",
+    "noDescription": "説明なし",
+    "loadFailed": "読み込みに失敗しました",
+    "installSuccess": "スキル {{name}} をインストールしました",
+    "uninstallFailed": "アンインストールに失敗しました",
+    "updating": "更新中...",
+    "updateAll": "すべて更新 ({{count}})",
+    "updatingAll": "更新中...",
+    "search": "スキルを検索",
+    "searchPlaceholder": "スキル名またはリポジトリで検索...",
+    "installedSearchPlaceholder": "インストール済みスキルの名前、説明、リポジトリを検索...",
+    "noInstalledSearchResults": "検索に一致するインストール済みスキルがありません",
+    "searchSource": {
+      "repos": "リポジトリ",
+      "skillssh": "skills.sh"
+    },
+    "filter": {
+      "placeholder": "状態で絞り込み",
+      "all": "すべて",
+      "installed": "インストール済み",
+      "uninstalled": "未インストール",
+      "repo": "リポジトリで絞り込み"
+    },
+    "noResults": "一致するスキルが見つかりませんでした",
+    "noInstalled": "インストールされたスキルがありません",
+    "noInstalledDescription": "リポジトリからスキルを発見してインストールするか、既存のスキルをインポートしてください",
+    "discover": "スキルを発見",
+    "import": "既存をインポート",
+    "importDescription": "CC Switch 統合管理にインポートするスキルを選択してください",
+    "importSelected": "選択をインポート ({{count}})",
+    "unmanagedAvailable": "インポート可能なスキルがあります",
+    "foundIn": "発見場所",
+    "local": "ローカル",
+    "uninstallConfirm": "「{{name}}」をアンインストールしますか？すべてのアプリからこのスキルが削除され、削除前にローカルバックアップが自動作成されます。",
+    "uninstallInMainPanel": "メインパネルからスキルをアンインストールしてください",
+    "notFound": "スキルが見つかりません",
+    "apps": {
+      "claude": "Claude",
+      "codex": "Codex",
+      "gemini": "Gemini",
+      "opencode": "OpenCode",
+      "openclaw": "OpenClaw"
+    },
+    "backToInstalled": "インストール済みに戻る"
   },
   "deeplink": {
     "confirmImport": "プロバイダーのインポートを確認",

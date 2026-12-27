@@ -380,11 +380,7 @@ describe("SkillsPage - skills.sh install (regression)", () => {
   it("refreshes skills.sh results without duplicating skills", async () => {
     const refetch = vi.fn();
     const first = makeSkillsShSkill();
-    setSearchResult(
-      "react",
-      { skills: [first], query: "react" },
-      { refetch },
-    );
+    setSearchResult("react", { skills: [first], query: "react" }, { refetch });
     const ref = createRef<SkillsPageHandle>();
     render(<SkillsPage ref={ref} />);
     const input = screen.getByRole("textbox", {

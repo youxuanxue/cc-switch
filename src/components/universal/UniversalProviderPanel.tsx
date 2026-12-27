@@ -342,16 +342,6 @@ export const UniversalProviderPanel = forwardRef<
         </div>
       )}
 
-      {/* 添加入口：表单里可以选 NewAPI 或自定义网关 */}
-      {!loading && (
-        <div className="flex justify-center">
-          <Button onClick={() => setIsFormOpen(true)}>
-            <Plus className="h-4 w-4" />
-            {t("universalProvider.add", { defaultValue: "添加统一供应商" })}
-          </Button>
-        </div>
-      )}
-
       {/* 表单模态框 */}
       <UniversalProviderFormModal
         isOpen={isFormOpen}

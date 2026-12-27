@@ -1010,7 +1010,8 @@
         "window": "Open a new window"
       },
       "openModeDescription": "When iTerm already has a window, new and resumed sessions open a tab by default",
-      "fallbackHint": "Use the system default if the selected terminal is unavailable."
+      "fallbackHint": "Use the system default if the selected terminal is unavailable.",
+      "description": "Выберите терминальное приложение, которое будет использоваться при нажатии кнопки терминала"
     },
     "configDirectoryDescription": "При использовании Claude Code или Codex в средах вроде WSL можно вручную указать каталог конфигурации из WSL, чтобы данные провайдеров совпадали с основной средой.",
     "appConfigDir": "Каталог конфигурации CC Switch",
@@ -3589,14 +3590,19 @@
       "addSuccess": "Репозиторий {{owner}}/{{name}} добавлен. Найдено навыков: {{count}}",
       "addFailed": "Не удалось добавить",
       "removeSuccess": "Репозиторий {{owner}}/{{name}} удалён",
-      "skillCount": "Обнаружено навыков: {{count}}"
+      "skillCount": "Обнаружено навыков: {{count}}",
+      "description": "Добавляйте или удаляйте источники репозиториев навыков GitHub, GitLab и Gitea",
+      "path": "Путь к навыкам"
     },
     "installedSearchAriaLabel": "Поиск установленных skills",
     "skillssh": {
       "installs": "Установок: {{count}}",
       "loading": "Поиск по skills.sh...",
       "error": "Не удалось выполнить поиск по skills.sh",
-      "poweredBy": "Работает на skills.sh"
+      "poweredBy": "Работает на skills.sh",
+      "searchPlaceholder": "Поиск по skills.sh (минимум 2 символа)...",
+      "loadMore": "Загрузить ещё",
+      "noResults": "По запросу «{{query}}» навыки не найдены"
     },
     "importSuccess": "Импортировано навыков: {{count}}",
     "noUnmanagedFound": "Навыки для импорта не найдены. Все навыки уже управляются CC Switch.",
@@ -3616,7 +3622,10 @@
       "deleteConfirmTitle": "Удалить резервную копию",
       "deleteConfirmMessage": "Вы уверены, что хотите удалить резервную копию для «{{name}}»? Это действие нельзя отменить.",
       "success": "Навык {{name}} восстановлен из резервной копии",
-      "failed": "Не удалось восстановить из резервной копии"
+      "failed": "Не удалось восстановить из резервной копии",
+      "button": "Восстановить из резервной копии",
+      "description": "Выберите резервную копию навыка, чтобы восстановить его файлы локально и вернуть в текущий список.",
+      "path": "Путь резервной копии"
     },
     "installFromZip": {
       "button": "Установить из ZIP",
@@ -3793,7 +3802,63 @@
       "actionRecover": "Восстановление",
       "stage": "Этап",
       "noPlan": "Активного плана нет. Любое изменение ввода сбрасывает текущий план и grant."
-    }
+    },
+    "manage": "Навыки",
+    "title": "Управление навыками",
+    "description": "Находите и устанавливайте навыки из популярных репозиториев, чтобы расширить возможности Claude Code/Codex/Gemini",
+    "refresh": "Обновить",
+    "refreshing": "Обновление...",
+    "repoManager": "Управление репозиториями",
+    "count": "Навыков: {{count}}",
+    "empty": "Доступных навыков нет",
+    "emptyDescription": "Добавьте репозитории навыков, чтобы увидеть доступные навыки",
+    "installed": "Установлено",
+    "installing": "Установка...",
+    "uninstalling": "Удаление...",
+    "view": "Открыть",
+    "noDescription": "Без описания",
+    "loadFailed": "Не удалось загрузить",
+    "installSuccess": "Навык {{name}} установлен",
+    "uninstallFailed": "Не удалось удалить",
+    "updating": "Обновление...",
+    "updateAll": "Обновить все ({{count}})",
+    "updatingAll": "Обновление...",
+    "search": "Поиск навыков",
+    "searchPlaceholder": "Поиск по названию навыка или репозиторию...",
+    "installedSearchPlaceholder": "Поиск по имени, описанию или репозиторию skill...",
+    "noInstalledSearchResults": "Нет установленных skills, подходящих под поиск",
+    "searchSource": {
+      "repos": "Репозитории",
+      "skillssh": "skills.sh"
+    },
+    "filter": {
+      "placeholder": "Фильтр по статусу",
+      "all": "Все",
+      "installed": "Установлено",
+      "uninstalled": "Не установлено",
+      "repo": "Фильтр по репозиторию"
+    },
+    "noResults": "Подходящих навыков не найдено",
+    "noInstalled": "Навыки не установлены",
+    "noInstalledDescription": "Находите и устанавливайте навыки из репозиториев или импортируйте существующие навыки",
+    "discover": "Открыть навыки",
+    "import": "Импортировать существующие",
+    "importDescription": "Выберите навыки для импорта в единое управление CC Switch",
+    "importSelected": "Импортировать выбранные ({{count}})",
+    "unmanagedAvailable": "Есть навыки для импорта",
+    "foundIn": "Найдено в",
+    "local": "Локально",
+    "uninstallConfirm": "Вы уверены, что хотите удалить навык «{{name}}»? Это удалит навык из всех приложений и сначала создаст локальную резервную копию.",
+    "uninstallInMainPanel": "Удаляйте навыки в основном разделе",
+    "notFound": "Навык не найден",
+    "apps": {
+      "claude": "Claude",
+      "codex": "Codex",
+      "gemini": "Gemini",
+      "opencode": "OpenCode",
+      "openclaw": "OpenClaw"
+    },
+    "backToInstalled": "Назад к установленным"
   },
   "deeplink": {
     "confirmImport": "Подтвердите импорт провайдера",

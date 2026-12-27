@@ -1010,7 +1010,8 @@
         "window": "Open a new window"
       },
       "openModeDescription": "When iTerm already has a window, new and resumed sessions open a tab by default",
-      "fallbackHint": "Use the system default if the selected terminal is unavailable."
+      "fallbackHint": "Use the system default if the selected terminal is unavailable.",
+      "description": "Wählen Sie, welche Terminal-App beim Klick auf die Terminal-Schaltfläche verwendet wird"
     },
     "configDirectoryDescription": "Wenn Sie Claude Code oder Codex in Umgebungen wie WSL verwenden, können Sie das Konfigurationsverzeichnis manuell auf das in WSL festlegen, damit die Anbieterdaten mit der Hauptumgebung übereinstimmen.",
     "appConfigDir": "CC-Switch-Konfigurationsverzeichnis",
@@ -3589,14 +3590,19 @@
       "addSuccess": "Repository {{owner}}/{{name}} hinzugefügt, {{count}} Skills erkannt",
       "addFailed": "Hinzufügen fehlgeschlagen",
       "removeSuccess": "Repository {{owner}}/{{name}} entfernt",
-      "skillCount": "{{count}} Skills erkannt"
+      "skillCount": "{{count}} Skills erkannt",
+      "description": "GitHub-, GitLab- und Gitea-Skill-Repository-Quellen hinzufügen oder entfernen",
+      "path": "Skills-Pfad"
     },
     "installedSearchAriaLabel": "Installierte Skills suchen",
     "skillssh": {
       "installs": "{{count}} Installationen",
       "loading": "skills.sh wird durchsucht …",
       "error": "Suche in skills.sh fehlgeschlagen",
-      "poweredBy": "Bereitgestellt von skills.sh"
+      "poweredBy": "Bereitgestellt von skills.sh",
+      "searchPlaceholder": "skills.sh durchsuchen (mind. 2 Zeichen) …",
+      "loadMore": "Mehr laden",
+      "noResults": "Keine Skills für „{{query}}“ gefunden"
     },
     "importSuccess": "{{count}} Skills erfolgreich importiert",
     "noUnmanagedFound": "Keine importierbaren Skills gefunden. Alle Skills werden bereits von CC Switch verwaltet.",
@@ -3616,7 +3622,10 @@
       "deleteConfirmTitle": "Sicherung löschen",
       "deleteConfirmMessage": "Möchten Sie die Sicherung von „{{name}}“ wirklich löschen? Diese Aktion kann nicht rückgängig gemacht werden.",
       "success": "Skill {{name}} aus Sicherung wiederhergestellt",
-      "failed": "Wiederherstellung aus Sicherung fehlgeschlagen"
+      "failed": "Wiederherstellung aus Sicherung fehlgeschlagen",
+      "button": "Sicherung wiederherstellen",
+      "description": "Wählen Sie eine Skills-Sicherung, um ihre Dateien lokal wiederherzustellen und sie wieder zur aktuellen Liste hinzuzufügen.",
+      "path": "Sicherungspfad"
     },
     "installFromZip": {
       "button": "Aus ZIP installieren",
@@ -3793,7 +3802,63 @@
       "actionRecover": "Wiederherstellung",
       "stage": "Phase",
       "noPlan": "Kein aktiver Plan. Jede Eingabeänderung verwirft den aktuellen Plan und Grant."
-    }
+    },
+    "manage": "Skills",
+    "title": "Skills-Verwaltung",
+    "description": "Skills aus beliebten Repositories entdecken und installieren, um die Fähigkeiten von Claude Code/Codex/Gemini zu erweitern",
+    "refresh": "Aktualisieren",
+    "refreshing": "Wird aktualisiert …",
+    "repoManager": "Repository-Verwaltung",
+    "count": "{{count}} Skills",
+    "empty": "Keine Skills verfügbar",
+    "emptyDescription": "Fügen Sie Skill-Repositories hinzu, um verfügbare Skills zu entdecken",
+    "installed": "Installiert",
+    "installing": "Wird installiert …",
+    "uninstalling": "Wird deinstalliert …",
+    "view": "Ansehen",
+    "noDescription": "Keine Beschreibung",
+    "loadFailed": "Laden fehlgeschlagen",
+    "installSuccess": "Skill {{name}} installiert",
+    "uninstallFailed": "Deinstallation fehlgeschlagen",
+    "updating": "Wird aktualisiert …",
+    "updateAll": "Alle aktualisieren ({{count}})",
+    "updatingAll": "Wird aktualisiert …",
+    "search": "Skills suchen",
+    "searchPlaceholder": "Skill-Name oder Repository suchen …",
+    "installedSearchPlaceholder": "Name, Beschreibung oder Repository installierter Skills suchen …",
+    "noInstalledSearchResults": "Kein installierter Skill passt zu Ihrer Suche",
+    "searchSource": {
+      "repos": "Repos",
+      "skillssh": "skills.sh"
+    },
+    "filter": {
+      "placeholder": "Nach Status filtern",
+      "all": "Alle",
+      "installed": "Installiert",
+      "uninstalled": "Nicht installiert",
+      "repo": "Nach Repository filtern"
+    },
+    "noResults": "Keine passenden Skills gefunden",
+    "noInstalled": "Keine Skills installiert",
+    "noInstalledDescription": "Skills aus Repositories entdecken und installieren oder vorhandene Skills importieren",
+    "discover": "Skills entdecken",
+    "import": "Vorhandene importieren",
+    "importDescription": "Skills auswählen, die in die einheitliche Verwaltung von CC Switch importiert werden sollen",
+    "importSelected": "Auswahl importieren ({{count}})",
+    "unmanagedAvailable": "Importierbare Skills",
+    "foundIn": "Gefunden in",
+    "local": "Lokal",
+    "uninstallConfirm": "Möchten Sie „{{name}}“ wirklich deinstallieren? Der Skill wird aus allen Apps entfernt, zuvor wird eine lokale Sicherung angelegt.",
+    "uninstallInMainPanel": "Bitte Skills im Hauptbereich deinstallieren",
+    "notFound": "Skill nicht gefunden",
+    "apps": {
+      "claude": "Claude",
+      "codex": "Codex",
+      "gemini": "Gemini",
+      "opencode": "OpenCode",
+      "openclaw": "OpenClaw"
+    },
+    "backToInstalled": "Zurück zu Installiert"
   },
   "deeplink": {
     "confirmImport": "Anbieter-Import bestätigen",

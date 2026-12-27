@@ -1010,7 +1010,8 @@
         "window": "打开新窗口"
       },
       "openModeDescription": "已有 iTerm 窗口时，新建/恢复会话默认打开新标签页",
-      "fallbackHint": "首选终端不可用时使用系统默认终端。"
+      "fallbackHint": "首选终端不可用时使用系统默认终端。",
+      "description": "选择点击终端按钮时使用的终端应用"
     },
     "configDirectoryDescription": "在 WSL 等环境使用 Claude Code 或 Codex 的时候，可手动指定为 WSL 里的配置目录，供应商数据与主环境保持一致。",
     "appConfigDir": "CC Switch 配置目录",
@@ -3589,14 +3590,19 @@
       "addSuccess": "仓库 {{owner}}/{{name}} 已添加，识别到 {{count}} 个技能",
       "addFailed": "添加失败",
       "removeSuccess": "仓库 {{owner}}/{{name}} 已删除",
-      "skillCount": "识别到 {{count}} 个技能"
+      "skillCount": "识别到 {{count}} 个技能",
+      "description": "添加或删除 GitHub / GitLab / Gitea 技能仓库源",
+      "path": "技能路径"
     },
     "installedSearchAriaLabel": "搜索已安装技能",
     "skillssh": {
       "installs": "{{count}} 次安装",
       "loading": "正在搜索 skills.sh...",
       "error": "搜索 skills.sh 失败",
-      "poweredBy": "由 skills.sh 提供"
+      "poweredBy": "由 skills.sh 提供",
+      "searchPlaceholder": "搜索 skills.sh（至少 2 个字符）...",
+      "loadMore": "加载更多",
+      "noResults": "未找到 \"{{query}}\" 相关技能"
     },
     "importSuccess": "成功导入 {{count}} 个技能",
     "noUnmanagedFound": "未发现需要导入的技能。所有技能已在 CC Switch 统一管理中。",
@@ -3616,7 +3622,10 @@
       "deleteConfirmTitle": "确认删除备份",
       "deleteConfirmMessage": "确定要删除技能备份 \"{{name}}\" 吗？此操作无法撤销。",
       "success": "技能 {{name}} 已从备份恢复",
-      "failed": "从备份恢复失败"
+      "failed": "从备份恢复失败",
+      "button": "从备份中恢复",
+      "description": "选择一个 Skills 备份，将文件恢复到本地并重新加入当前列表。",
+      "path": "备份路径"
     },
     "installFromZip": {
       "button": "从 ZIP 安装",
@@ -3793,7 +3802,63 @@
       "actionRecover": "恢复",
       "stage": "阶段",
       "noPlan": "尚未生成计划；修改任何输入后需重新预览。"
-    }
+    },
+    "manage": "Skills",
+    "title": "Skills 管理",
+    "description": "从流行的仓库发现并安装技能，扩展 Claude Code/Codex/Gemini 的能力",
+    "refresh": "刷新",
+    "refreshing": "刷新中...",
+    "repoManager": "仓库管理",
+    "count": "共 {{count}} 个技能",
+    "empty": "暂无可用技能",
+    "emptyDescription": "添加技能仓库以发现可用的技能",
+    "installed": "已安装",
+    "installing": "安装中...",
+    "uninstalling": "卸载中...",
+    "view": "查看",
+    "noDescription": "暂无描述",
+    "loadFailed": "加载失败",
+    "installSuccess": "技能 {{name}} 已安装",
+    "uninstallFailed": "卸载失败",
+    "updating": "更新中...",
+    "updateAll": "全部更新 ({{count}})",
+    "updatingAll": "更新中...",
+    "search": "搜索技能",
+    "searchPlaceholder": "搜索技能名称或仓库名称...",
+    "installedSearchPlaceholder": "搜索已安装技能的名称、描述或仓库...",
+    "noInstalledSearchResults": "未找到匹配的已安装技能",
+    "searchSource": {
+      "repos": "仓库",
+      "skillssh": "skills.sh"
+    },
+    "filter": {
+      "placeholder": "状态筛选",
+      "all": "全部",
+      "installed": "已安装",
+      "uninstalled": "未安装",
+      "repo": "仓库筛选"
+    },
+    "noResults": "未找到匹配的技能",
+    "noInstalled": "暂无已安装的技能",
+    "noInstalledDescription": "从仓库发现并安装技能，或导入已有的技能",
+    "discover": "发现技能",
+    "import": "导入已有",
+    "importDescription": "选择要导入到 CC Switch 统一管理的技能",
+    "importSelected": "导入已选 ({{count}})",
+    "unmanagedAvailable": "发现可导入的技能",
+    "foundIn": "发现于",
+    "local": "本地",
+    "uninstallConfirm": "确定要卸载技能 \"{{name}}\" 吗？这将从所有应用中移除该技能，并在删除前自动创建本地备份。",
+    "uninstallInMainPanel": "请在主面板中卸载技能",
+    "notFound": "未找到技能",
+    "apps": {
+      "claude": "Claude",
+      "codex": "Codex",
+      "gemini": "Gemini",
+      "opencode": "OpenCode",
+      "openclaw": "OpenClaw"
+    },
+    "backToInstalled": "返回已安装"
   },
   "deeplink": {
     "confirmImport": "确认导入供应商配置",

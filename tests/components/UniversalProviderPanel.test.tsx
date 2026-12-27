@@ -84,9 +84,10 @@ describe("UniversalProviderPanel add", () => {
   });
 
   const addProvider = async (user: ReturnType<typeof userEvent.setup>) => {
-    await user.click(
-      await screen.findByRole("button", { name: "universalProvider.add" }),
-    );
+    const addButtons = await screen.findAllByRole("button", {
+      name: "universalProvider.add",
+    });
+    await user.click(addButtons[addButtons.length - 1]);
     await user.click(
       screen.getByRole("button", { name: "submit new provider" }),
     );

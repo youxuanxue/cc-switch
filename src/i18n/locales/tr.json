@@ -1010,7 +1010,8 @@
         "window": "Open a new window"
       },
       "openModeDescription": "When iTerm already has a window, new and resumed sessions open a tab by default",
-      "fallbackHint": "Use the system default if the selected terminal is unavailable."
+      "fallbackHint": "Use the system default if the selected terminal is unavailable.",
+      "description": "Terminal düğmesine tıklandığında hangi terminal uygulamasının kullanılacağını seçin"
     },
     "configDirectoryDescription": "WSL gibi ortamlarda Claude Code veya Codex kullanırken, sağlayıcı verilerini ana ortamla tutarlı tutmak için yapılandırma dizinini WSL'deki dizine manuel olarak belirtebilirsiniz.",
     "appConfigDir": "CC Switch Yapılandırma Dizini",
@@ -3521,14 +3522,19 @@
       "addSuccess": "{{owner}}/{{name}} deposu eklendi, {{count}} becerileri algılandı",
       "addFailed": "Eklenemedi",
       "removeSuccess": "Depo {{owner}}/{{name}} kaldırıldı",
-      "skillCount": "{{count}} becerileri algılandı"
+      "skillCount": "{{count}} becerileri algılandı",
+      "description": "GitHub / GitLab / Gitea beceri deposu kaynaklarını ekleme veya kaldırma",
+      "path": "Beceri Yolu"
     },
     "installedSearchAriaLabel": "Yüklü becerileri arayın",
     "skillssh": {
       "installs": "{{count}} yükler",
       "loading": "Skills.sh aranıyor...",
       "error": "Skills.sh araması başarısız oldu",
-      "poweredBy": "Skills.sh tarafından desteklenmektedir"
+      "poweredBy": "Skills.sh tarafından desteklenmektedir",
+      "searchPlaceholder": "Skills.sh'de arama yapın (en az 2 karakter)...",
+      "loadMore": "Daha Fazla Yükle",
+      "noResults": "\"{{query}}\" için beceri bulunamadı"
     },
     "importSuccess": "{{count}} becerileri başarıyla içe aktarıldı",
     "noUnmanagedFound": "İçe aktarılacak beceri bulunamadı. Tüm beceriler zaten CC Switch tarafından yönetilmektedir.",
@@ -3548,7 +3554,10 @@
       "deleteConfirmTitle": "Yedeklemeyi Sil",
       "deleteConfirmMessage": "\"{{name}}\" yedeğini silmek istediğinizden emin misiniz? Bu eylem geri alınamaz.",
       "success": "Beceri {{name}} yedekten geri yüklendi",
-      "failed": "Yedeklemeden geri yükleme başarısız oldu"
+      "failed": "Yedeklemeden geri yükleme başarısız oldu",
+      "button": "Yedeklemeyi Geri Yükle",
+      "description": "Dosyalarını yerel olarak geri yüklemek ve geçerli listeye geri eklemek için bir Skills yedeği seçin.",
+      "path": "Yedekleme yolu"
     },
     "installFromZip": {
       "button": "ZIP'ten yükle",
@@ -3725,7 +3734,63 @@
       "actionRecover": "Kurtarma",
       "stage": "Aşama",
       "noPlan": "Etkin plan yok. Herhangi bir girdi değişikliği mevcut planı ve grant'i geçersiz kılar."
-    }
+    },
+    "manage": "Beceriler",
+    "title": "Beceri Yönetimi",
+    "description": "Claude Code/Codex/Gemini yeteneklerini genişletmek için popüler veri havuzlarındaki becerileri keşfedin ve yükleyin",
+    "refresh": "Yenile",
+    "refreshing": "Yenileniyor...",
+    "repoManager": "Depo Yönetimi",
+    "count": "{{count}} becerileri",
+    "empty": "Kullanılabilir beceri yok",
+    "emptyDescription": "Mevcut becerileri keşfetmek için beceri havuzları ekleyin",
+    "installed": "Yüklendi",
+    "installing": "Yükleniyor...",
+    "uninstalling": "Kaldırılıyor...",
+    "view": "Görüntüle",
+    "noDescription": "Açıklama yok",
+    "loadFailed": "Yüklenemedi",
+    "installSuccess": "Beceri {{name}} yüklü",
+    "uninstallFailed": "Kaldırma işlemi başarısız oldu",
+    "updating": "Güncelleniyor...",
+    "updateAll": "Tümünü Güncelle ({{count}})",
+    "updatingAll": "Güncelleniyor...",
+    "search": "Arama Becerileri",
+    "searchPlaceholder": "Beceri adını veya deposunu arayın...",
+    "installedSearchPlaceholder": "Yüklü beceri adını, açıklamasını veya deposunu arayın...",
+    "noInstalledSearchResults": "Aramanızla eşleşen yüklü beceri yok",
+    "searchSource": {
+      "repos": "Repolar",
+      "skillssh": "skills.sh"
+    },
+    "filter": {
+      "placeholder": "Duruma göre filtrele",
+      "all": "Tümü",
+      "installed": "Yüklendi",
+      "uninstalled": "Kurulu değil",
+      "repo": "Depoya göre filtrele"
+    },
+    "noResults": "Eşleşen beceri bulunamadı",
+    "noInstalled": "Hiçbir beceri yüklü değil",
+    "noInstalledDescription": "Depolardan becerileri keşfedin ve yükleyin veya mevcut becerileri içe aktarın",
+    "discover": "Becerileri Keşfedin",
+    "import": "Mevcut Olanı İçe Aktar",
+    "importDescription": "CC Switch birleşik yönetimine aktarılacak becerileri seçin",
+    "importSelected": "Seçilenleri İçe Aktar ({{count}})",
+    "unmanagedAvailable": "İçe aktarılabilecek beceriler",
+    "foundIn": "Bulundu",
+    "local": "Yerel",
+    "uninstallConfirm": "\"{{name}}\" uygulamasını kaldırmak istediğinizden emin misiniz? Bu, beceriyi tüm uygulamalardan kaldıracak ve önce yerel bir yedekleme oluşturacaktır.",
+    "uninstallInMainPanel": "Lütfen becerileri ana panelden kaldırın",
+    "notFound": "Beceri bulunamadı",
+    "apps": {
+      "claude": "Claude",
+      "codex": "Codex",
+      "gemini": "Gemini",
+      "opencode": "OpenCode",
+      "openclaw": "OpenClaw"
+    },
+    "backToInstalled": "Kuruluma geri dön"
   },
   "deeplink": {
     "confirmImport": "İçe Aktarma Sağlayıcısını Onayla",
