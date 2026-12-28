@@ -145,10 +145,12 @@ jobs:
               - "src-tauri/src/macos_tray_window.rs"
               - "src-tauri/src/mode/operation.rs"
               - "src-tauri/src/omp_config.rs"
+              - "src-tauri/src/opencode_config.rs"
               - "src-tauri/src/platform/**"
               - "src-tauri/src/skills_core/platform_doctor.rs"
               - "src-tauri/src/services/*_account/**"
               - "src-tauri/src/services/*_account.rs"
+              - "src-tauri/src/services/desktop_app/**"
               - "src-tauri/src/services/provider/mod.rs"
               - "src-tauri/src/services/skill_repo_tokens.rs"
               - "src-tauri/src/services/subscription.rs"
@@ -360,6 +362,7 @@ jobs:
         shell: bash
         env:
           RUNNER_OS: ${{ runner.os }}
+          EVENT_NAME: ${{ github.event_name }}
           MACOS_FULL: ${{ needs.changes.outputs.macos_full }}
           MACOS_CLIPPY: ${{ needs.changes.outputs.macos_clippy }}
           MACOS_INTEGRATION: ${{ needs.changes.outputs.macos_integration }}
@@ -370,9 +373,15 @@ jobs:
           run_integration_tests=false
           run_check_only=false
 
-          if [ "$RUNNER_OS" = "Linux" ] || [ "$RUNNER_OS" = "Windows" ]; then
+          if [ "$RUNNER_OS" = "Linux" ]; then
             run_clippy=true
             run_tests=true
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            run_tests=true
+            # PR 上由 backend-windows-clippy 并行跑；main 上留在这里，存下的缓存才带 clippy 要用的依赖产物
+            if [ "$EVENT_NAME" != "pull_request" ]; then
+              run_clippy=true
+            fi
           elif [ "$RUNNER_OS" = "macOS" ]; then
             if [ "$MACOS_FULL" = "true" ]; then
               run_clippy="$MACOS_CLIPPY"
@@ -446,21 +455,17 @@ jobs:
         run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 
       # macOS runner 仅 3 vCPU / 7 GB RAM：
-      # 1. 开启 CARGO_INCREMENTAL=1（Cargo 自动将 dev/test codegen-units 从 16 放开到 256），
-      #    在实测 macos-15 暖依赖缓存下冷编 --lib 从 4m24s 降至 3m42s 且 vm.swapusage=0；
-      # 2. 按 --lib 与 --test '*' 两段拆分执行，取代旧的 Prebuild --lib --no-run + 全量 nextest，
-      #    既严格串行化 cc_switch_lib (--test) 与 cc_switch_lib (rlib) 防 7 GB swap，
-      #    又消除 --no-run 后二次调用触发的重复编译，并让常规 macOS PR 跳过重复的 rlib + 集成测试编译。
+      # 按 --lib 与 --test '*' 两段拆分执行，取代旧的 Prebuild --lib --no-run + 全量 nextest，
+      # 既严格串行化 cc_switch_lib (--test) 与 cc_switch_lib (rlib) 防 7 GB swap，
+      # 又消除 --no-run 后二次调用触发的重复编译，并让常规 macOS PR 跳过重复的 rlib + 集成测试编译。
+      # 不开 CARGO_INCREMENTAL：每次都是冷编，开着只多付写增量数据的开销。12 月 main 上的中位数，
+      # clippy 同为约 200s 时，--lib 编译不开 298s（51 次），开了 368s（22 次）。
       - name: Run macOS lib tests
         if: steps.scope.outputs.run_lib_tests == 'true'
-        env:
-          CARGO_INCREMENTAL: 1
         run: cargo nextest run --manifest-path src-tauri/Cargo.toml --profile ci --lib
 
       - name: Run macOS integration tests
         if: steps.scope.outputs.run_integration_tests == 'true'
-        env:
-          CARGO_INCREMENTAL: 1
         run: cargo nextest run --manifest-path src-tauri/Cargo.toml --profile ci --test '*'
 
       # WSL2 契约测试并入 Windows backend，直接复用 nextest 刚编好的 cc_switch_lib 测试二进制，

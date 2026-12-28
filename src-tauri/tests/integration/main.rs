@@ -29,4 +29,5 @@ mod proxy_commands;
 mod qoder_commands;
 mod skill_sync;
 mod skills_core;
+mod stepcode_commands;
 mod workbuddy_commands;

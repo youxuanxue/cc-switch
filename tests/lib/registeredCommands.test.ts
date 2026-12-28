@@ -181,7 +181,7 @@ describe("Tauri command registry", () => {
     // broken binding or any new orphan fails here. Exercise calls separately
     // in skillsCompatibility.test.ts, without adding a second UI writer.
     expect(unreached.sort()).toEqual([
-      "check_skill_updates (only via unused skillsApi.checkUpdates)",
+      "get_missing_skills (only via unused skillsApi.getMissing)",
       "get_skill_backups (only via unused skillsApi.getBackups)",
       "resync_skills_to_apps (only via unused skillsApi.resyncToApps)",
       "scan_unmanaged_skills (only via unused skillsApi.scanUnmanaged)",

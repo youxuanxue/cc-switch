@@ -19,7 +19,11 @@ describe("Skills IPC compatibility without the retired panel", () => {
         .mockResolvedValueOnce(response)
         .mockRejectedValueOnce(new Error("locked"));
       await expect(request()).resolves.toBe(response);
-      expect(invoke).toHaveBeenCalledWith(command);
+      if (command === "check_skill_updates") {
+        expect(invoke).toHaveBeenCalledWith(command, { ids: undefined });
+      } else {
+        expect(invoke).toHaveBeenCalledWith(command);
+      }
       await expect(request()).rejects.toThrow("locked");
     },
   );

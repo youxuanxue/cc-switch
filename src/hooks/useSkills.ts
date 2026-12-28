@@ -292,6 +292,32 @@ export function useUninstallSkill() {
   });
 }
 
+export function useRemoveMissingSkills() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (ids: string[]) => skillsApi.removeMissing(ids),
+    onSuccess: (removed) => {
+      // 检查更新会把缺文件的也列为可更新；不清掉的话，重新安装后会显示假的更新
+      queryClient.setQueryData<SkillUpdateCheckResult>(
+        ["skills", "updates"],
+        (oldData) =>
+          oldData && {
+            ...oldData,
+            updates: oldData.updates.filter(
+              (update) => !removed.includes(update.id),
+            ),
+          },
+      );
+    },
+    // 中途失败也可能已经移除了一部分；应用目录里留下的副本会变成「未管理」
+    onSettled: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["skills", "installed"] }),
+        queryClient.invalidateQueries({ queryKey: ["skills", "unmanaged"] }),
+      ]),
+  });
+}
+
 export function useRestoreSkillBackup() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -587,6 +613,40 @@ export function useInstallSkillsFromZip() {
 
 // ========== 更新检测 ==========
 
+export function useCheckSelectedSkillUpdates() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (ids: string[]) => skillsApi.checkUpdates(ids),
+    onSuccess: (checked, ids) => {
+      const updatesKey = ["skills", "updates"];
+      const checkedRepos = new Set(
+        queryClient
+          .getQueryData<InstalledSkill[]>(["skills", "installed"])
+          ?.filter(({ id }) => ids.includes(id))
+          .map(({ repoOwner, repoName }) => `${repoOwner}/${repoName}`),
+      );
+      queryClient.setQueryData<SkillUpdateCheckResult>(
+        updatesKey,
+        (known) => ({
+          updates: [
+            ...(known?.updates ?? []).filter(({ id }) => !ids.includes(id)),
+            ...checked.updates,
+          ],
+          failures: [
+            ...(known?.failures ?? []).filter(
+              ({ owner, name }) => !checkedRepos.has(`${owner}/${name}`),
+            ),
+            ...checked.failures,
+          ],
+        }),
+        {
+          updatedAt: queryClient.getQueryState(updatesKey)?.dataUpdatedAt ?? 0,
+        },
+      );
+    },
+  });
+}
+
 /**
  * 更新单个 Skill
  */
@@ -617,8 +677,14 @@ export function useUpdateSkill() {
     },
     // Updating creates an uninstall-style backup before replacing SSOT files;
     // refresh even when replacement or persistence fails later.
+    // 更新会重新下载文件，原来缺文件的不再缺。
     onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: ["skills", "backups"] }),
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["skills", "backups"] }),
+        queryClient.invalidateQueries({
+          queryKey: ["skills", "installed", "missing"],
+        }),
+      ]),
   });
 }
 
@@ -626,16 +692,12 @@ export function useUpdateSkill() {
 
 /**
  * 搜索 skills.sh 公共目录
- * 使用 300ms staleTime 和 keepPreviousData 实现平滑搜索体验
+ * 同一查询 5 分钟内直接复用缓存，换查询时先保留上一次结果直到新结果返回
  */
-export function useSearchSkillsSh(
-  query: string,
-  limit: number,
-  offset: number,
-) {
+export function useSearchSkillsSh(query: string, limit: number) {
   return useQuery({
-    queryKey: ["skills", "skillssh", query, limit, offset],
-    queryFn: () => skillsApi.searchSkillsSh(query, limit, offset),
+    queryKey: ["skills", "skillssh", query, limit],
+    queryFn: () => skillsApi.searchSkillsSh(query, limit),
     enabled: query.length >= 2,
     staleTime: 5 * 60 * 1000,
     placeholderData: keepPreviousData,

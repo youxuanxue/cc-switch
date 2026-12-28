@@ -8,8 +8,8 @@ import {
 import { useTranslation } from "react-i18next";
 import { Combine, Plus } from "lucide-react";
 import { toast } from "@/lib/toast";
-import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { UniversalProviderCard } from "./UniversalProviderCard";
 import { UniversalProviderFormModal } from "./UniversalProviderFormModal";
 import { universalProvidersApi } from "@/lib/api";
@@ -75,13 +75,26 @@ export const UniversalProviderPanel = forwardRef<
     loadProviders();
   }, [loadProviders]);
 
+  // 添加/编辑供应商（弹窗提交后自己会关，编辑状态由 onClose 清）
   const handleSave = useCallback(
     async (provider: UniversalProvider) => {
       try {
         await universalProvidersApi.upsert(provider);
 
         if (!editingProvider) {
-          await universalProvidersApi.sync(provider.id);
+          try {
+            await universalProvidersApi.sync(provider.id);
+          } catch (error) {
+            // 已经存进去了：同步失败只提示，并刷新列表，免得用户以为没加成功再加一次
+            console.error("Added universal provider but sync failed:", error);
+            toast.warning(
+              t("universalProvider.addedButSyncFailed", {
+                defaultValue: "统一供应商已添加，但同步失败",
+              }),
+            );
+            loadProviders();
+            return;
+          }
         }
 
         toast.success(
@@ -94,7 +107,6 @@ export const UniversalProviderPanel = forwardRef<
               }),
         );
         loadProviders();
-        setEditingProvider(null);
       } catch (error) {
         console.error("Failed to save universal provider:", error);
         toast.error(
@@ -330,6 +342,7 @@ export const UniversalProviderPanel = forwardRef<
         </div>
       )}
 
+      {/* 表单模态框 */}
       <UniversalProviderFormModal
         isOpen={isFormOpen}
         onClose={() => {

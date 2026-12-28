@@ -48,7 +48,6 @@ const searchCache = new Map<
 
 const setSearchResult = (
   query: string,
-  offset: number,
   result: SkillsShSearchResult | undefined,
   state: Partial<{
     isLoading: boolean;
@@ -59,7 +58,7 @@ const setSearchResult = (
     refetch: () => void;
   }> = {},
 ) => {
-  searchCache.set(`${query}:${offset}`, {
+  searchCache.set(query, {
     data: result,
     refetch: vi.fn(),
     isLoading: false,
@@ -108,8 +107,8 @@ vi.mock("@/hooks/useSkills", () => ({
   useRemoveSkillRepo: () => ({
     mutateAsync: vi.fn(),
   }),
-  useSearchSkillsSh: (query: string, _limit: number, offset: number) => {
-    const cached = searchCache.get(`${query}:${offset}`);
+  useSearchSkillsSh: (query: string, _limit: number) => {
+    const cached = searchCache.get(query);
     if (cached) return cached;
     return { data: undefined, isLoading: false, isFetching: false };
   },
@@ -180,9 +179,8 @@ describe("SkillsPage - skills.sh install (regression)", () => {
       repoName: "repo-b",
     });
 
-    setSearchResult("agent", 0, {
+    setSearchResult("agent", {
       skills: [first, second],
-      totalCount: 2,
       query: "agent",
     });
 
@@ -235,9 +233,8 @@ describe("SkillsPage - skills.sh install (regression)", () => {
       repoName: "mcp-server-guide",
     });
 
-    setSearchResult("figma", 0, {
+    setSearchResult("figma", {
       skills: [figmaSkill],
-      totalCount: 1,
       query: "figma",
     });
 
@@ -273,12 +270,11 @@ describe("SkillsPage - skills.sh install (regression)", () => {
       repoName: "mcp-server-guide",
     });
 
-    setSearchResult("figma", 0, {
+    setSearchResult("figma", {
       skills: [figmaSkill],
-      totalCount: 1,
       query: "figma",
     });
-    setSearchResult("react", 0, undefined, { isFetching: true });
+    setSearchResult("react", undefined, { isFetching: true });
 
     render(<SkillsPage initialApp="claude" />);
     const user = userEvent.setup();
@@ -367,7 +363,7 @@ describe("SkillsPage - skills.sh install (regression)", () => {
 
   it("retries a failed skills.sh first page without changing the query", async () => {
     const refetch = vi.fn();
-    setSearchResult("react", 0, undefined, { isError: true, refetch });
+    setSearchResult("react", undefined, { isError: true, refetch });
     render(<SkillsPage />);
     await userEvent.type(
       screen.getByRole("textbox", { name: "skillsPage.discover.skillsShAria" }),
@@ -381,20 +377,12 @@ describe("SkillsPage - skills.sh install (regression)", () => {
     expect(refetch).toHaveBeenCalledTimes(1);
   });
 
-  it("refreshes from page zero and replaces background-refetched pages without duplicating skills", async () => {
+  it("refreshes skills.sh results without duplicating skills", async () => {
     const refetch = vi.fn();
     const first = makeSkillsShSkill();
-    const second = makeSkillsShSkill({ key: "next", name: "Page 2" });
-    const page2 = { skills: [first, second], totalCount: 25, query: "react" };
-    setSearchResult(
-      "react",
-      0,
-      { skills: [first], totalCount: 25, query: "react" },
-      { refetch },
-    );
-    setSearchResult("react", 20, page2, { dataUpdatedAt: 1 });
+    setSearchResult("react", { skills: [first], query: "react" }, { refetch });
     const ref = createRef<SkillsPageHandle>();
-    const { rerender } = render(<SkillsPage ref={ref} />);
+    render(<SkillsPage ref={ref} />);
     const input = screen.getByRole("textbox", {
       name: "skillsPage.discover.skillsShAria",
     });
@@ -402,18 +390,9 @@ describe("SkillsPage - skills.sh install (regression)", () => {
     await screen.findByText("Agent Browser");
     act(() => ref.current!.refresh());
     expect(refetch).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("Agent Browser")).toBeVisible();
-    await userEvent.click(
-      screen.getByRole("button", { name: "skills.skillssh.loadMore" }),
-    );
-    await screen.findByText("Page 2");
-    setSearchResult("react", 20, { ...page2 }, { dataUpdatedAt: 2 });
-    rerender(<SkillsPage ref={ref} />);
     expect(screen.getAllByText("Agent Browser")).toHaveLength(1);
-    expect(screen.getAllByText("Page 2")).toHaveLength(1);
     await userEvent.type(input, "{Enter}");
     await waitFor(() => expect(refetch).toHaveBeenCalledTimes(2));
-    expect(screen.queryByText("Page 2")).not.toBeInTheDocument();
     expect(screen.getByText("Agent Browser")).toBeVisible();
   });
 

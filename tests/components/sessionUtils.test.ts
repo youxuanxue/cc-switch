@@ -232,6 +232,24 @@ describe("session utils", () => {
     expect(nativeSessionDeleteHint(zcode)).toBe(
       "sessionManager.zcodeDeleteHint",
     );
+    // OpenClaw：数据库里的会话只能在 OpenClaw 删，旧版 JSONL 会话仍可在这里删
+    const openclaw = (sourcePath: string) => ({
+      providerId: "openclaw",
+      sessionId: "s",
+      sourcePath,
+    });
+    const stored = openclaw(
+      "openclaw-sqlite:/home/u/.openclaw/agents/main/agent/openclaw-agent.sqlite:s",
+    );
+    expect(isSessionDeletable(stored)).toBe(false);
+    expect(nativeSessionDeleteHint(stored)).toBe(
+      "sessionManager.openclawDeleteHint",
+    );
+    expect(
+      isSessionDeletable(
+        openclaw("/home/u/.openclaw/agents/main/sessions/s.jsonl"),
+      ),
+    ).toBe(true);
   });
 
   it.each(["stale", "inactive"] as const)(

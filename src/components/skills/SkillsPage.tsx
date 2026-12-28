@@ -1,7 +1,6 @@
 import {
   useState,
   useMemo,
-  useRef,
   useEffect,
   forwardRef,
   useImperativeHandle,
@@ -43,11 +42,7 @@ import {
   useSearchSkillsSh,
 } from "@/hooks/useSkills";
 import type { AppId } from "@/lib/api/types";
-import type {
-  DiscoverableSkill,
-  SkillRepo,
-  SkillsShDiscoverableSkill,
-} from "@/lib/api/skills";
+import type { DiscoverableSkill, SkillRepo } from "@/lib/api/skills";
 
 export type SkillsPageSource = "repos" | "skillssh";
 
@@ -91,7 +86,7 @@ export const getSkillsPageHeaderActions = (source: SkillsPageSource) =>
     action.sources.includes(source),
   );
 
-const SKILLSSH_PAGE_SIZE = 20;
+const SKILLSSH_SEARCH_LIMIT = 200;
 
 function repoLabel(skill: DiscoverableSkill) {
   const host =
@@ -139,10 +134,6 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
     const [searchSource, setSearchSource] = useState<SkillsPageSource>();
     const [skillsShInput, setSkillsShInput] = useState("");
     const [skillsShQuery, setSkillsShQuery] = useState("");
-    const [skillsShOffset, setSkillsShOffset] = useState(0);
-    const [skillsShPages, setSkillsShPages] = useState<
-      Map<number, SkillsShDiscoverableSkill[]>
-    >(new Map());
     const {
       data: discoverableSkills = [],
       isLoading: loadingDiscoverable,
@@ -163,68 +154,24 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
       data: skillsShResult,
       isLoading: loadingSkillsSh,
       isFetching: fetchingSkillsSh,
-      isPlaceholderData: placeholderSkillsSh,
       isError: skillsShError,
-      dataUpdatedAt: skillsShUpdatedAt,
       refetch: refetchSkillsSh,
-    } = useSearchSkillsSh(skillsShQuery, SKILLSSH_PAGE_SIZE, skillsShOffset);
-    // 按 offset 存每一页：同一页后台重拉（窗口聚焦/重连）时原地替换，不重复追加；
-    // 带上 skillsShUpdatedAt 确保返回相同数据时也同步更新。
-    useEffect(() => {
-      if (skillsShResult && !placeholderSkillsSh) {
-        setSkillsShPages((prev) => {
-          const next = skillsShOffset === 0 ? new Map() : new Map(prev);
-          next.set(skillsShOffset, skillsShResult.skills);
-          return next;
-        });
-      }
-    }, [
-      skillsShResult,
-      skillsShOffset,
-      placeholderSkillsSh,
-      skillsShUpdatedAt,
-    ]);
+    } = useSearchSkillsSh(skillsShQuery, SKILLSSH_SEARCH_LIMIT);
 
-    const accumulatedResults = useMemo(() => {
-      const seen = new Set<string>();
-      const merged: SkillsShDiscoverableSkill[] = [];
-      const offsets = [...skillsShPages.keys()].sort((a, b) => a - b);
-      for (const offset of offsets) {
-        for (const item of skillsShPages.get(offset) ?? []) {
-          if (seen.has(item.key)) continue;
-          seen.add(item.key);
-          merged.push(item);
-        }
-      }
-      return merged;
-    }, [skillsShPages]);
+    const accumulatedResults = useMemo(
+      () => skillsShResult?.skills ?? [],
+      [skillsShResult],
+    );
 
-    const refetchPageZeroRef = useRef(false);
-
-    useEffect(() => {
-      if (skillsShOffset === 0 && refetchPageZeroRef.current) {
-        refetchPageZeroRef.current = false;
-        void refetchSkillsSh();
-      }
-    }, [skillsShOffset, refetchSkillsSh]);
-
-    // 页头刷新：不先清空已展示的列表；翻过页时回到第一页并强制重拉（不吃 5 分钟缓存）
     const refreshSkillsSh = () => {
       if (skillsShQuery.length < 2) return;
-      if (skillsShOffset === 0) {
-        void refetchSkillsSh();
-      } else {
-        refetchPageZeroRef.current = true;
-        setSkillsShOffset(0);
-      }
+      void refetchSkillsSh();
     };
 
     const handleSkillsShSearch = () => {
       const trimmed = skillsShInput.trim();
       if (trimmed.length < 2 || fetchingSkillsSh) return;
       if (trimmed === skillsShQuery) return refreshSkillsSh();
-      setSkillsShOffset(0);
-      setSkillsShPages(new Map());
       setSkillsShQuery(trimmed);
     };
 
@@ -363,8 +310,6 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
           repos: describeRepoFailures(repoFailures, t),
         })
       : null;
-    const hasMoreSkillsSh =
-      skillsShResult && accumulatedResults.length < skillsShResult.totalCount;
     const searchingSkillsSh =
       (loadingSkillsSh || fetchingSkillsSh) && accumulatedResults.length === 0;
     useEffect(() => {
@@ -677,25 +622,8 @@ export const SkillsPage = forwardRef<SkillsPageHandle, SkillsPageProps>(
                       ))}
                     </div>
 
-                    {/* 加载更多 + 底部信息 */}
+                    {/* 底部信息 */}
                     <div className="mt-6 flex flex-col items-center gap-2">
-                      {hasMoreSkillsSh && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={fetchingSkillsSh}
-                          onClick={() =>
-                            setSkillsShOffset(
-                              (prev) => prev + SKILLSSH_PAGE_SIZE,
-                            )
-                          }
-                        >
-                          {fetchingSkillsSh ? (
-                            <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                          ) : null}
-                          {t("skills.skillssh.loadMore")}
-                        </Button>
-                      )}
                       <p className="text-xs text-muted-foreground">
                         {t("skills.skillssh.poweredBy")}
                       </p>

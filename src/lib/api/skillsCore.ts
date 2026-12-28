@@ -34,6 +34,7 @@ export const SKILLS_CORE_AGENT_LABELS: Record<string, string> = {
   codebuddy: "CodeBuddy CLI",
   zcode: "ZCode",
   qoder: "Qoder CLI",
+  stepcode: "Step Code",
   cursor: "Cursor",
 };
 

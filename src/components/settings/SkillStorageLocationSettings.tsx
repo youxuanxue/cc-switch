@@ -77,6 +77,7 @@ export function SkillStorageLocationSettings({
     } catch (error) {
       toast.error(String(error));
     } finally {
+      void queryClient.invalidateQueries({ queryKey: ["skills"] });
       setIsMigrating(false);
     }
   };
