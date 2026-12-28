@@ -1,12 +1,17 @@
 use crate::error::AppError;
+use std::process::Command;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
-use std::process::Command;
 
 #[tauri::command]
 pub async fn get_lid_awake_status() -> Result<bool, String> {
-    if std::env::consts::OS != "macos" { return Ok(false); }
-    let output = Command::new("/usr/bin/pmset").args(["-g", "custom"]).output().map_err(|e| e.to_string())?;
+    if std::env::consts::OS != "macos" {
+        return Ok(false);
+    }
+    let output = Command::new("/usr/bin/pmset")
+        .args(["-g", "custom"])
+        .output()
+        .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(text.lines().any(|line| {
         let mut parts = line.split_whitespace();
@@ -16,12 +21,18 @@ pub async fn get_lid_awake_status() -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn set_lid_awake(enabled: bool) -> Result<bool, String> {
-    if std::env::consts::OS != "macos" { return Err("此功能仅支持 macOS".into()); }
+    if std::env::consts::OS != "macos" {
+        return Err("此功能仅支持 macOS".into());
+    }
     let value = if enabled { "1" } else { "0" };
     let script = format!("/usr/bin/pmset -a disablesleep {value}");
     let output = Command::new("/usr/bin/osascript")
-        .args(["-e", &format!("do shell script {script:?} with administrator privileges")])
-        .output().map_err(|e| e.to_string())?;
+        .args([
+            "-e",
+            &format!("do shell script {script:?} with administrator privileges"),
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
