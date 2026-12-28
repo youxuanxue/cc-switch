@@ -27,6 +27,7 @@ pub enum AgentToken {
     Codebuddy,
     ZCode,
     Qoder,
+    StepCode,
 }
 
 impl AgentToken {
@@ -54,6 +55,7 @@ impl AgentToken {
             "codebuddy" => Ok(Self::Codebuddy),
             "zcode" => Ok(Self::ZCode),
             "qoder" => Ok(Self::Qoder),
+            "stepcode" => Ok(Self::StepCode),
             other => Err(AppError::InvalidInput(format!(
                 "未知在用 Agent token: {other}"
             ))),
@@ -81,6 +83,7 @@ impl AgentToken {
             Self::Codebuddy => "codebuddy",
             Self::ZCode => "zcode",
             Self::Qoder => "qoder",
+            Self::StepCode => "stepcode",
         }
     }
 
@@ -105,6 +108,7 @@ impl AgentToken {
             Self::Codebuddy => Some(AppType::Codebuddy),
             Self::ZCode => Some(AppType::ZCode),
             Self::Qoder => Some(AppType::Qoder),
+            Self::StepCode => Some(AppType::StepCode),
         }
     }
 
@@ -188,4 +192,21 @@ pub fn parse_agents(tokens: &[String]) -> Result<Vec<AgentToken>, AppError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stepcode_agent_token_maps_and_resolves_projection_root() {
+        let token = AgentToken::parse("stepcode").expect("parse stepcode");
+        assert_eq!(token, AgentToken::StepCode);
+        assert_eq!(token.as_str(), "stepcode");
+        assert_eq!(token.app_type(), Some(AppType::StepCode));
+
+        let expected =
+            crate::stepcode_config::get_stepcode_skills_dir().expect("stepcode skills dir");
+        assert_eq!(token.projection_root().expect("projection root"), expected);
+    }
 }
