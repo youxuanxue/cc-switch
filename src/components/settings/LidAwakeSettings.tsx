@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
 import { settingsApi } from "@/lib/api/settings";
 import { isMac } from "@/lib/platform";
@@ -10,42 +11,61 @@ import {
 } from "@/components/settings/SettingsLayout";
 
 export function LidAwakeSettings() {
+  const { t } = useTranslation();
+  const mac = isMac();
   const [enabled, setEnabled] = useState(false);
+  const [loading, setLoading] = useState(mac);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (!isMac()) return;
+    if (!mac) return;
+    let cancelled = false;
+    setLoading(true);
     void settingsApi
       .getLidAwakeStatus()
-      .then(setEnabled)
-      .catch((error) => toast.error(`读取合盖不睡眠状态失败: ${String(error)}`));
-  }, []);
+      .then((status) => {
+        if (!cancelled) setEnabled(status);
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          toast.error(
+            t("settings.lidAwake.loadError", { error: String(error) }),
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mac, t]);
 
-  if (!isMac()) return null;
+  if (!mac) return null;
 
   const toggle = async (value: boolean) => {
     setBusy(true);
     try {
       setEnabled(await settingsApi.setLidAwake(value));
     } catch (error) {
-      toast.error(`设置合盖不睡眠失败: ${String(error)}`);
+      toast.error(t("settings.lidAwake.saveError", { error: String(error) }));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <SettingsBlock title="合盖不睡眠">
+    <SettingsBlock title={t("settings.lidAwake.title")}>
       <SettingsCard>
         <SettingsRow
-          label="合上屏幕时保持唤醒"
-          description="需要管理员授权，设置会持久生效，重启后仍保留。长时间离开电脑前建议关闭。"
+          label={t("settings.lidAwake.label")}
+          description={t("settings.lidAwake.description")}
           control={
             <Switch
               checked={enabled}
-              disabled={busy}
+              disabled={loading || busy}
               onCheckedChange={(value) => void toggle(value)}
-              aria-label="合盖不睡眠"
+              aria-label={t("settings.lidAwake.ariaLabel")}
             />
           }
         />

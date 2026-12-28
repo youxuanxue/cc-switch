@@ -1333,7 +1333,15 @@
       "clashApplied": "Merged {{count}} rules ({{status}})"
     },
     "confirmDesktopRestart": "데스크톱 앱 다시 시작 전 확인",
-    "browsePlaceholderStepcode": "예: /home/<사용자 이름>/.stepcode"
+    "browsePlaceholderStepcode": "예: /home/<사용자 이름>/.stepcode",
+    "lidAwake": {
+      "title": "덮개 닫힘 시 잠자기 방지",
+      "label": "화면을 닫아도 깨어 있기",
+      "description": "관리자 권한이 필요하며 재시작 후에도 유지됩니다. 장시간 자리를 비우기 전에는 끄는 것이 좋습니다.",
+      "ariaLabel": "덮개 닫힘 시 잠자기 방지",
+      "loadError": "덮개 잠자기 방지 상태를 읽지 못했습니다: {{error}}",
+      "saveError": "덮개 잠자기 방지 설정에 실패했습니다: {{error}}"
+    }
   },
   "apps": {
     "claude": "Claude",

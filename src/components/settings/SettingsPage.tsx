@@ -524,15 +524,17 @@ export function SettingsPage({
     switch (section) {
       case "general":
         return (
-          <GeneralSection
-            onStorageMigrated={(skillStorageLocation) =>
-              updateSettings({ skillStorageLocation })
-            }
-            settings={settings}
-            onAutoSave={handleAutoSave}
-            onOpenApps={onOpenApps}
-          />
-          <LidAwakeSettings />
+          <>
+            <GeneralSection
+              onStorageMigrated={(skillStorageLocation) =>
+                updateSettings({ skillStorageLocation })
+              }
+              settings={settings}
+              onAutoSave={handleAutoSave}
+              onOpenApps={onOpenApps}
+            />
+            <LidAwakeSettings />
+          </>
         );
       case "appConfig":
         return (

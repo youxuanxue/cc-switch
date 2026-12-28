@@ -3,38 +3,65 @@ use std::process::Command;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
 
+fn parse_pmset_lid_awake(text: &str) -> bool {
+    text.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            return false;
+        };
+        (key.eq_ignore_ascii_case("SleepDisabled") || key.eq_ignore_ascii_case("disablesleep"))
+            && parts.next() == Some("1")
+    })
+}
+
+fn command_error_message(output: &std::process::Output, fallback: &str) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    fallback.to_string()
+}
+
 #[tauri::command]
 pub async fn get_lid_awake_status() -> Result<bool, String> {
     if std::env::consts::OS != "macos" {
         return Ok(false);
     }
-    let output = Command::new("/usr/bin/pmset")
-        .args(["-g", "custom"])
-        .output()
+    let output = tokio::task::spawn_blocking(|| Command::new("/usr/bin/pmset").arg("-g").output())
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(command_error_message(&output, "pmset -g failed"));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
-    Ok(text.lines().any(|line| {
-        let mut parts = line.split_whitespace();
-        parts.next() == Some("disablesleep") && parts.next() == Some("1")
-    }))
+    Ok(parse_pmset_lid_awake(&text))
 }
 
 #[tauri::command]
 pub async fn set_lid_awake(enabled: bool) -> Result<bool, String> {
     if std::env::consts::OS != "macos" {
-        return Err("此功能仅支持 macOS".into());
+        return Err("Lid awake is only supported on macOS".into());
     }
     let value = if enabled { "1" } else { "0" };
     let script = format!("/usr/bin/pmset -a disablesleep {value}");
-    let output = Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            &format!("do shell script {script:?} with administrator privileges"),
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                &format!("do shell script {script:?} with administrator privileges"),
+            ])
+            .output()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        return Err(command_error_message(&output, "osascript failed"));
     }
     Ok(enabled)
 }
@@ -634,13 +661,33 @@ pub async fn set_auto_launch(enabled: bool) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_settings_for_save;
+    use super::{merge_settings_for_save, parse_pmset_lid_awake};
     use crate::settings::{
         settings_for_frontend, AppSettings, CodexOfficialHistoryUnifyMigration,
         CodexProviderTemplateMigration, CodexThirdPartyHistoryProviderBucketMigration,
         CursorOfficialAuthMode, CursorOfficialSettings, LocalMigrations, S3SyncSettings,
         WebDavSyncSettings,
     };
+
+    #[test]
+    fn parse_pmset_lid_awake_handles_sleep_disabled_and_disablesleep() {
+        let enabled_out = "\
+ SleepDisabled\t\t1
+ Sleep On Power Button 1
+ sleep                1 (sleep prevented by powerd)
+";
+        assert!(parse_pmset_lid_awake(enabled_out));
+
+        let disabled_out = "\
+ SleepDisabled\t\t0
+ sleep                1
+";
+        assert!(!parse_pmset_lid_awake(disabled_out));
+
+        assert!(parse_pmset_lid_awake(" disablesleep 1 \n"));
+        assert!(!parse_pmset_lid_awake(" disablesleep 0 \n"));
+        assert!(!parse_pmset_lid_awake(" displaysleep 1 \n"));
+    }
 
     #[test]
     fn us003_generic_settings_redacts_cursor_credentials() {

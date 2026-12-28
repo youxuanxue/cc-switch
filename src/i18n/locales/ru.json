@@ -1333,7 +1333,15 @@
       "clashApplied": "Merged {{count}} rules ({{status}})"
     },
     "confirmDesktopRestart": "Подтверждать перезапуск настольных приложений",
-    "browsePlaceholderStepcode": "например, /home/<your-username>/.stepcode"
+    "browsePlaceholderStepcode": "например, /home/<your-username>/.stepcode",
+    "lidAwake": {
+      "title": "Не засыпать при закрытии крышки",
+      "label": "Не переходить в режим сна при закрытии экрана",
+      "description": "Требуются права администратора; настройка сохраняется после перезапуска. Рекомендуется отключать перед длительным уходом.",
+      "ariaLabel": "Не засыпать при закрытии крышки",
+      "loadError": "Не удалось прочитать состояние режима без сна: {{error}}",
+      "saveError": "Не удалось изменить настройку режима без сна: {{error}}"
+    }
   },
   "apps": {
     "claude": "Claude",

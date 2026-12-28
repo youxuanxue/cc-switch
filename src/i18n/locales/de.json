@@ -1333,7 +1333,15 @@
       "clashApplied": "Merged {{count}} rules ({{status}})"
     },
     "confirmDesktopRestart": "Vor dem Neustart von Desktop-Apps bestätigen",
-    "browsePlaceholderStepcode": "z. B. /home/<your-username>/.stepcode"
+    "browsePlaceholderStepcode": "z. B. /home/<your-username>/.stepcode",
+    "lidAwake": {
+      "title": "Wach bleiben bei geschlossenem Deckel",
+      "label": "Bei geschlossenem Bildschirm wach bleiben",
+      "description": "Erfordert Administratorrechte und bleibt nach einem Neustart erhalten. Vor längerer Abwesenheit empfohlen zu deaktivieren.",
+      "ariaLabel": "Wach bleiben bei geschlossenem Deckel",
+      "loadError": "Status für Wachbleiben bei geschlossenem Deckel konnte nicht gelesen werden: {{error}}",
+      "saveError": "Einstellung für Wachbleiben bei geschlossenem Deckel fehlgeschlagen: {{error}}"
+    }
   },
   "apps": {
     "claude": "Claude",

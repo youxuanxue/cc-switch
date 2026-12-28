@@ -1333,7 +1333,15 @@
       "clashApplied": "Merged {{count}} rules ({{status}})"
     },
     "confirmDesktopRestart": "デスクトップアプリの再起動前に確認",
-    "browsePlaceholderStepcode": "例: /home/<your-username>/.stepcode"
+    "browsePlaceholderStepcode": "例: /home/<your-username>/.stepcode",
+    "lidAwake": {
+      "title": "クラムシェル時のスリープ防止",
+      "label": "画面を閉じてもスリープしない",
+      "description": "管理者権限が必要です。設定は再起動後も維持されます。長時間パソコンから離れる前は無効にすることを推奨します。",
+      "ariaLabel": "クラムシェル時のスリープ防止",
+      "loadError": "スリープ防止状態の読み取りに失敗しました: {{error}}",
+      "saveError": "スリープ防止の設定に失敗しました: {{error}}"
+    }
   },
   "apps": {
     "claude": "Claude",

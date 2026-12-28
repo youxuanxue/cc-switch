@@ -1333,7 +1333,15 @@
       "clashApplied": "Merged {{count}} rules ({{status}})"
     },
     "confirmDesktopRestart": "Masaüstü uygulamalarını yeniden başlatmadan önce onayla",
-    "browsePlaceholderStepcode": "ör. /home/<your-username>/.stepcode"
+    "browsePlaceholderStepcode": "ör. /home/<your-username>/.stepcode",
+    "lidAwake": {
+      "title": "Kapak Kapalıyken Uyanık Kal",
+      "label": "Ekran kapatıldığında uyanık kal",
+      "description": "Yönetici izni gerektirir ve yeniden başlatma sonrasında da korunur. Uzun süre bilgisayar başında olmayacaksanız kapatmanız önerilir.",
+      "ariaLabel": "Kapak Kapalıyken Uyanık Kal",
+      "loadError": "Kapak uyanık kalma durumu okunamadı: {{error}}",
+      "saveError": "Kapak uyanık kalma ayarı güncellenemedi: {{error}}"
+    }
   },
   "apps": {
     "claude": "Claude",

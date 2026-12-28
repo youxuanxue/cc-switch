@@ -1333,7 +1333,15 @@
       "clashApplied": "已合併 {{count}} 條規則（{{status}}）"
     },
     "confirmDesktopRestart": "重啟桌面應用前確認",
-    "browsePlaceholderStepcode": "例如：/home/<您的帳號>/.stepcode"
+    "browsePlaceholderStepcode": "例如：/home/<您的帳號>/.stepcode",
+    "lidAwake": {
+      "title": "闔蓋不睡眠",
+      "label": "闔上螢幕時保持喚醒",
+      "description": "需要管理員授權，設定會持久生效，重啟後仍保留。長時間離開電腦前建議關閉。",
+      "ariaLabel": "闔蓋不睡眠",
+      "loadError": "讀取闔蓋不睡眠狀態失敗: {{error}}",
+      "saveError": "設定闔蓋不睡眠失敗: {{error}}"
+    }
   },
   "apps": {
     "claude": "Claude",

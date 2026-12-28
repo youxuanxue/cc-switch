@@ -1333,7 +1333,15 @@
       "clashApplied": "已合并 {{count}} 条规则（{{status}}）"
     },
     "confirmDesktopRestart": "重启桌面应用前确认",
-    "browsePlaceholderStepcode": "例如：/home/<你的用户名>/.stepcode"
+    "browsePlaceholderStepcode": "例如：/home/<你的用户名>/.stepcode",
+    "lidAwake": {
+      "title": "合盖不睡眠",
+      "label": "合上屏幕时保持唤醒",
+      "description": "需要管理员授权，设置会持久生效，重启后仍保留。长时间离开电脑前建议关闭。",
+      "ariaLabel": "合盖不睡眠",
+      "loadError": "读取合盖不睡眠状态失败: {{error}}",
+      "saveError": "设置合盖不睡眠失败: {{error}}"
+    }
   },
   "apps": {
     "claude": "Claude",
