@@ -849,6 +849,34 @@ pub async fn verify_egress_profile_ip(profile_id: &str) -> Result<EgressIpCheckR
     Ok(verify_egress_ip(&profile).await)
 }
 
+async fn probe_http_proxy_matches_expected_ip(profile: &EgressProfile) -> bool {
+    let expected = profile.expected_ip.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let proxy_url = format!("http://{}:{}", profile.proxy_host, profile.proxy_port);
+    let Ok(proxy) = reqwest::Proxy::all(&proxy_url) else {
+        return false;
+    };
+    // Call .no_proxy() before .proxy(...) so reqwest never falls back to system/env routes.
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(4))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client.get(IPIFY_URL).send().await else {
+        return false;
+    };
+    let Ok(body) = resp.text().await else {
+        return false;
+    };
+    let observed = body.trim();
+    !observed.is_empty() && observed == expected
+}
+
 fn resolve_isolated_home(home: &Path, raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -875,6 +903,48 @@ fn resolve_isolated_home(home: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
+fn resolve_launch_proxy_urls(
+    target: &EgressTargetConfig,
+    host: &str,
+    port: u16,
+    http_proxy_supported: bool,
+) -> (String, String, String) {
+    let chromium_arg_url = format!("socks5://{host}:{port}");
+    // Go's language_server resolves DNS remotely on socks5:// and older Go rejects socks5h://.
+    // Other clients (e.g., Codex/WebSocket) need socks5h:// to avoid local DNS poisoning.
+    let socks_env_scheme = if target.kind == "antigravity" {
+        "socks5"
+    } else {
+        "socks5h"
+    };
+    let all_env_url = format!("{socks_env_scheme}://{host}:{port}");
+    let http_env_url = if http_proxy_supported {
+        format!("http://{host}:{port}")
+    } else {
+        all_env_url.clone()
+    };
+    (http_env_url, all_env_url, chromium_arg_url)
+}
+
+fn apply_launch_proxy_env(
+    cmd: &mut Command,
+    target: &EgressTargetConfig,
+    host: &str,
+    port: u16,
+    http_proxy_supported: bool,
+) {
+    let (http_env_url, all_env_url, _) =
+        resolve_launch_proxy_urls(target, host, port, http_proxy_supported);
+    cmd.env("HTTP_PROXY", &http_env_url)
+        .env("HTTPS_PROXY", &http_env_url)
+        .env("ALL_PROXY", &all_env_url)
+        .env("http_proxy", &http_env_url)
+        .env("https_proxy", &http_env_url)
+        .env("all_proxy", &all_env_url)
+        .env("NO_PROXY", "localhost,127.0.0.1,::1")
+        .env("no_proxy", "localhost,127.0.0.1,::1");
+}
+
 fn prepare_target_launch(
     home: &Path,
     profile: &EgressProfile,
@@ -882,6 +952,7 @@ fn prepare_target_launch(
     lulu_plist: &Path,
     lulu_prefs_plist: &Path,
     require_ext_process: bool,
+    http_proxy_supported: bool,
 ) -> Result<(Command, Option<PathBuf>), String> {
     // Gate 1: LuLu firewall runtime + isolation audit across every configured component
     if profile.require_lulu_isolation && !target.lulu_components.is_empty() {
@@ -921,17 +992,21 @@ fn prepare_target_launch(
         return Err(format!("Target binary not found: {}", target.binary_path));
     }
 
-    let proxy_url = format!("socks5://{}:{}", profile.proxy_host, profile.proxy_port);
+    let (_, _, chromium_arg_url) = resolve_launch_proxy_urls(
+        target,
+        &profile.proxy_host,
+        profile.proxy_port,
+        http_proxy_supported,
+    );
     let mut cmd = Command::new(&target.binary_path);
-    cmd.env("HTTP_PROXY", &proxy_url)
-        .env("HTTPS_PROXY", &proxy_url)
-        .env("ALL_PROXY", &proxy_url)
-        .env("http_proxy", &proxy_url)
-        .env("https_proxy", &proxy_url)
-        .env("all_proxy", &proxy_url)
-        .env("NO_PROXY", "localhost,127.0.0.1,::1")
-        .env("no_proxy", "localhost,127.0.0.1,::1")
-        .arg(format!("--proxy-server={proxy_url}"));
+    apply_launch_proxy_env(
+        &mut cmd,
+        target,
+        &profile.proxy_host,
+        profile.proxy_port,
+        http_proxy_supported,
+    );
+    cmd.arg(format!("--proxy-server={chromium_arg_url}"));
 
     if target.disable_quic {
         cmd.arg("--disable-quic");
@@ -1002,6 +1077,7 @@ pub async fn launch_egress_target(
         Path::new(LULU_RULES_PLIST_PATH),
         Path::new(LULU_PREFS_PLIST_PATH),
         true,
+        false,
     )?;
 
     // Gate 3: Strict Fail-Closed exit IP match (zero fallback)
@@ -1012,6 +1088,16 @@ pub async fn launch_egress_target(
         }));
     }
     let observed_ip = check.observed_ip.unwrap_or_default();
+
+    if probe_http_proxy_matches_expected_ip(&profile).await {
+        apply_launch_proxy_env(
+            &mut cmd,
+            &target,
+            &profile.proxy_host,
+            profile.proxy_port,
+            true,
+        );
+    }
 
     // Gate 4: Isolated detached spawn
     let child = cmd
@@ -2132,6 +2218,7 @@ mod tests {
             &plist_path,
             &tmp.path().join("missing-prefs.plist"),
             false,
+            false,
         )
         .err()
         .unwrap();
@@ -2221,6 +2308,7 @@ mod tests {
             &cg_target,
             &plist_path,
             &prefs_path,
+            false,
             false,
         )
         .err()
@@ -2323,5 +2411,135 @@ mod tests {
             let status3 = inspect_clash_overlay_for_dir(&clash_dir);
             assert_eq!(status3.status, "broken_symlink");
         }
+    }
+
+    #[test]
+    fn resolves_launch_proxy_env_for_mixed_and_socks_only_profiles() {
+        let chatgpt_target = EgressTargetConfig {
+            id: "chatgpt".to_owned(),
+            name: "ChatGPT".to_owned(),
+            kind: "chatgpt".to_owned(),
+            binary_path: "/bin/sh".to_owned(),
+            process_name: "nonexistent-proc".to_owned(),
+            isolated_home: None,
+            disable_quic: true,
+            strip_api_env: true,
+            lulu_components: Vec::new(),
+        };
+        let ag_target = EgressTargetConfig {
+            id: "antigravity".to_owned(),
+            name: "Antigravity".to_owned(),
+            kind: "antigravity".to_owned(),
+            binary_path: "/bin/sh".to_owned(),
+            process_name: "nonexistent-proc".to_owned(),
+            isolated_home: None,
+            disable_quic: false,
+            strip_api_env: false,
+            lulu_components: Vec::new(),
+        };
+
+        assert_eq!(
+            resolve_launch_proxy_urls(&chatgpt_target, "127.0.0.1", 1171, true),
+            (
+                "http://127.0.0.1:1171".to_owned(),
+                "socks5h://127.0.0.1:1171".to_owned(),
+                "socks5://127.0.0.1:1171".to_owned(),
+            )
+        );
+        assert_eq!(
+            resolve_launch_proxy_urls(&chatgpt_target, "127.0.0.1", 1171, false),
+            (
+                "socks5h://127.0.0.1:1171".to_owned(),
+                "socks5h://127.0.0.1:1171".to_owned(),
+                "socks5://127.0.0.1:1171".to_owned(),
+            )
+        );
+        assert_eq!(
+            resolve_launch_proxy_urls(&ag_target, "127.0.0.1", 1171, true),
+            (
+                "http://127.0.0.1:1171".to_owned(),
+                "socks5://127.0.0.1:1171".to_owned(),
+                "socks5://127.0.0.1:1171".to_owned(),
+            )
+        );
+        assert_eq!(
+            resolve_launch_proxy_urls(&ag_target, "127.0.0.1", 1171, false),
+            (
+                "socks5://127.0.0.1:1171".to_owned(),
+                "socks5://127.0.0.1:1171".to_owned(),
+                "socks5://127.0.0.1:1171".to_owned(),
+            )
+        );
+
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = EgressProfile {
+            id: "or4".to_owned(),
+            name: "OR4".to_owned(),
+            proxy_host: "127.0.0.1".to_owned(),
+            proxy_port: 1171,
+            expected_ip: "198.51.100.10".to_owned(),
+            require_lulu_isolation: false,
+            lightsail: None,
+            targets: vec![chatgpt_target.clone()],
+        };
+        let (mut cmd, _) = prepare_target_launch(
+            home.path(),
+            &profile,
+            &chatgpt_target,
+            &tmp.path().join("rules.plist"),
+            &tmp.path().join("prefs.plist"),
+            false,
+            false,
+        )
+        .unwrap();
+
+        let envs_before: HashMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_str()?.to_owned(),
+                    v.and_then(|val| val.to_str())?.to_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            envs_before.get("HTTPS_PROXY").map(String::as_str),
+            Some("socks5h://127.0.0.1:1171")
+        );
+        assert_eq!(
+            envs_before.get("ALL_PROXY").map(String::as_str),
+            Some("socks5h://127.0.0.1:1171")
+        );
+
+        apply_launch_proxy_env(&mut cmd, &chatgpt_target, "127.0.0.1", 1171, true);
+        let envs_after: HashMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_str()?.to_owned(),
+                    v.and_then(|val| val.to_str())?.to_owned(),
+                ))
+            })
+            .collect();
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            assert_eq!(
+                envs_after.get(key).map(String::as_str),
+                Some("http://127.0.0.1:1171")
+            );
+        }
+        for key in ["ALL_PROXY", "all_proxy"] {
+            assert_eq!(
+                envs_after.get(key).map(String::as_str),
+                Some("socks5h://127.0.0.1:1171")
+            );
+        }
+
+        let proxy_args: Vec<String> = cmd
+            .get_args()
+            .filter_map(|a| a.to_str().map(str::to_owned))
+            .filter(|a| a.starts_with("--proxy-server="))
+            .collect();
+        assert_eq!(proxy_args, vec!["--proxy-server=socks5://127.0.0.1:1171"]);
     }
 }
