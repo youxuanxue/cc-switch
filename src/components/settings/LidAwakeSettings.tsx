@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Switch } from "@/components/ui/switch";
 import { settingsApi } from "@/lib/api/settings";
 import { isMac } from "@/lib/platform";
+import { toast } from "@/lib/toast";
 import { SettingsBlock, SettingsCard, SettingsRow } from "@/components/settings/SettingsLayout";
 
 export function LidAwakeSettings() {
