@@ -1333,7 +1333,15 @@
       "clashApplied": "Merged {{count}} rules ({{status}})"
     },
     "confirmDesktopRestart": "Confirm before restarting desktop apps",
-    "browsePlaceholderStepcode": "e.g., /home/<your-username>/.stepcode"
+    "browsePlaceholderStepcode": "e.g., /home/<your-username>/.stepcode",
+    "lidAwake": {
+      "title": "Keep Awake When Lid Closed",
+      "label": "Stay awake when lid is closed",
+      "description": "Requires administrator privileges. Persists across restarts. Recommended to disable before leaving your Mac unattended for long periods.",
+      "ariaLabel": "Keep awake when lid closed",
+      "loadError": "Failed to read lid-awake status: {{error}}",
+      "saveError": "Failed to update lid-awake setting: {{error}}"
+    }
   },
   "apps": {
     "claude": "Claude",
