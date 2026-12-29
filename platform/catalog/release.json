@@ -41,9 +41,9 @@
         "path": "catalog/xj-review",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "0c741a6d6431b2a9c509140895f06cad5a03c98efd2925a820317ced1938691e",
+          "digest": "788706e79af387d34e86ee718e2bc194bcb2c55ac857667bc4125e9f623d3822",
           "file_count": 2,
-          "size": 11225
+          "size": 11132
         }
       }
     ],
@@ -51,7 +51,7 @@
     "size": 428,
     "skill_count": 4
   },
-  "digest": "fed51e5b6ffb8b0f0dcf7ad9e517453accdb91230e5f7dc8d3c6ea28592f795d",
+  "digest": "4a5221594e000abc7784f53fff95c7e73a24675ea2c19e5520a09c67ff6d0571",
   "digest_algorithm": "sha256-tree-v1",
   "exclusions": "catalog/exclusions.json",
   "execution_enabled": false,
@@ -60,22 +60,22 @@
     "path": "governance",
     "proof": {
       "algorithm": "sha256-tree-v1",
-      "digest": "6ac30ba8651c833faba7f752c4e1510e53ecc7b135802f73ce6421d7c957bf9c",
-      "file_count": 14,
-      "size": 77627
+      "digest": "9f28cd8ed98852165968a5726f30e8642f2f542932f0782bd4c969adc9ef0e2a",
+      "file_count": 9,
+      "size": 35074
     },
-    "version": "2026-12-29-production.9"
+    "version": "2026-12-29-production.10"
   },
   "infra_source_snapshots": [],
-  "proof_file_count": 39,
+  "proof_file_count": 34,
   "proof_scope": {
     "exclude": [
       "catalog/release.json"
     ],
     "root": "platform"
   },
-  "proof_size": 218033,
+  "proof_size": 172563,
   "provenance": "catalog/provenance.json",
   "schema": "platform-release-envelope-v1",
-  "version": "2026-12-29-production.9"
+  "version": "2026-12-29-production.10"
 }

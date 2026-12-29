@@ -1721,17 +1721,17 @@ mod tests {
     fn verifies_committed_real_platform_content() {
         let root = real_platform();
         let report = verify(&root, &envelope_path(&root)).unwrap();
-        assert_eq!(report.version, "2026-12-29-production.9");
+        assert_eq!(report.version, "2026-12-29-production.10");
         assert_eq!(
             report.digest,
-            "fed51e5b6ffb8b0f0dcf7ad9e517453accdb91230e5f7dc8d3c6ea28592f795d"
+            "4a5221594e000abc7784f53fff95c7e73a24675ea2c19e5520a09c67ff6d0571"
         );
         assert_eq!(report.self_packages, 4);
         assert_eq!(report.git_packages, 0);
         assert_eq!(report.not_offline_verified, 0);
         assert_eq!(report.external_packages_not_read, 0);
         assert_eq!(report.infra_source_snapshots, 0);
-        assert_eq!(report.provenance_files_checked, 33);
+        assert_eq!(report.provenance_files_checked, 28);
         assert!(!report.git_packages_verified);
         assert_eq!(report.license_conclusion, "NOASSERTION");
         assert_eq!(report.distribution_clearance, "not_granted");
@@ -1816,7 +1816,7 @@ mod tests {
     #[test]
     fn deleted_include_and_provenance_resealed_fail_closed() {
         let fixture = RealFixture::new();
-        let destination = "governance/docs/agent-guides/high-risk-development.md";
+        let destination = "governance/scripts/check_workflow_yaml.py";
         fs::remove_file(fixture.root.join(destination)).unwrap();
         let path = fixture.root.join(PROVENANCE_PATH);
         let mut provenance: Provenance = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

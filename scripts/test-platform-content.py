@@ -208,7 +208,7 @@ def main() -> int:
         reject("allowlist-rejected", allowlist, "provenance source not allowlisted")
 
         def deleted_include(root: Path) -> None:
-            destination = "governance/docs/agent-guides/high-risk-development.md"
+            destination = "governance/scripts/check_workflow_yaml.py"
             (root / destination).unlink()
             path = root / "catalog/provenance.json"
             value = json.loads(path.read_text(encoding="utf-8"))
