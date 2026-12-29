@@ -1,16 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use cc_switch_lib::platform::approval::{ApprovalError, GrantBinding, GrantStore};
 use cc_switch_lib::platform::device::DeviceIdentity;
 use cc_switch_lib::platform::governance::{
-    builtin_generator_contract, LegacyGitlink, ProjectLock, PROJECT_LOCK_PATH,
+    builtin_generator_contract, ProjectLock, PROJECT_LOCK_PATH,
 };
-use cc_switch_lib::platform::legacy::{
-    CommandOutput, LegacyCommand, LegacyCommandRunner, RunnerRequest,
-};
+use cc_switch_lib::platform::legacy::LegacyError;
 use cc_switch_lib::platform::machine;
 use cc_switch_lib::platform::profile::{
     CatalogRef, FrozenCatalog, FrozenCatalogSkill, FrozenSource, PortableProfile, SourceKind,
@@ -71,91 +69,27 @@ fn use_home(path: &Path) {
 }
 
 fn make_service(db: &Arc<Database>, home: &Path, _mode: LegacyMode) -> PlatformService {
-    make_production_service(db, home, Arc::new(FixedCommandRunner::new(false, true)))
+    make_production_service(db, home)
 }
 
-fn make_production_service(
-    db: &Arc<Database>,
-    home: &Path,
-    runner: Arc<FixedCommandRunner>,
-) -> PlatformService {
+fn make_production_service(db: &Arc<Database>, home: &Path) -> PlatformService {
     let device_root = home.join("platform-device");
     let device = DeviceIdentity::load_or_create(&device_root).unwrap();
-    PlatformService::new(Arc::clone(db), device_root, device).with_legacy_runner(runner)
+    PlatformService::new(Arc::clone(db), device_root, device)
 }
 
-struct FixedRunnerState {
-    loaded: bool,
-    bootout_stops: bool,
-    calls: Vec<LegacyCommand>,
-}
-
-struct FixedCommandRunner {
-    state: Mutex<FixedRunnerState>,
-}
-
-impl FixedCommandRunner {
-    fn new(loaded: bool, bootout_stops: bool) -> Self {
-        Self {
-            state: Mutex::new(FixedRunnerState {
-                loaded,
-                bootout_stops,
-                calls: Vec::new(),
-            }),
-        }
-    }
-
-    fn calls(&self) -> Vec<LegacyCommand> {
-        self.state.lock().unwrap().calls.clone()
-    }
-
-    fn is_loaded(&self) -> bool {
-        self.state.lock().unwrap().loaded
-    }
-}
-
-impl LegacyCommandRunner for FixedCommandRunner {
-    fn run(
-        &self,
-        request: &RunnerRequest,
-    ) -> Result<CommandOutput, cc_switch_lib::platform::legacy::LegacyError> {
-        assert_eq!(request.timeout(), Duration::from_secs(5));
-        let mut state = self.state.lock().unwrap();
-        state.calls.push(request.command.clone());
-        match request.command {
-            LegacyCommand::LaunchctlPrint if state.loaded => Ok(CommandOutput::success(
-                b"local.dev-rules.sync = {\n state = running\n pid = 4242\n}".to_vec(),
-            )),
-            LegacyCommand::LaunchctlPrint => Ok(CommandOutput::failure(
-                113,
-                b"Could not find service".to_vec(),
-            )),
-            LegacyCommand::LaunchctlBootout => {
-                if state.bootout_stops {
-                    state.loaded = false;
-                }
-                Ok(CommandOutput::success(Vec::new()))
-            }
-            LegacyCommand::ProcessList => Ok(CommandOutput::success(Vec::new())),
-            LegacyCommand::TerminateProcess { .. }
-            | LegacyCommand::TerminateProcessGroup { .. } => Ok(CommandOutput::success(Vec::new())),
-        }
-    }
-}
-
-fn write_launch_agent(home: &Path) {
-    let path = home.join("Library/LaunchAgents/local.dev-rules.sync.plist");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let body = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>Label</key><string>local.dev-rules.sync</string>
-<key>ProgramArguments</key><array><string>/bin/bash</string><string>-lc</string><string>{0}/Codes/dev-rules/sync.sh --pull</string></array>
-<key>EnvironmentVariables</key><dict><key>HOME</key><string>{0}</string><key>DEV_RULES_HOME</key><string>{0}/Codes/dev-rules</string></dict>
-</dict></plist>"#,
-        home.display()
-    );
-    fs::write(path, body).unwrap();
+fn write_cloud_snapshot_settings(home: &Path) {
+    let settings = home.join(".cc-switch/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(
+        settings,
+        serde_json::to_vec(&serde_json::json!({
+            "webdav_sync": {"enabled": true},
+            "s3_sync": {"enabled": true}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 }
 
 fn production_profile(root: &Path) -> PortableProfile {
@@ -446,8 +380,8 @@ fn real_self_profile_a_to_b_and_operation_guards() {
         .pending_operations
         .is_empty());
 
-    // Production adapter behavior is exercised below with a fixed-command mock
-    // runner and real isolated filesystem fixtures; no host command is run.
+    // Production adapter behavior is exercised below with real isolated
+    // filesystem fixtures; no host command is run.
 }
 
 fn write_draft(home: &Path, name: &str, body: &str) {
@@ -744,13 +678,6 @@ fn project_fixture(root: &Path) -> (PathBuf, PathBuf) {
         version: envelope.governance.version,
         digest: envelope.governance.proof.digest,
         generator_contract: builtin_generator_contract(),
-        legacy_gitlink: envelope
-            .governance
-            .legacy_gitlink
-            .map(|revision| LegacyGitlink {
-                path: "vendor/dev-rules".into(),
-                revision,
-            }),
     };
     let lock_path = project.join(PROJECT_LOCK_PATH);
     fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
@@ -1081,71 +1008,32 @@ fn project_apply_uses_real_generator_noop_doctor_and_verified_rollback() {
 }
 
 #[test]
-fn production_launch_agent_quiesces_and_verifies_before_real_service_write() {
+fn production_cloud_snapshot_writers_quiesce_before_real_service_write() {
     let _guard = test_mutex()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     reset_test_fs();
-    let root = ensure_test_home().join("platform-production-launch-agent");
+    let root = ensure_test_home().join("platform-production-cloud-snapshot");
     let profile = production_profile(&root);
     let home = root.join("target");
     use_home(&home);
-    write_launch_agent(&home);
-    let settings = home.join(".cc-switch/settings.json");
-    fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    fs::write(
-        settings,
-        serde_json::to_vec(&serde_json::json!({
-            "webdav_sync": {"enabled": true},
-            "s3_sync": {"enabled": true}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let runner = Arc::new(FixedCommandRunner::new(true, true));
+    write_cloud_snapshot_settings(&home);
     let db = Arc::new(Database::memory().unwrap());
-    let service = make_production_service(&db, &home, Arc::clone(&runner));
+    let service = make_production_service(&db, &home);
     let plan = service.plan(request(&profile)).unwrap();
     let grant = service.approve(&plan).unwrap();
 
     let applied = service.apply(&plan, &grant).unwrap();
     assert_eq!(applied.outcome, ApplyOutcome::Applied);
-    assert!(!runner.is_loaded());
-    let calls = runner.calls();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|command| matches!(command, LegacyCommand::LaunchctlPrint))
-            .count(),
-        3,
-        "pre-consume discovery, journal discovery and post-bootout verification must all use fresh launchctl evidence"
-    );
-    let bootout = calls
-        .iter()
-        .position(|command| matches!(command, LegacyCommand::LaunchctlBootout))
-        .unwrap();
-    let final_print = calls
-        .iter()
-        .rposition(|command| matches!(command, LegacyCommand::LaunchctlPrint))
-        .unwrap();
-    assert!(final_print > bootout);
-    assert!(matches!(calls.last(), Some(LegacyCommand::ProcessList)));
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|command| matches!(command, LegacyCommand::LaunchctlBootout))
-            .count(),
-        1
-    );
     assert!(home.join(".cc-switch/skills-control.json").exists());
     assert!(home.join(".cc-switch/skills/spec-pack/SKILL.md").exists());
     let doctor = service.doctor().unwrap();
     assert!(doctor.legacy_writer_errors.is_empty());
-    assert_eq!(doctor.discovered_legacy_writers.len(), 3);
+    assert_eq!(doctor.discovered_legacy_writers.len(), 2);
 }
 
 #[test]
-fn production_marker_does_not_bypass_a_live_writer_and_failure_does_not_resume_it() {
+fn production_marker_does_not_bypass_a_blocked_writer_and_failure_rolls_back() {
     let _guard = test_mutex()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1153,38 +1041,36 @@ fn production_marker_does_not_bypass_a_live_writer_and_failure_does_not_resume_i
     let root = ensure_test_home().join("platform-production-negative");
     let profile = production_profile(&root);
 
+    // Twin has no reviewed quiesce contract: a marker file must not bypass it,
+    // and the read-only preflight blocks before any grant or journal is used.
     let blocked_home = root.join("blocked");
     use_home(&blocked_home);
-    write_launch_agent(&blocked_home);
+    fs::create_dir_all(blocked_home.join(".twin/skills/twin")).unwrap();
+    fs::write(blocked_home.join("marker"), b"cc-switch").unwrap();
     let blocked_db = Arc::new(Database::memory().unwrap());
     skills_core::open(&blocked_db, &["codex".into()], &[]).unwrap();
     skills_core::install(&blocked_db, &["xj-review".into()]).unwrap();
-    let blocked_runner = Arc::new(FixedCommandRunner::new(true, false));
-    let blocked = make_production_service(&blocked_db, &blocked_home, blocked_runner);
+    let blocked = make_production_service(&blocked_db, &blocked_home);
     let plan = blocked.plan(request(&profile)).unwrap();
     let grant = blocked.approve(&plan).unwrap();
     let before = machine::capture(&blocked_db, &extract_local_plan(&plan)).unwrap();
     assert!(matches!(
         blocked.apply(&plan, &grant),
-        Err(ServiceError::Legacy(
-            cc_switch_lib::platform::legacy::LegacyError::NotStopped
-        ))
+        Err(ServiceError::Legacy(LegacyError::AdapterBlocked(_)))
     ));
     assert_eq!(
         machine::capture(&blocked_db, &extract_local_plan(&plan)).unwrap(),
         before
     );
-    assert_eq!(blocked.doctor().unwrap().pending_operations.len(), 1);
+    assert!(blocked.doctor().unwrap().pending_operations.is_empty());
 
     let rollback_home = root.join("rollback");
     use_home(&rollback_home);
-    write_launch_agent(&rollback_home);
+    write_cloud_snapshot_settings(&rollback_home);
     let rollback_db = Arc::new(Database::memory().unwrap());
     skills_core::open(&rollback_db, &["codex".into()], &[]).unwrap();
     skills_core::install(&rollback_db, &["xj-review".into()]).unwrap();
-    let rollback_runner = Arc::new(FixedCommandRunner::new(true, true));
-    let rollback =
-        make_production_service(&rollback_db, &rollback_home, Arc::clone(&rollback_runner));
+    let rollback = make_production_service(&rollback_db, &rollback_home);
     let plan = rollback.plan(request(&profile)).unwrap();
     let grant = rollback.approve(&plan).unwrap();
     let before = machine::capture(&rollback_db, &extract_local_plan(&plan)).unwrap();
@@ -1200,16 +1086,6 @@ fn production_marker_does_not_bypass_a_live_writer_and_failure_does_not_resume_i
         before
     );
     assert!(rollback.doctor().unwrap().pending_operations.is_empty());
-    assert!(!rollback_runner.is_loaded());
-    assert_eq!(
-        rollback_runner
-            .calls()
-            .iter()
-            .filter(|command| matches!(command, LegacyCommand::LaunchctlBootout))
-            .count(),
-        1,
-        "ordinary recovery must not issue an implicit second stop or any resume"
-    );
 }
 
 #[test]
@@ -1274,10 +1150,9 @@ fn production_failed_manual_recovery_stays_pending_without_resuming_writer() {
     let profile = production_profile(&root);
     let home = root.join("target");
     use_home(&home);
-    write_launch_agent(&home);
-    let runner = Arc::new(FixedCommandRunner::new(true, true));
+    write_cloud_snapshot_settings(&home);
     let db = Arc::new(Database::memory().unwrap());
-    let service = make_production_service(&db, &home, Arc::clone(&runner));
+    let service = make_production_service(&db, &home);
     let plan = service.plan(request(&profile)).unwrap();
     let initial_grant = service.approve(&plan).unwrap();
 
@@ -1364,15 +1239,20 @@ fn production_failed_manual_recovery_stays_pending_without_resuming_writer() {
         pending[0].blocked_reason.as_deref(),
         Some("recovery_handler_failed")
     );
-    assert!(!runner.is_loaded());
+    let evidence: Vec<serde_json::Value> = serde_json::from_slice(
+        &fs::read(
+            device_root
+                .join("operations")
+                .join(&operation_id)
+                .join("legacy-evidence.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        runner
-            .calls()
-            .iter()
-            .filter(|command| matches!(command, LegacyCommand::LaunchctlBootout))
-            .count(),
-        1,
-        "recovery performs one fresh quiesce and has no implicit resume operation"
+        evidence.len(),
+        2,
+        "recovery performs one fresh quiesce of every configured writer"
     );
 }
 
@@ -1387,7 +1267,7 @@ fn production_apply_lock_competition_has_only_one_applied_winner() {
     let home = root.join("target");
     use_home(&home);
     let db = Arc::new(Database::memory().unwrap());
-    let setup = make_production_service(&db, &home, Arc::new(FixedCommandRunner::new(false, true)));
+    let setup = make_production_service(&db, &home);
     let plan = setup.plan(request(&profile)).unwrap();
     let first_grant = setup.approve(&plan).unwrap();
     let second_grant = setup.approve(&plan).unwrap();
@@ -1399,8 +1279,7 @@ fn production_apply_lock_competition_has_only_one_applied_winner() {
         let plan = plan.clone();
         let barrier = Arc::clone(&barrier);
         threads.push(std::thread::spawn(move || {
-            let service =
-                make_production_service(&db, &home, Arc::new(FixedCommandRunner::new(false, true)));
+            let service = make_production_service(&db, &home);
             barrier.wait();
             service.apply(&plan, &grant).unwrap().outcome
         }));

@@ -25,10 +25,7 @@ use super::device::{
     DeviceIdentity,
 };
 use super::governance::{GovernanceError, VerifiedGovernance};
-use super::legacy::{
-    LegacyCommandRunner, LegacyError, LegacyScope, LegacyWriterRegistry, StoppedEvidence,
-    WriterInstance,
-};
+use super::legacy::{LegacyError, LegacyWriterRegistry, StoppedEvidence, WriterInstance};
 use super::machine::{self, MachineError, MachinePrestate};
 use super::operations::{self, OperationDescriptor, RegistryError, PROFILE_RESTORE, PROJECT_APPLY};
 use super::profile::{FrozenCatalog, PortablePlan, PortableProfile, ProfileError, SourceKind};
@@ -87,7 +84,7 @@ pub enum OrchestratedPlanInput {
         release_root: PathBuf,
         expected_release: Option<(String, String)>,
         governance_root: PathBuf,
-        expected_governance: Option<(String, String, String, Option<String>)>,
+        expected_governance: Option<(String, String, String)>,
         project_root: PathBuf,
     },
 }
@@ -305,7 +302,6 @@ pub struct PlatformService {
     device_root: PathBuf,
     device: DeviceIdentity,
     legacy_mode: LegacyMode,
-    legacy_runner: Option<Arc<dyn LegacyCommandRunner>>,
 }
 
 impl PlatformService {
@@ -318,20 +314,11 @@ impl PlatformService {
             device_root,
             device,
             legacy_mode: LegacyMode::Production,
-            legacy_runner: None,
         }
     }
 
     pub fn with_legacy_mode(mut self, mode: LegacyMode) -> Self {
         self.legacy_mode = mode;
-        self
-    }
-
-    /// Inject a fixed-command runner for isolated production-adapter tests.
-    /// Production callers keep the built-in system runner; no arbitrary command
-    /// or shell text can be supplied through this interface.
-    pub fn with_legacy_runner(mut self, runner: Arc<dyn LegacyCommandRunner>) -> Self {
-        self.legacy_runner = Some(runner);
         self
     }
 
@@ -526,12 +513,10 @@ impl PlatformService {
                 }
                 let governance = Self::verify_governance(&project_root, &governance_root)
                     .map_err(|e| OrchestratePlanError::Service(Box::new(e)))?;
-                if let Some((version, digest, contract, gitlink)) = expected_governance {
+                if let Some((version, digest, contract)) = expected_governance {
                     if governance.version() != version
                         || governance.digest() != digest
                         || governance::RELEASE_GENERATOR_CONTRACT != contract
-                        || governance.legacy_gitlink().map(|g| g.revision.as_str())
-                            != gitlink.as_deref()
                     {
                         return Err(OrchestratePlanError::GovernanceRefMismatch);
                     }
@@ -714,8 +699,7 @@ impl PlatformService {
         validate_profile_prestate(&self.db, local_plan, &current)?;
         // Read-only scoped preflight lets unknown or un-quiesceable writers
         // fail before consuming a grant or opening a pending operation.
-        self.legacy_registry()
-            .preflight(LegacyScope::ProfileRestore)?;
+        self.legacy_registry().preflight()?;
 
         let backup_bytes =
             serde_json::to_vec(&current).map_err(|_| ServiceError::InvalidMetadata)?;
@@ -734,10 +718,7 @@ impl PlatformService {
             &backup_bytes,
         )?;
         super::transaction::test_failpoint("journal_staging");
-        let evidence = match self
-            .legacy_registry()
-            .discover_quiesce_verify_for(LegacyScope::ProfileRestore, locks)
-        {
+        let evidence = match self.legacy_registry().discover_quiesce_verify(locks) {
             Ok(writers) => writers.evidence,
             Err(error) => {
                 operation.block("legacy_writer_not_stopped")?;
@@ -803,8 +784,6 @@ impl PlatformService {
         if current_canonical.digest != plan.prestate.digest {
             return Err(ServiceError::PrestateConflict);
         }
-        self.legacy_registry()
-            .preflight(LegacyScope::ProjectApply)?;
         let backup_bytes =
             serde_json::to_vec(&current).map_err(|_| ServiceError::InvalidMetadata)?;
         let consumed = grants.consume(grant, binding, &operation_id)?;
@@ -818,17 +797,6 @@ impl PlatformService {
             "project-prestate.json",
             &backup_bytes,
         )?;
-        let evidence = match self
-            .legacy_registry()
-            .discover_quiesce_verify_for(LegacyScope::ProjectApply, locks)
-        {
-            Ok(writers) => writers.evidence,
-            Err(error) => {
-                operation.block("legacy_writer_not_stopped")?;
-                return Err(ServiceError::Legacy(error));
-            }
-        };
-        self.persist_evidence(&operation, &evidence)?;
         if let Err(error) = project::apply_approved_with_device(
             project_root,
             package_root,
@@ -1033,24 +1001,28 @@ impl PlatformService {
         if self.binding(&service_plan)? != recovery.operation.binding {
             return Err(ServiceError::InvalidMetadata);
         }
-        let legacy_scope = match &service_plan.params {
-            PlanParams::ProfileRestore { .. } => LegacyScope::ProfileRestore,
-            PlanParams::ProjectApply { .. } => LegacyScope::ProjectApply,
-        };
-        // Read-only scoped preflight before consuming the recovery grant.
-        self.legacy_registry().preflight(legacy_scope)?;
+        // Only profile restores touch resources shared with legacy writers;
+        // project applies write inside the project directory alone.
+        let quiesce_writers = matches!(&service_plan.params, PlanParams::ProfileRestore { .. });
+        // Read-only preflight before consuming the recovery grant.
+        if quiesce_writers {
+            self.legacy_registry().preflight()?;
+        }
         let consumed = GrantStore::new(&self.device_root, &self.device)?.consume(
             grant,
             &binding,
             operation_id,
         )?;
-        // Recovery is also a write path. Revalidate every scoped writer after
+        // Recovery is also a write path. Revalidate every relevant writer after
         // consuming the direction-bound grant; failure leaves the original
         // pending journal intact and never resumes an old writer.
-        let evidence = self
-            .legacy_registry()
-            .discover_quiesce_verify_for(legacy_scope, &locks)?
-            .evidence;
+        let evidence = if quiesce_writers {
+            self.legacy_registry()
+                .discover_quiesce_verify(&locks)?
+                .evidence
+        } else {
+            Vec::new()
+        };
         write_private_atomic(
             &self
                 .device_root
@@ -1437,13 +1409,7 @@ impl PlatformService {
 
     fn legacy_registry(&self) -> LegacyWriterRegistry {
         match self.legacy_mode {
-            LegacyMode::Production => match &self.legacy_runner {
-                Some(runner) => LegacyWriterRegistry::production_with_runner(
-                    &self.device_root,
-                    Arc::clone(runner),
-                ),
-                None => LegacyWriterRegistry::production(&self.device_root),
-            },
+            LegacyMode::Production => LegacyWriterRegistry::production(&self.device_root),
             #[cfg(any(test, feature = "test-hooks"))]
             LegacyMode::IsolatedFixture => LegacyWriterRegistry::fixture(&self.device_root),
         }

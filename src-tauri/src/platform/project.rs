@@ -13,15 +13,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::device::{canonical_json, create_private_dir_all, sha256_hex, write_private_atomic};
-use super::governance::{
-    self, GeneratorContract, GovernanceError, GovernanceErrorKind, LegacyGitlink,
-};
+use super::governance::{self, GeneratorContract, GovernanceError, GovernanceErrorKind};
 use super::release::ReleaseEnvelope;
 
 pub const MANAGED_START: &str = "<!-- cc-switch-platform:managed:start -->";
 pub const MANAGED_END: &str = "<!-- cc-switch-platform:managed:end -->";
-const LEGACY_DEV_RULES_START_PREFIX: &str = "<!-- dev-rules:codex BEGIN";
-const LEGACY_DEV_RULES_END: &str = "<!-- dev-rules:codex END -->";
 const GIT_EXCLUDE_START: &str = "# cc-switch-platform:managed:start";
 const GIT_EXCLUDE_END: &str = "# cc-switch-platform:managed:end";
 /// Legacy in-repo state path (no longer written; kept only for regression checks).
@@ -126,7 +122,6 @@ struct ManagedSkill {
 struct Plan {
     report: ProjectReport,
     operations: Vec<Operation>,
-    legacy_gitlink: Option<LegacyGitlink>,
     expected_state: ProjectState,
     state_changed: bool,
 }
@@ -149,8 +144,6 @@ pub(crate) struct ProjectPrestate {
     version: String,
     digest: String,
     generator_contract: GeneratorContract,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    legacy_gitlink: Option<LegacyGitlink>,
     entries: Vec<ProjectEntryPrestate>,
     absent_directories: Vec<String>,
     #[serde(default)]
@@ -195,7 +188,8 @@ impl ProjectPrestate {
             "version": self.version,
             "digest": self.digest,
             "generator_contract": self.generator_contract,
-            "legacy_gitlink": self.legacy_gitlink,
+            // Retired field kept as null so approved-operation digests stay stable.
+            "legacy_gitlink": serde_json::Value::Null,
             "entries": entries,
             "absent_directories": self.absent_directories,
         });
@@ -268,8 +262,7 @@ impl ProjectPrestate {
         Ok(planned.operations.is_empty()
             && planned.report.version == self.version
             && planned.report.digest == self.digest
-            && planned.report.generator_contract == self.generator_contract
-            && planned.legacy_gitlink == self.legacy_gitlink)
+            && planned.report.generator_contract == self.generator_contract)
     }
 
     fn validate_roots(&self) -> Result<(), ProjectError> {
@@ -285,10 +278,6 @@ impl ProjectPrestate {
         if self.version.is_empty()
             || !valid_hex(&self.digest)
             || self.generator_contract != governance::builtin_generator_contract()
-            || self
-                .legacy_gitlink
-                .as_ref()
-                .is_some_and(|g| g.path.is_empty() || g.revision.len() != 40)
         {
             return Err(error(
                 ProjectErrorKind::Identity,
@@ -398,7 +387,6 @@ fn prestate_from_plan(
         version: planned.report.version.clone(),
         digest: planned.report.digest.clone(),
         generator_contract: planned.report.generator_contract.clone(),
-        legacy_gitlink: planned.legacy_gitlink.clone(),
         entries,
         absent_directories,
         device_state_before,
@@ -903,7 +891,6 @@ fn plan_canonical(
     Ok(Plan {
         report: ProjectReport { changed, ..report },
         operations,
-        legacy_gitlink: verified.legacy_gitlink().cloned(),
         expected_state,
         state_changed,
     })
@@ -1203,9 +1190,6 @@ fn replace_managed_block(
             if current.is_empty() {
                 return Ok(block.to_string());
             }
-            if let Some(migrated) = replace_legacy_dev_rules_block(current, block) {
-                return Ok(migrated);
-            }
             let mut result = current.to_string();
             if !result.ends_with('\n') {
                 result.push('\n');
@@ -1270,32 +1254,6 @@ fn replace_managed_block(
             "invalid_agents_marker_order",
         )),
     }
-}
-
-fn replace_legacy_dev_rules_block(current: &str, block: &str) -> Option<String> {
-    let starts: Vec<_> = current
-        .match_indices(LEGACY_DEV_RULES_START_PREFIX)
-        .collect();
-    let ends: Vec<_> = current.match_indices(LEGACY_DEV_RULES_END).collect();
-    if starts.len() != 1 || ends.len() != 1 {
-        return None;
-    }
-    let start = starts[0].0;
-    let end = ends[0].0;
-    if start >= end {
-        return None;
-    }
-    let mut block_end = end + LEGACY_DEV_RULES_END.len();
-    if current[block_end..].starts_with("\r\n") {
-        block_end += 2;
-    } else if current[block_end..].starts_with('\n') {
-        block_end += 1;
-    }
-    let mut result = String::with_capacity(current.len() + block.len());
-    result.push_str(&current[..start]);
-    result.push_str(block);
-    result.push_str(&current[block_end..]);
-    Some(result)
 }
 
 fn resolve_git_common_dir(project_root: &Path) -> Option<PathBuf> {
@@ -2376,9 +2334,7 @@ fn error(kind: ProjectErrorKind, code: &'static str) -> ProjectError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::governance::{
-        builtin_generator_contract, LegacyGitlink, ProjectLock, PROJECT_LOCK_PATH,
-    };
+    use crate::platform::governance::{builtin_generator_contract, ProjectLock, PROJECT_LOCK_PATH};
     use crate::platform::release::ReleaseEnvelope;
 
     fn real_platform() -> PathBuf {
@@ -2449,13 +2405,6 @@ mod tests {
                 version: envelope.governance.version,
                 digest: envelope.governance.proof.digest,
                 generator_contract: builtin_generator_contract(),
-                legacy_gitlink: envelope
-                    .governance
-                    .legacy_gitlink
-                    .map(|revision| LegacyGitlink {
-                        path: "vendor/dev-rules".to_string(),
-                        revision,
-                    }),
             };
             write(
                 &self.project.join(PROJECT_LOCK_PATH),
@@ -2795,12 +2744,6 @@ mod tests {
         let mut changed_identity = approved.clone();
         changed_identity.version.push_str("-swapped");
         assert_ne!(changed_identity.digest().unwrap(), digest);
-        let mut changed_gitlink = approved.clone();
-        changed_gitlink.legacy_gitlink = Some(LegacyGitlink {
-            path: "vendor/dev-rules".to_string(),
-            revision: "f".repeat(40),
-        });
-        assert_ne!(changed_gitlink.digest().unwrap(), digest);
         let mut changed_root = approved;
         changed_root.project_root.push("another-project");
         assert_ne!(changed_root.digest().unwrap(), digest);
@@ -3110,35 +3053,6 @@ mod tests {
         assert!(!fixture.project.join(".cursor/rules").exists());
         assert!(!fixture.project.join(".cursor/skills").exists());
         assert!(snapshot.matches_before(&fixture.project).unwrap());
-    }
-
-    #[test]
-    fn migrates_legacy_dev_rules_codex_block_in_place_without_duplication() {
-        let fixture = Fixture::new();
-        let legacy_agents = "\
-# Project Intro
-
-<!-- dev-rules:codex BEGIN — generated, do not edit by hand -->
-
-本节由 `dev-rules/sync.sh` 经 `scripts/gen_codex_agents.py` 确定性生成。
-
-<!-- dev-rules:codex END -->
-
-## Custom Footer
-Keep this user note.
-";
-        fs::write(fixture.project.join("AGENTS.md"), legacy_agents).unwrap();
-
-        let report = apply(&fixture.project, &fixture.package).unwrap();
-        assert!(report.changed);
-        let updated = fs::read_to_string(fixture.project.join("AGENTS.md")).unwrap();
-        assert!(updated.starts_with("# Project Intro\n\n"));
-        assert!(updated.contains(MANAGED_START));
-        assert!(updated.contains(MANAGED_END));
-        assert!(!updated.contains(LEGACY_DEV_RULES_START_PREFIX));
-        assert!(!updated.contains(LEGACY_DEV_RULES_END));
-        assert!(updated.ends_with("## Custom Footer\nKeep this user note.\n"));
-        check(&fixture.project, &fixture.package).unwrap();
     }
 
     #[cfg(unix)]

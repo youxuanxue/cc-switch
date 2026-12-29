@@ -154,7 +154,7 @@ fn is_help_request(args: &[String]) -> bool {
 fn platform_help_text(subcommand: Option<&str>) -> &'static str {
     match subcommand {
         Some("init-lock") => {
-            "Usage: cc-switch platform init-lock --release <dir> --project <dir> [--legacy-gitlink <path>] [--force] [--json]\n\
+            "Usage: cc-switch platform init-lock --release <dir> --project <dir> [--force] [--json]\n\
              \n\
              Verify the offline release envelope and write .cc-switch/governance.lock.json.\n\
              Refuses to overwrite an existing lock unless --force is passed."
@@ -283,7 +283,6 @@ fn governance_json(report: &VerifiedGovernance) -> Value {
         "version": report.version(),
         "digest": report.digest(),
         "generator_contract": report.generator_contract(),
-        "legacy_gitlink": report.legacy_gitlink(),
     })
 }
 
@@ -304,14 +303,9 @@ fn run_governance(args: &[String]) -> CliResult<Value> {
 }
 
 fn run_init_lock(args: &[String]) -> CliResult<Value> {
-    let options = parse_options(
-        args,
-        &["release", "project", "legacy-gitlink"],
-        &["force", "json"],
-    )?;
+    let options = parse_options(args, &["release", "project"], &["force", "json"])?;
     let release_root = PathBuf::from(options.required("release")?);
     let project_root = PathBuf::from(options.required("project")?);
-    let legacy_path = options.one("legacy-gitlink")?.unwrap_or("dev-rules");
     let force = options.flag("force");
 
     let envelope_path = release_root.join("catalog/release.json");
@@ -325,12 +319,6 @@ fn run_init_lock(args: &[String]) -> CliResult<Value> {
         version: envelope.governance.version,
         digest: envelope.governance.proof.digest,
         generator_contract: super::governance::builtin_generator_contract(),
-        legacy_gitlink: envelope.governance.legacy_gitlink.map(|revision| {
-            super::governance::LegacyGitlink {
-                path: legacy_path.to_owned(),
-                revision,
-            }
-        }),
     };
     let lock_path = project_root.join(super::governance::PROJECT_LOCK_PATH);
     if lock_path.exists() && !force {
@@ -828,9 +816,7 @@ fn service_error(error: ServiceError) -> CliError {
 mod tests {
     use super::*;
     use crate::platform::approval::GrantBinding;
-    use crate::platform::governance::{
-        builtin_generator_contract, LegacyGitlink, ProjectLock, PROJECT_LOCK_PATH,
-    };
+    use crate::platform::governance::{builtin_generator_contract, ProjectLock, PROJECT_LOCK_PATH};
     use crate::platform::machine;
     use crate::platform::profile::{
         CatalogRef, FrozenCatalogSkill, FrozenSource, PortableProfile, SourceKind,
@@ -859,13 +845,6 @@ mod tests {
             version: envelope.governance.version,
             digest: envelope.governance.proof.digest,
             generator_contract: builtin_generator_contract(),
-            legacy_gitlink: envelope
-                .governance
-                .legacy_gitlink
-                .map(|revision| LegacyGitlink {
-                    path: "vendor/dev-rules".to_owned(),
-                    revision,
-                }),
         };
         let path = project.join(PROJECT_LOCK_PATH);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

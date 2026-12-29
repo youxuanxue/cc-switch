@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use cc_switch_lib::platform::approval::Grant;
 use cc_switch_lib::platform::device::DeviceIdentity;
 use cc_switch_lib::platform::governance::{
-    builtin_generator_contract, LegacyGitlink, ProjectLock, PROJECT_LOCK_PATH,
+    builtin_generator_contract, ProjectLock, PROJECT_LOCK_PATH,
 };
 use cc_switch_lib::platform::profile::{PortableProfile, SourceKind};
 use cc_switch_lib::platform::release::ReleaseEnvelope;
@@ -94,30 +94,10 @@ fn release_root() -> PathBuf {
         .join("platform")
 }
 
-use cc_switch_lib::platform::legacy::{
-    CommandOutput, LegacyCommand, LegacyCommandRunner, LegacyError, RunnerRequest,
-};
-
-struct NoopCommandRunner;
-
-impl LegacyCommandRunner for NoopCommandRunner {
-    fn run(&self, request: &RunnerRequest) -> Result<CommandOutput, LegacyError> {
-        match request.command {
-            LegacyCommand::LaunchctlPrint | LegacyCommand::LaunchctlBootout => Ok(
-                CommandOutput::failure(113, b"Could not find service".to_vec()),
-            ),
-            LegacyCommand::ProcessList
-            | LegacyCommand::TerminateProcess { .. }
-            | LegacyCommand::TerminateProcessGroup { .. } => Ok(CommandOutput::success(Vec::new())),
-        }
-    }
-}
-
 fn service(db: &Arc<Database>, home: &Path) -> PlatformService {
     let device_root = home.join("platform-device");
     let device = DeviceIdentity::load_or_create(&device_root).unwrap();
     PlatformService::new(Arc::clone(db), device_root, device)
-        .with_legacy_runner(Arc::new(NoopCommandRunner))
 }
 
 fn use_home(home: &Path) {
@@ -185,13 +165,6 @@ fn project_request(root: &Path) -> PlanRequest {
         version: envelope.governance.version,
         digest: envelope.governance.proof.digest,
         generator_contract: builtin_generator_contract(),
-        legacy_gitlink: envelope
-            .governance
-            .legacy_gitlink
-            .map(|revision| LegacyGitlink {
-                path: "vendor/dev-rules".into(),
-                revision,
-            }),
     };
     let lock_path = project.join(PROJECT_LOCK_PATH);
     fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
