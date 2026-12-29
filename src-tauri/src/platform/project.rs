@@ -641,6 +641,125 @@ pub(crate) fn apply_approved_with_device(
     Ok(plan.report)
 }
 
+/// Adopts an existing untracked governance installation (e.g. from the legacy
+/// one-click apply or a fresh git clone) into device-local state so
+/// `PlatformService` can upgrade it transactionally without falsely flagging
+/// its own prior managed outputs as foreign conflicts.
+pub(crate) fn adopt_existing_governance_if_untracked(
+    device_root: &Path,
+    project_root: &Path,
+    package_root: &Path,
+) -> Result<bool, ProjectError> {
+    let (project_root, package_root) = canonical_roots(project_root, package_root)?;
+    if read_device_state(Some(device_root), &project_root)?.is_some() {
+        return Ok(false);
+    }
+
+    let lock_path = project_root.join(governance::PROJECT_LOCK_PATH);
+    let gov_dir = project_root.join(GOVERNANCE_OUTPUT);
+    let gov_json_path = gov_dir.join("governance.json");
+    let lock_bytes = match read_regular(&lock_path, MAX_RULE_BYTES, "governance_lock_missing") {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind == ProjectErrorKind::Unavailable => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !gov_json_path.is_file() {
+        return Ok(false);
+    }
+    let _ = read_regular(&gov_json_path, MAX_RULE_BYTES, "governance_missing")?;
+    let Ok(existing_lock) = serde_json::from_slice::<governance::ProjectLock>(&lock_bytes) else {
+        return Ok(false);
+    };
+
+    validate_project_root(&project_root)?;
+    validate_output_parent(&project_root, &project_root.join("AGENTS.md"))?;
+    validate_output_parent(
+        &project_root,
+        &project_root.join(RULES_OUTPUT).join("rule.mdc"),
+    )?;
+    validate_output_parent(&project_root, &gov_json_path)?;
+
+    let current_agents = read_current_agents(&project_root)?;
+    let starts: Vec<_> = current_agents.match_indices(MANAGED_START).collect();
+    let ends: Vec<_> = current_agents.match_indices(MANAGED_END).collect();
+    let agents_block_sha256 = match (starts.first(), ends.first()) {
+        (Some(start), Some(end)) if starts.len() == 1 && ends.len() == 1 && start.0 < end.0 => {
+            let block_end = end.0 + MANAGED_END.len();
+            let block_end = if current_agents[block_end..].starts_with("\r\n") {
+                block_end + 2
+            } else if current_agents[block_end..].starts_with('\n') {
+                block_end + 1
+            } else {
+                block_end
+            };
+            sha256(&current_agents.as_bytes()[start.0..block_end])
+        }
+        _ => return Ok(false),
+    };
+
+    let desired_rules = collect_rules(&package_root)?;
+    let mut rules = Vec::new();
+    for rule in &desired_rules {
+        let path = project_root.join(RULES_OUTPUT).join(&rule.managed.path);
+        match read_regular(&path, MAX_RULE_BYTES, "managed_rule_missing") {
+            Ok(bytes) => {
+                let metadata = fs::symlink_metadata(&path)
+                    .map_err(|_| error(ProjectErrorKind::Unavailable, "managed_rule_missing"))?;
+                rules.push(ManagedRule {
+                    path: rule.managed.path.clone(),
+                    sha256: sha256(&bytes),
+                    executable: is_executable(&metadata),
+                });
+            }
+            Err(err) if err.kind == ProjectErrorKind::Unavailable => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let mut support_paths = Vec::new();
+    collect_regular_files(&gov_dir, 0, &mut support_paths)?;
+    support_paths.sort();
+    let mut support = Vec::with_capacity(support_paths.len());
+    for path in support_paths {
+        let relative = path
+            .strip_prefix(&gov_dir)
+            .map_err(|_| error(ProjectErrorKind::Unsafe, "unsafe_managed_path"))?
+            .to_str()
+            .ok_or_else(|| error(ProjectErrorKind::Unsafe, "non_utf8_governance_path"))?
+            .replace('\\', "/");
+        validate_managed_relative(&relative)?;
+        let bytes = read_regular(&path, MAX_RULE_BYTES, "managed_governance_missing")?;
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|_| error(ProjectErrorKind::Unavailable, "managed_governance_missing"))?;
+        support.push(ManagedRule {
+            path: relative,
+            sha256: sha256(&bytes),
+            executable: is_executable(&metadata),
+        });
+    }
+
+    let state = ProjectState {
+        version: existing_lock.version,
+        digest: existing_lock.digest,
+        generator_contract: existing_lock.generator_contract,
+        rules,
+        support,
+        agents_block_sha256,
+        skills: Vec::new(),
+    };
+    validate_state(&state)?;
+    write_device_state(device_root, &project_root, &state)?;
+    Ok(true)
+}
+
+pub(crate) fn remove_device_state_for_project(
+    device_root: &Path,
+    project_root: &Path,
+) -> Result<(), ProjectError> {
+    let project_root = canonical_existing_root(project_root, "project_unavailable")?;
+    remove_device_state(device_root, &project_root)
+}
+
 fn plan_canonical(
     project_root: &Path,
     package_root: &Path,

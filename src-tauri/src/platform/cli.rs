@@ -315,11 +315,7 @@ fn run_init_lock(args: &[String]) -> CliResult<Value> {
         fs::read(&envelope_path).map_err(|_| CliError::blocked("release_envelope_unavailable"))?;
     let envelope: super::release::ReleaseEnvelope = serde_json::from_slice(&envelope_bytes)
         .map_err(|_| CliError::blocked("invalid_release_envelope"))?;
-    let lock = super::governance::ProjectLock {
-        version: envelope.governance.version,
-        digest: envelope.governance.proof.digest,
-        generator_contract: super::governance::builtin_generator_contract(),
-    };
+    let lock = super::governance::ProjectLock::for_release(&envelope);
     let lock_path = project_root.join(super::governance::PROJECT_LOCK_PATH);
     if lock_path.exists() && !force {
         return Err(CliError::blocked("project_lock_already_exists"));
