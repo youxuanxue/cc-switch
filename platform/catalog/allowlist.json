@@ -33,7 +33,7 @@
         "governance/scripts/preflight_common.py"
       ],
       "repository": "cc-switch",
-      "revision": "145de96311d14d27464fe748f29cc8010dc95df0"
+      "revision": "fa55bac3cac2f5154d8ecf61390df55f5ce62d0e"
     }
   ]
 }
