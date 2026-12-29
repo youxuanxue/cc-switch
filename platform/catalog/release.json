@@ -41,17 +41,17 @@
         "path": "catalog/xj-review",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "788706e79af387d34e86ee718e2bc194bcb2c55ac857667bc4125e9f623d3822",
+          "digest": "248725e0087bd6d17966901491ad28f4fd447c7a5242a7946a7be57cfa81db4c",
           "file_count": 2,
-          "size": 11132
+          "size": 9625
         }
       }
     ],
-    "sha256": "61ba8f98d6cfd13d11687cc1f8fb5d21140a5ba558ab3c71906b412012278005",
-    "size": 428,
+    "sha256": "8c9a4a377084041f2248e5f2f4333fe21ab6be825627a121e180e380fcb3263f",
+    "size": 429,
     "skill_count": 4
   },
-  "digest": "4a5221594e000abc7784f53fff95c7e73a24675ea2c19e5520a09c67ff6d0571",
+  "digest": "45a73acd365322aec1a6f0f76db0c30b95257f6f0eddf2555f37c8a9ffdfed06",
   "digest_algorithm": "sha256-tree-v1",
   "exclusions": "catalog/exclusions.json",
   "execution_enabled": false,
@@ -74,7 +74,7 @@
     ],
     "root": "platform"
   },
-  "proof_size": 172563,
+  "proof_size": 171057,
   "provenance": "catalog/provenance.json",
   "schema": "platform-release-envelope-v1",
   "version": "2026-12-29-production.10"

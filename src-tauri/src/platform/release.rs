@@ -1724,7 +1724,7 @@ mod tests {
         assert_eq!(report.version, "2026-12-29-production.10");
         assert_eq!(
             report.digest,
-            "4a5221594e000abc7784f53fff95c7e73a24675ea2c19e5520a09c67ff6d0571"
+            "45a73acd365322aec1a6f0f76db0c30b95257f6f0eddf2555f37c8a9ffdfed06"
         );
         assert_eq!(report.self_packages, 4);
         assert_eq!(report.git_packages, 0);
