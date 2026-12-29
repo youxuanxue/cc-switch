@@ -32,7 +32,7 @@ const RULES_OUTPUT: &str = ".cursor/rules";
 const SKILLS_OUTPUT: &str = ".cursor/skills";
 const GOVERNANCE_OUTPUT: &str = ".cc-switch/governance";
 const AGENTS_SOURCE: &str = "global/CLAUDE.md";
-const SUPPORT_DIRECTORIES: [&str; 3] = ["docs", "scripts", "templates"];
+const SUPPORT_DIRECTORIES: [&str; 2] = ["scripts", "templates"];
 const SUPPORT_FILES: [&str; 1] = ["governance.json"];
 const REQUIRED_SUPPORT_FILES: [&str; 2] = ["governance.json", "templates/preflight.sh"];
 const MAX_AGENTS_BYTES: u64 = 4 * 1024 * 1024;
@@ -1044,8 +1044,7 @@ fn collect_support(payload: &Path) -> Result<Vec<DesiredRule>, ProjectError> {
 }
 
 fn validate_governance_layout(payload: &Path) -> Result<(), ProjectError> {
-    const ROOT_ENTRIES: [&str; 7] = [
-        "docs",
+    const ROOT_ENTRIES: [&str; 6] = [
         "global",
         "governance.json",
         "rules",
@@ -2490,7 +2489,7 @@ mod tests {
         for path in [
             "templates/preflight.sh",
             "scripts/preflight_common.py",
-            "docs/agent-guides/high-risk-development.md",
+            "scripts/check_workflow_yaml.py",
         ] {
             assert_eq!(
                 fs::read(fixture.project.join(GOVERNANCE_OUTPUT).join(path)).unwrap(),
@@ -2757,7 +2756,7 @@ mod tests {
         let fixture = Fixture::with_platform(platform);
         apply(&fixture.project, &fixture.package).unwrap();
         let sentinel = fixture.project.join("package-code-executed");
-        let script = fixture.package.join("scripts/check_approved_docs.py");
+        let script = fixture.package.join("scripts/check_workflow_yaml.py");
         write(
             &script,
             format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()).as_bytes(),

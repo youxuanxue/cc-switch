@@ -41,17 +41,17 @@
         "path": "catalog/xj-review",
         "proof": {
           "algorithm": "sha256-tree-v1",
-          "digest": "0c741a6d6431b2a9c509140895f06cad5a03c98efd2925a820317ced1938691e",
+          "digest": "248725e0087bd6d17966901491ad28f4fd447c7a5242a7946a7be57cfa81db4c",
           "file_count": 2,
-          "size": 11225
+          "size": 9625
         }
       }
     ],
-    "sha256": "61ba8f98d6cfd13d11687cc1f8fb5d21140a5ba558ab3c71906b412012278005",
-    "size": 428,
+    "sha256": "8c9a4a377084041f2248e5f2f4333fe21ab6be825627a121e180e380fcb3263f",
+    "size": 429,
     "skill_count": 4
   },
-  "digest": "fed51e5b6ffb8b0f0dcf7ad9e517453accdb91230e5f7dc8d3c6ea28592f795d",
+  "digest": "45a73acd365322aec1a6f0f76db0c30b95257f6f0eddf2555f37c8a9ffdfed06",
   "digest_algorithm": "sha256-tree-v1",
   "exclusions": "catalog/exclusions.json",
   "execution_enabled": false,
@@ -60,22 +60,22 @@
     "path": "governance",
     "proof": {
       "algorithm": "sha256-tree-v1",
-      "digest": "6ac30ba8651c833faba7f752c4e1510e53ecc7b135802f73ce6421d7c957bf9c",
-      "file_count": 14,
-      "size": 77627
+      "digest": "9f28cd8ed98852165968a5726f30e8642f2f542932f0782bd4c969adc9ef0e2a",
+      "file_count": 9,
+      "size": 35074
     },
-    "version": "2026-12-29-production.9"
+    "version": "2026-12-29-production.10"
   },
   "infra_source_snapshots": [],
-  "proof_file_count": 39,
+  "proof_file_count": 34,
   "proof_scope": {
     "exclude": [
       "catalog/release.json"
     ],
     "root": "platform"
   },
-  "proof_size": 218033,
+  "proof_size": 171057,
   "provenance": "catalog/provenance.json",
   "schema": "platform-release-envelope-v1",
-  "version": "2026-12-29-production.9"
+  "version": "2026-12-29-production.10"
 }

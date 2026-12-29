@@ -19,21 +19,16 @@
         "catalog/spec-pack",
         "catalog/upstream-merge",
         "catalog/xj-review",
-        "governance/docs/agent-guides/high-risk-development.md",
         "governance/global/CLAUDE.md",
         "governance/rules/product-dev.mdc",
         "governance/rules/test-philosophy.mdc",
-        "governance/scripts/check_approved_docs.py",
         "governance/scripts/check_codex_skill_limits.py",
         "governance/scripts/check_deleted_file_refs.py",
-        "governance/scripts/check_existence_only_tests.py",
-        "governance/scripts/check_high_risk_anchor.py",
-        "governance/scripts/check_silent_error_swallow.py",
         "governance/scripts/check_workflow_yaml.py",
         "governance/scripts/preflight_common.py"
       ],
       "repository": "cc-switch",
-      "revision": "fa55bac3cac2f5154d8ecf61390df55f5ce62d0e"
+      "revision": "e000e4954359124872fc6c6e4302a143ce6645ef"
     }
   ]
 }

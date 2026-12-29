@@ -1,7 +1,7 @@
 schema: 1
 skills:
   - name: git-worktree-submodule
-    recommended: true
+    recommended: false
     source:
       kind: self
       path: git-worktree-submodule
