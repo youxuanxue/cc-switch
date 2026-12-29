@@ -1370,18 +1370,24 @@ def selftest(_args: argparse.Namespace) -> None:
         script = Path(__file__).resolve()
         run([sys.executable, str(script), "add", "--repo", str(super_repo), "--path", str(add_wt), "--detach", "--base", "main"])
         create_wt = base / "super-wt-feature-x"
-        run(
-            [
-                sys.executable,
-                str(script),
-                "create",
-                "--repo",
-                str(super_repo),
-                "feature-x",
-                "--base",
-                "main",
-                "--no-open-workspace",
-            ]
+        create_json = json.loads(
+            run(
+                [
+                    sys.executable,
+                    str(script),
+                    "create",
+                    "--repo",
+                    str(super_repo),
+                    "feature-x",
+                    "--base",
+                    "main",
+                    "--json",
+                ]
+            ).stdout
+        )
+        assert_condition(
+            "workspace_open" not in create_json,
+            "create should not open workspace by default",
         )
         create_status = json.loads(run([sys.executable, str(script), "status", "--repo", str(super_repo), "--json"]).stdout)
         create_entry = next(item for item in create_status["worktrees"] if item["path"] == str(create_wt.resolve()))
@@ -1580,7 +1586,7 @@ def build_parser() -> argparse.ArgumentParser:
     create_p.add_argument("--no-session-switch", action="store_true", help="Do not emit mandatory session switch instructions")
     create_p.add_argument("--json", action="store_true", help="Emit session switch payload as JSON")
     create_p.add_argument("--force", action="store_true", help="Replace broken submodule symlinks or dirty layouts")
-    add_workspace_flags(create_p, default_open=True)
+    add_workspace_flags(create_p, default_open=False)
     create_p.set_defaults(
         func=create_worktree,
         command="create",
