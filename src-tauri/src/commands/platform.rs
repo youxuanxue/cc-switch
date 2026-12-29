@@ -1379,6 +1379,20 @@ fn inspect_project_sync(
     })
 }
 
+fn one_click_service_error(error: ServiceError) -> String {
+    match error {
+        ServiceError::Project(err) => err.code.to_owned(),
+        other => service_error(other),
+    }
+}
+
+fn one_click_orchestrate_error(error: OrchestratePlanError) -> String {
+    match error {
+        OrchestratePlanError::Service(err) => one_click_service_error(*err),
+        other => orchestrate_error(other),
+    }
+}
+
 /// One-click project governance apply. Pins the project lock to the bundled
 /// release, then runs the same plan → approve → apply PlatformService path as
 /// the advanced panel (transactional, journaled, fail-closed on foreign files).
@@ -1396,27 +1410,29 @@ fn apply_project_with_bundle(
     let governance_root = platform_root.join(&envelope.governance.path);
     let runtime = runtime(db)?;
 
-    let lock_path = project_root.join(governance::PROJECT_LOCK_PATH);
-    let prev_lock = fs::read(&lock_path).ok();
-    let cc_switch_dir = project_root.join(".cc-switch");
-    let cc_switch_existed = cc_switch_dir.exists();
+    let cc_switch_existed = project_root.join(".cc-switch").exists();
 
     let adopted = crate::platform::project::adopt_existing_governance_if_untracked(
         &runtime.device_root,
         project_root,
         &governance_root,
     )
-    .map_err(|e| service_error(ServiceError::Project(e)))?;
+    .map_err(|e| e.code.to_owned())?;
 
     let lock = governance::ProjectLock::for_release(&envelope);
     let mut lock_bytes =
         serde_json::to_vec_pretty(&lock).map_err(|_| "project_lock_encoding_failed")?;
     lock_bytes.push(b'\n');
-    if prev_lock.as_deref() != Some(lock_bytes.as_slice()) {
-        let parent = lock_path.parent().ok_or("project_lock_write_failed")?;
-        fs::create_dir_all(parent).map_err(|_| "project_lock_write_failed")?;
-        fs::write(&lock_path, &lock_bytes).map_err(|_| "project_lock_write_failed")?;
-    }
+    let prev_lock = crate::platform::project::write_project_lock_safely(project_root, &lock_bytes)
+        .map_err(|e| {
+            if adopted {
+                let _ = crate::platform::project::remove_device_state_for_project(
+                    &runtime.device_root,
+                    project_root,
+                );
+            }
+            e.code.to_owned()
+        })?;
 
     let result: Result<(), String> = (|| {
         let orchestrated = runtime
@@ -1428,30 +1444,24 @@ fn apply_project_with_bundle(
                 expected_governance: None,
                 project_root: project_root.to_path_buf(),
             })
-            .map_err(orchestrate_error)?;
+            .map_err(one_click_orchestrate_error)?;
         let grant = runtime
             .service
             .approve(&orchestrated.plan)
-            .map_err(service_error)?;
+            .map_err(one_click_service_error)?;
         runtime
             .service
             .apply(&orchestrated.plan, &grant)
-            .map_err(service_error)?;
+            .map_err(one_click_service_error)?;
         Ok(())
     })();
 
     if let Err(err) = result {
-        match prev_lock {
-            Some(bytes) => {
-                let _ = fs::write(&lock_path, bytes);
-            }
-            None => {
-                let _ = fs::remove_file(&lock_path);
-                if !cc_switch_existed {
-                    let _ = fs::remove_dir(&cc_switch_dir);
-                }
-            }
-        }
+        crate::platform::project::restore_project_lock_safely(
+            project_root,
+            prev_lock.as_deref(),
+            !cc_switch_existed,
+        );
         if adopted {
             let _ = crate::platform::project::remove_device_state_for_project(
                 &runtime.device_root,
@@ -2128,7 +2138,7 @@ mod tests {
         let lock_before = fs::read(project.join(PROJECT_LOCK_PATH)).unwrap();
         assert_eq!(
             apply_project_with_bundle(&db, &platform, &project).unwrap_err(),
-            "operation_blocked"
+            "managed_rule_modified"
         );
         assert_eq!(
             fs::read(project.join(PROJECT_LOCK_PATH)).unwrap(),
@@ -2240,12 +2250,51 @@ mod tests {
 
         let db = Arc::new(Database::memory().unwrap());
         let err = apply_project_with_bundle(&db, &release_root(), &project).unwrap_err();
-        assert_eq!(err, "operation_blocked");
+        assert_eq!(err, "foreign_rule_output");
         assert_eq!(
             fs::read_to_string(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
             "foreign rule\n"
         );
         assert!(!project.join(PROJECT_LOCK_PATH).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn one_click_project_apply_rejects_symlinked_lock_and_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let _env = EnvVars::new()
+            .set("HOME", &home)
+            .set("USERPROFILE", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+        let db = Arc::new(Database::memory().unwrap());
+        let platform = release_root();
+
+        // Case 1: symlinked .cc-switch parent directory
+        let project1 = temp.path().join("project1");
+        let outside_dir = temp.path().join("outside-dir");
+        fs::create_dir_all(project1.join(".git")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, project1.join(".cc-switch")).unwrap();
+        assert_eq!(
+            apply_project_with_bundle(&db, &platform, &project1).unwrap_err(),
+            "unsafe_output_parent"
+        );
+        assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
+
+        // Case 2: symlinked .cc-switch/governance.lock.json file
+        let project2 = temp.path().join("project2");
+        let outside_file = temp.path().join("outside-lock.json");
+        fs::create_dir_all(project2.join(".git")).unwrap();
+        fs::create_dir_all(project2.join(".cc-switch")).unwrap();
+        fs::write(&outside_file, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&outside_file, project2.join(PROJECT_LOCK_PATH)).unwrap();
+        assert_eq!(
+            apply_project_with_bundle(&db, &platform, &project2).unwrap_err(),
+            "expected_regular_file"
+        );
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
     }
 
     #[test]

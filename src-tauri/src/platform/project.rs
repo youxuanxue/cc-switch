@@ -658,26 +658,29 @@ pub(crate) fn adopt_existing_governance_if_untracked(
     let lock_path = project_root.join(governance::PROJECT_LOCK_PATH);
     let gov_dir = project_root.join(GOVERNANCE_OUTPUT);
     let gov_json_path = gov_dir.join("governance.json");
-    let lock_bytes = match read_regular(&lock_path, MAX_RULE_BYTES, "governance_lock_missing") {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind == ProjectErrorKind::Unavailable => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    if !gov_json_path.is_file() {
-        return Ok(false);
-    }
-    let _ = read_regular(&gov_json_path, MAX_RULE_BYTES, "governance_missing")?;
-    let Ok(existing_lock) = serde_json::from_slice::<governance::ProjectLock>(&lock_bytes) else {
-        return Ok(false);
-    };
 
     validate_project_root(&project_root)?;
+    validate_output_parent(&project_root, &lock_path)?;
+    validate_output_parent(&project_root, &gov_json_path)?;
     validate_output_parent(&project_root, &project_root.join("AGENTS.md"))?;
     validate_output_parent(
         &project_root,
         &project_root.join(RULES_OUTPUT).join("rule.mdc"),
     )?;
-    validate_output_parent(&project_root, &gov_json_path)?;
+
+    let lock_bytes = match read_regular(&lock_path, MAX_RULE_BYTES, "governance_lock_missing") {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind == ProjectErrorKind::Unavailable => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let _ = match read_regular(&gov_json_path, MAX_RULE_BYTES, "governance_missing") {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind == ProjectErrorKind::Unavailable => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let Ok(existing_lock) = serde_json::from_slice::<governance::ProjectLock>(&lock_bytes) else {
+        return Ok(false);
+    };
 
     let current_agents = read_current_agents(&project_root)?;
     let starts: Vec<_> = current_agents.match_indices(MANAGED_START).collect();
@@ -758,6 +761,90 @@ pub(crate) fn remove_device_state_for_project(
 ) -> Result<(), ProjectError> {
     let project_root = canonical_existing_root(project_root, "project_unavailable")?;
     remove_device_state(device_root, &project_root)
+}
+
+pub(crate) fn write_project_lock_safely(
+    project_root: &Path,
+    lock_bytes: &[u8],
+) -> Result<Option<Vec<u8>>, ProjectError> {
+    let canonical = canonical_existing_root(project_root, "project_unavailable")?;
+    let lock_path = canonical.join(governance::PROJECT_LOCK_PATH);
+    validate_output_parent(&canonical, &lock_path)?;
+
+    let prev_lock = match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(error(ProjectErrorKind::Unsafe, "unsafe_lock_file"));
+            }
+            Some(read_regular(
+                &lock_path,
+                MAX_RULE_BYTES,
+                "governance_lock_missing",
+            )?)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            return Err(error(
+                ProjectErrorKind::Unavailable,
+                "governance_lock_missing",
+            ))
+        }
+    };
+
+    if prev_lock.as_deref() != Some(lock_bytes) {
+        let parent = lock_path
+            .parent()
+            .ok_or_else(|| error(ProjectErrorKind::Unsafe, "invalid_output_path"))?;
+        fs::create_dir_all(parent)
+            .map_err(|_| error(ProjectErrorKind::Unavailable, "project_lock_write_failed"))?;
+        validate_output_parent(&canonical, &lock_path)?;
+        match fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(error(ProjectErrorKind::Unsafe, "unsafe_lock_file"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(error(
+                    ProjectErrorKind::Unavailable,
+                    "project_lock_write_failed",
+                ))
+            }
+        }
+        fs::write(&lock_path, lock_bytes)
+            .map_err(|_| error(ProjectErrorKind::Unavailable, "project_lock_write_failed"))?;
+    }
+
+    Ok(prev_lock)
+}
+
+pub(crate) fn restore_project_lock_safely(
+    project_root: &Path,
+    prev_lock: Option<&[u8]>,
+    remove_parent_if_empty: bool,
+) {
+    let Ok(canonical) = canonical_existing_root(project_root, "project_unavailable") else {
+        return;
+    };
+    let lock_path = canonical.join(governance::PROJECT_LOCK_PATH);
+    if validate_output_parent(&canonical, &lock_path).is_err() {
+        return;
+    }
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return,
+        Ok(_) | Err(_) => {}
+    }
+    match prev_lock {
+        Some(bytes) => {
+            let _ = fs::write(&lock_path, bytes);
+        }
+        None => {
+            let _ = fs::remove_file(&lock_path);
+            if remove_parent_if_empty {
+                let _ = fs::remove_dir(canonical.join(".cc-switch"));
+            }
+        }
+    }
 }
 
 fn plan_canonical(
