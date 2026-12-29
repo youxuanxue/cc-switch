@@ -114,7 +114,6 @@ const PLATFORM_COPY_KEYS = [
   "governanceVersion",
   "governanceDigest",
   "generatorContract",
-  "legacyGitlink",
   "projectId",
   "profileId",
   "profileDigest",
@@ -283,7 +282,6 @@ export default function PlatformPanel({
     version: "",
     digest: "",
     generator_contract: "",
-    legacy_gitlink: "",
     path: "",
   });
   const [project, setProject] = useState<PlatformProjectRef>({
@@ -438,13 +436,9 @@ export default function PlatformPanel({
       setResult(null);
       setGrant(null);
       try {
-        const normalizedGovernance: PlatformGovernanceRef = {
-          ...governance,
-          legacy_gitlink: governance.legacy_gitlink?.trim() || undefined,
-        };
         const next = await platformApi.plan({
           release,
-          governance: action === "project_apply" ? normalizedGovernance : null,
+          governance: action === "project_apply" ? governance : null,
           project: action === "project_apply" ? project : null,
           profile: action === "profile_restore" ? profile : null,
           targets: action === "profile_restore" ? selectedTargets : [],
@@ -753,7 +747,6 @@ export default function PlatformPanel({
                       ["version", c.governanceVersion],
                       ["digest", c.governanceDigest],
                       ["generator_contract", c.generatorContract],
-                      ["legacy_gitlink", c.legacyGitlink],
                     ]}
                     emptyLabel={c.noPath}
                     disabled={interactionBlocked}

@@ -9,7 +9,6 @@ export interface PlatformReleaseRef {
 
 export interface PlatformGovernanceRef extends PlatformReleaseRef {
   generator_contract: string;
-  legacy_gitlink?: string | null;
 }
 
 export interface PlatformProjectRef {

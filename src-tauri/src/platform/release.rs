@@ -302,8 +302,6 @@ pub struct GovernanceReference {
     pub path: String,
     pub version: String,
     pub generator_contract: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_gitlink: Option<String>,
     pub proof: PackageProof,
 }
 
@@ -477,8 +475,6 @@ struct GovernanceManifest {
     schema: String,
     version: String,
     generator_contract: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    legacy_gitlink: Option<String>,
     legacy_sync_enabled: bool,
     arbitrary_package_commands: bool,
     generated_preflight: String,
@@ -644,9 +640,6 @@ fn validate_envelope_identity(envelope: &ReleaseEnvelope) -> Result<(), ReleaseE
         ));
     }
     validate_hex(&envelope.catalog.sha256, "invalid_catalog_digest")?;
-    if let Some(gitlink) = &envelope.governance.legacy_gitlink {
-        validate_git_revision(gitlink)?;
-    }
     validate_proof_declaration(&envelope.governance.proof)?;
     for package in &envelope.catalog.self_packages {
         validate_relative(&package.path)?;
@@ -1308,7 +1301,6 @@ fn verify_governance(
     if manifest.schema != "platform-governance-v1"
         || manifest.version != reference.version
         || manifest.generator_contract != reference.generator_contract
-        || manifest.legacy_gitlink != reference.legacy_gitlink
         || manifest.legacy_sync_enabled
         || manifest.arbitrary_package_commands
         || manifest.generated_preflight != "templates/preflight.sh"
@@ -1318,21 +1310,18 @@ fn verify_governance(
             "governance_manifest_mismatch",
         ));
     }
-    let dev_rules: Vec<&str> = sources
+    // The multi-source allowlist mode sources governance from at most one
+    // `dev-rules` revision.
+    if sources
         .keys()
         .filter(|(repository, _)| repository == "dev-rules")
-        .map(|(_, revision)| revision.as_str())
-        .collect();
-    if !dev_rules.is_empty() {
-        if reference.legacy_gitlink.as_deref() != dev_rules.first().copied() || dev_rules.len() != 1
-        {
-            return Err(error(
-                ReleaseErrorKind::Identity,
-                "governance_source_mismatch",
-            ));
-        }
-    } else if let Some(gitlink) = &reference.legacy_gitlink {
-        validate_git_revision(gitlink)?;
+        .count()
+        > 1
+    {
+        return Err(error(
+            ReleaseErrorKind::Identity,
+            "governance_source_mismatch",
+        ));
     }
     Ok(())
 }

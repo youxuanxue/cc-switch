@@ -57,7 +57,6 @@ const refs = {
     version: "3.0.0",
     digest: "governance-a",
     generator_contract: "generator-v1",
-    legacy_gitlink: "gitlink-a",
     path: paths.governance,
   },
   project: {
@@ -176,7 +175,6 @@ function fillIdentities(includeProfile = true) {
         [zh.skills.platform.governanceVersion, "3.0.0"],
         [zh.skills.platform.governanceDigest, "governance-a"],
         [zh.skills.platform.generatorContract, "generator-v1"],
-        [zh.skills.platform.legacyGitlink, "gitlink-a"],
         [zh.skills.platform.projectId, "project-a"],
       ] as const);
   for (const [label, value] of values) {

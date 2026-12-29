@@ -1,13 +1,13 @@
 //! Project-lock verification for real `platform-governance-v1` content.
 //!
 //! The release envelope authenticates the complete governance tree. A sole,
-//! reviewed project lock then binds that tree to version, digest, generator and
-//! the legacy gitlink. Missing/conflicting locks and every identity mismatch fail
-//! closed; no latest-version discovery or package command execution exists here.
+//! reviewed project lock then binds that tree to version, digest and generator.
+//! Missing/conflicting locks and every identity mismatch fail closed; no
+//! latest-version discovery or package command execution exists here.
 
 use std::fmt;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,24 +66,14 @@ pub fn builtin_generator_contract() -> GeneratorContract {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LegacyGitlink {
-    /// Project-local path of the pre-migration writer; never a machine HOME.
-    pub path: String,
-    pub revision: String,
-}
-
 /// Reviewed project trust root. The envelope uses the compact release generator
-/// token and bare gitlink SHA; this lock retains the local path and full contract.
+/// token; this lock retains the full contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectLock {
     pub version: String,
     pub digest: String,
     pub generator_contract: GeneratorContract,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_gitlink: Option<LegacyGitlink>,
 }
 
 /// A governance tree verified through the real release envelope and project lock.
@@ -92,7 +82,6 @@ pub struct VerifiedGovernance {
     version: String,
     digest: String,
     generator_contract: GeneratorContract,
-    legacy_gitlink: Option<LegacyGitlink>,
     payload: PathBuf,
 }
 
@@ -107,10 +96,6 @@ impl VerifiedGovernance {
 
     pub fn generator_contract(&self) -> &GeneratorContract {
         &self.generator_contract
-    }
-
-    pub fn legacy_gitlink(&self) -> Option<&LegacyGitlink> {
-        self.legacy_gitlink.as_ref()
     }
 
     pub(crate) fn payload(&self) -> &Path {
@@ -158,22 +143,10 @@ pub fn verify(
             "generator_contract_mismatch",
         ));
     }
-    if let (Some(lock_gitlink), Some(ref_gitlink)) =
-        (&lock.legacy_gitlink, &reference.legacy_gitlink)
-    {
-        if lock_gitlink.revision != *ref_gitlink {
-            return Err(error(
-                GovernanceErrorKind::Conflict,
-                "legacy_gitlink_mismatch",
-            ));
-        }
-    }
-
     Ok(VerifiedGovernance {
         version: lock.version,
         digest: lock.digest,
         generator_contract: lock.generator_contract,
-        legacy_gitlink: lock.legacy_gitlink,
         payload: package_root.to_path_buf(),
     })
 }
@@ -252,31 +225,6 @@ fn validate_lock(lock: &ProjectLock) -> Result<(), GovernanceError> {
             "generator_contract_mismatch",
         ));
     }
-    if let Some(gitlink) = &lock.legacy_gitlink {
-        if gitlink.path.is_empty()
-            || gitlink.path.len() > 1024
-            || Path::new(&gitlink.path).is_absolute()
-            || gitlink.path.contains(['\\', ':', '\0'])
-            || !Path::new(&gitlink.path)
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-            || gitlink
-                .path
-                .split('/')
-                .any(|part| matches!(part, "" | "." | ".."))
-        {
-            return Err(error(GovernanceErrorKind::Unsafe, "unsafe_legacy_gitlink"));
-        }
-        if gitlink.revision.len() != 40
-            || !gitlink
-                .revision
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || gitlink.revision == "0000000000000000000000000000000000000000"
-        {
-            return Err(error(GovernanceErrorKind::Format, "invalid_legacy_gitlink"));
-        }
-    }
     Ok(())
 }
 
@@ -339,13 +287,6 @@ mod tests {
             version: envelope.governance.version,
             digest: envelope.governance.proof.digest,
             generator_contract: builtin_generator_contract(),
-            legacy_gitlink: envelope
-                .governance
-                .legacy_gitlink
-                .map(|revision| LegacyGitlink {
-                    path: "vendor/dev-rules".to_string(),
-                    revision,
-                }),
         }
     }
 
@@ -408,7 +349,6 @@ mod tests {
         let verified = project.verify(&platform).unwrap();
         assert_eq!(verified.version(), "2026-12-29-production.10");
         assert_eq!(verified.digest(), project.lock.digest);
-        assert!(verified.legacy_gitlink().is_none());
         assert_eq!(verified.payload(), platform.join("governance"));
     }
 
@@ -460,17 +400,6 @@ mod tests {
             project.verify(&platform).unwrap_err().code,
             "generator_contract_mismatch"
         );
-
-        let mut project = ProjectFixture::new(&platform);
-        project.lock.legacy_gitlink = Some(LegacyGitlink {
-            path: "vendor/dev-rules".to_string(),
-            revision: "not-hex".to_string(),
-        });
-        project.save_lock(PROJECT_LOCK_PATH);
-        assert_eq!(
-            project.verify(&platform).unwrap_err().code,
-            "invalid_legacy_gitlink"
-        );
     }
 
     #[test]
@@ -492,22 +421,26 @@ mod tests {
     #[test]
     fn lock_has_no_machine_paths_and_denies_unknown_fields() {
         let platform = real_platform();
-        let mut project = ProjectFixture::new(&platform);
-        project.lock.legacy_gitlink = Some(LegacyGitlink {
-            path: "/Users/example/project".to_string(),
-            revision: "a".repeat(40),
-        });
-        project.save_lock(PROJECT_LOCK_PATH);
-        assert_eq!(
-            project.verify(&platform).unwrap_err().code,
-            "unsafe_legacy_gitlink"
-        );
-
         let project = ProjectFixture::new(&platform);
         let path = project.root.join(PROJECT_LOCK_PATH);
         let mut value: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         value["cache"] = serde_json::json!("/Users/example/.cache");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            project.verify(&platform).unwrap_err().code,
+            "invalid_project_lock"
+        );
+
+        // The retired dev-rules gitlink field is no longer part of the lock.
+        let project = ProjectFixture::new(&platform);
+        let path = project.root.join(PROJECT_LOCK_PATH);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["legacy_gitlink"] = serde_json::json!({
+            "path": "dev-rules",
+            "revision": "a".repeat(40),
+        });
         fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(
             project.verify(&platform).unwrap_err().code,

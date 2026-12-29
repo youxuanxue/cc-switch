@@ -42,8 +42,6 @@ pub struct PlatformGovernanceRef {
     pub version: String,
     pub digest: String,
     pub generator_contract: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_gitlink: Option<String>,
     /// Local `<release>/governance` directory.
     pub path: PathBuf,
 }
@@ -383,7 +381,6 @@ fn governance_ref(path: PathBuf, report: &VerifiedGovernance) -> PlatformGoverna
         version: report.version().to_owned(),
         digest: report.digest().to_owned(),
         generator_contract: governance::RELEASE_GENERATOR_CONTRACT.to_owned(),
-        legacy_gitlink: report.legacy_gitlink().map(|g| g.revision.clone()),
         path,
     }
 }
@@ -575,7 +572,6 @@ pub async fn platform_plan(
                             governance.version.clone(),
                             governance.digest.clone(),
                             governance.generator_contract.clone(),
-                            governance.legacy_gitlink.clone(),
                         )),
                         project_root: project.path.clone(),
                     },
@@ -1194,12 +1190,6 @@ fn is_global_claude_md_synced(platform_root: &Path) -> bool {
         return false;
     };
     let target = crate::config::get_home_dir().join(".claude/CLAUDE.md");
-    let Ok(meta) = target.symlink_metadata() else {
-        return false;
-    };
-    if meta.file_type().is_symlink() {
-        return false;
-    }
     let Ok(actual) = fs::read_to_string(&target) else {
         return false;
     };
@@ -1215,26 +1205,16 @@ fn sync_global_claude_md_from(platform_root: &Path) -> Result<(), String> {
     let claude_dir = crate::config::get_home_dir().join(".claude");
     fs::create_dir_all(&claude_dir).map_err(|e| format!("create ~/.claude: {e}"))?;
     let target = claude_dir.join("CLAUDE.md");
-    let next = if let Ok(meta) = target.symlink_metadata() {
-        if meta.file_type().is_symlink() {
-            // Replace legacy dev-rules symlink cleanly without modifying its old target.
-            fs::remove_file(&target)
-                .map_err(|e| format!("remove legacy CLAUDE.md symlink: {e}"))?;
-            format!("{block}\n")
-        } else if let Ok(existing) = fs::read_to_string(&target) {
+    let next = match fs::read_to_string(&target) {
+        Ok(existing) => {
             if let (Some(s), Some(e)) = (existing.find(START), existing.find(END)) {
                 let after = &existing[e + END.len()..];
                 format!("{}{}{}", &existing[..s], block, after)
-            } else if existing.contains("dev-rules/global/CLAUDE.md") {
-                format!("{block}\n")
             } else {
                 format!("{block}\n\n{existing}")
             }
-        } else {
-            format!("{block}\n")
         }
-    } else {
-        format!("{block}\n")
+        Err(_) => format!("{block}\n"),
     };
     fs::write(&target, next).map_err(|e| format!("write ~/.claude/CLAUDE.md: {e}"))
 }
@@ -1272,7 +1252,6 @@ pub async fn platform_install_bundled_skills(
             .collect();
         let mut to_import = Vec::new();
         let mut to_refresh = Vec::new();
-        let mut names_to_adopt = Vec::new();
         for name in requested {
             let dir = by_name
                 .get(&name)
@@ -1281,26 +1260,9 @@ pub async fn platform_install_bundled_skills(
                 to_refresh.push((name, dir.clone()));
                 continue;
             }
-            names_to_adopt.push(name);
             to_import.push(dir.clone());
         }
-        // Cleanly replace legacy symlinks (from old dev-rules/agent-skills) in active agent
-        // skill directories so bundled platform skills can be projected without conflict.
-        if !names_to_adopt.is_empty() {
-            if let Ok(agents) = crate::skills_core::parse_agents(&current.in_use_agents) {
-                for agent in agents {
-                    if let Ok(root) = agent.projection_root() {
-                        for name in &names_to_adopt {
-                            let target = root.join(name);
-                            if let Ok(meta) = target.symlink_metadata() {
-                                if meta.file_type().is_symlink() {
-                                    let _ = fs::remove_file(&target);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if !to_import.is_empty() {
             crate::skills_core::import_paths(&state.db, &to_import).map_err(|e| e.to_string())?;
         }
         if !to_refresh.is_empty() {
@@ -1431,39 +1393,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-const LEGACY_DEV_RULES_START_PREFIX: &str = "<!-- dev-rules:codex BEGIN";
-const LEGACY_DEV_RULES_END: &str = "<!-- dev-rules:codex END -->";
-const RETIRED_LEGACY_RULES: &[&str] = &["dev-rules-convention.mdc"];
-
-fn strip_legacy_dev_rules_block(content: &str) -> String {
-    let mut text = content.to_owned();
-    while let Some(start) = text.find(LEGACY_DEV_RULES_START_PREFIX) {
-        let Some(end_rel) = text[start..].find(LEGACY_DEV_RULES_END) else {
-            break;
-        };
-        let mut block_end = start + end_rel + LEGACY_DEV_RULES_END.len();
-        if text[block_end..].starts_with("\r\n") {
-            block_end += 2;
-        } else if text[block_end..].starts_with('\n') {
-            block_end += 1;
-        }
-        let before = &text[..start];
-        let after = &text[block_end..];
-        text = if before.trim().is_empty() {
-            after.trim_start_matches(['\r', '\n']).to_owned()
-        } else if after.trim().is_empty() {
-            format!("{}\n", before.trim_end_matches(['\r', '\n']))
-        } else {
-            format!(
-                "{}\n\n{}",
-                before.trim_end_matches(['\r', '\n']),
-                after.trim_start_matches(['\r', '\n'])
-            )
-        };
-    }
-    text
-}
-
 fn ensure_trailing_newline(mut text: String) -> String {
     if !text.ends_with('\n') {
         text.push('\n');
@@ -1477,23 +1406,22 @@ fn upsert_agents_managed_block(project_root: &Path, claude_md: &str) -> Result<(
     let block = format!("{START}\n{}\n{END}", claude_md.trim());
     let agents_path = project_root.join("AGENTS.md");
     let next = if let Ok(existing) = fs::read_to_string(&agents_path) {
-        let cleaned = strip_legacy_dev_rules_block(&existing);
-        if cleaned.trim().is_empty() {
+        if existing.trim().is_empty() {
             format!("{block}\n")
-        } else if let (Some(s), Some(e)) = (cleaned.find(START), cleaned.find(END)) {
+        } else if let (Some(s), Some(e)) = (existing.find(START), existing.find(END)) {
             if s < e {
-                let after = &cleaned[e + END.len()..];
-                ensure_trailing_newline(format!("{}{}{}", &cleaned[..s], block, after))
+                let after = &existing[e + END.len()..];
+                ensure_trailing_newline(format!("{}{}{}", &existing[..s], block, after))
             } else {
                 ensure_trailing_newline(format!(
                     "{block}\n\n{}",
-                    cleaned.trim_start_matches(['\r', '\n'])
+                    existing.trim_start_matches(['\r', '\n'])
                 ))
             }
         } else {
             ensure_trailing_newline(format!(
                 "{block}\n\n{}",
-                cleaned.trim_start_matches(['\r', '\n'])
+                existing.trim_start_matches(['\r', '\n'])
             ))
         }
     } else {
@@ -1512,20 +1440,6 @@ fn sync_cursor_rules(gov_src: &Path, project_root: &Path) -> Result<(), String> 
             if entry.path().is_file() {
                 fs::copy(entry.path(), rules_dst.join(entry.file_name()))
                     .map_err(|e| e.to_string())?;
-            }
-        }
-    }
-    for retired in RETIRED_LEGACY_RULES {
-        let legacy_path = rules_dst.join(retired);
-        match fs::symlink_metadata(&legacy_path) {
-            Ok(_) => fs::remove_file(&legacy_path)
-                .map_err(|e| format!("remove retired rule {}: {e}", legacy_path.display()))?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(format!(
-                    "inspect retired rule {}: {err}",
-                    legacy_path.display()
-                ));
             }
         }
     }
@@ -1561,12 +1475,11 @@ pub async fn platform_apply_project(
         serde_json::from_slice(&envelope_bytes)
             .map_err(|_| "bundled_release_envelope_invalid".to_owned())?;
 
-    // 1. Write .cc-switch/governance.lock.json (clean, no legacy dev-rules gitlink)
+    // 1. Write .cc-switch/governance.lock.json
     let lock = governance::ProjectLock {
         version: envelope.governance.version,
         digest: envelope.governance.proof.digest,
         generator_contract: governance::builtin_generator_contract(),
-        legacy_gitlink: None,
     };
     let cc_switch_dir = project_root.join(".cc-switch");
     fs::create_dir_all(&cc_switch_dir).map_err(|e| format!("create .cc-switch: {e}"))?;
@@ -1600,7 +1513,7 @@ pub async fn platform_apply_project(
         }
     }
 
-    // 3. Sync .cursor/rules/*.mdc and remove retired legacy rules
+    // 3. Sync .cursor/rules/*.mdc
     sync_cursor_rules(&gov_src, &project_root)?;
 
     // 4. Upsert AGENTS.md managed block
@@ -1663,9 +1576,7 @@ fn service_error(error: ServiceError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::governance::{
-        builtin_generator_contract, LegacyGitlink, ProjectLock, PROJECT_LOCK_PATH,
-    };
+    use crate::platform::governance::{builtin_generator_contract, ProjectLock, PROJECT_LOCK_PATH};
     use crate::platform::profile::{
         CatalogRef, FrozenCatalogSkill, FrozenSource, PortableProfile, SourceKind,
     };
@@ -1709,13 +1620,6 @@ mod tests {
             version: envelope.governance.version,
             digest: envelope.governance.proof.digest,
             generator_contract: builtin_generator_contract(),
-            legacy_gitlink: envelope
-                .governance
-                .legacy_gitlink
-                .map(|revision| LegacyGitlink {
-                    path: "vendor/dev-rules".to_owned(),
-                    revision,
-                }),
         };
         let path = project.join(PROJECT_LOCK_PATH);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1751,7 +1655,6 @@ mod tests {
                 "version": governance.version(),
                 "digest": governance.digest(),
                 "generator_contract": governance::RELEASE_GENERATOR_CONTRACT,
-                "legacy_gitlink": governance.legacy_gitlink().map(|g| g.revision.as_str()),
                 "path": governance_path,
             },
             "project": project,
@@ -1830,7 +1733,6 @@ mod tests {
                 version: "1".to_owned(),
                 digest: digest.clone(),
                 generator_contract: "platform-generator-v1".to_owned(),
-                legacy_gitlink: Some("b".repeat(40)),
                 path: PathBuf::from("/offline/release/governance"),
             }),
             project: Some(PlatformProjectRef {
@@ -2212,64 +2114,41 @@ mod tests {
     }
 
     #[test]
-    fn upsert_agents_managed_block_strips_legacy_dev_rules_blocks() {
+    fn upsert_agents_managed_block_replaces_block_in_place_and_keeps_prose() {
         let temp = tempfile::tempdir().unwrap();
         let claude_md = "# Managed Rules\n\nFollow platform governance.\n";
         let expected_managed = format!(
             "<!-- cc-switch-platform:managed:start -->\n{}\n<!-- cc-switch-platform:managed:end -->",
             claude_md.trim()
         );
-        let legacy_block = "<!-- dev-rules:codex BEGIN — generated, do not edit by hand -->\n\nold dev-rules text\n\n<!-- dev-rules:codex END -->";
-
-        // 1. Managed block followed by legacy block (china / yyy-grandma layout)
-        let agents_path = temp.path().join("AGENTS.md");
-        fs::write(
-            &agents_path,
-            format!("{expected_managed}\n\n{legacy_block}\n"),
-        )
-        .unwrap();
-        upsert_agents_managed_block(temp.path(), claude_md).unwrap();
-        assert_eq!(
-            fs::read_to_string(&agents_path).unwrap(),
-            format!("{expected_managed}\n")
-        );
-
-        // 2. Legacy block followed by managed block (zhifu layout)
-        fs::write(
-            &agents_path,
-            format!("{legacy_block}\n\n{expected_managed}\n"),
-        )
-        .unwrap();
-        upsert_agents_managed_block(temp.path(), claude_md).unwrap();
-        assert_eq!(
-            fs::read_to_string(&agents_path).unwrap(),
-            format!("{expected_managed}\n")
-        );
-
-        // 3. Legacy block + project-specific prose + managed block (sub2api layout)
+        let stale_managed =
+            "<!-- cc-switch-platform:managed:start -->\nold\n<!-- cc-switch-platform:managed:end -->";
         let project_prose = "# Project Notes\n\nKeep this section.";
+        let agents_path = temp.path().join("AGENTS.md");
+
+        // Existing managed block is replaced in place; surrounding prose stays.
         fs::write(
             &agents_path,
-            format!("{legacy_block}\n\n{project_prose}\n\n{expected_managed}\n"),
+            format!("{project_prose}\n\n{stale_managed}\n"),
         )
         .unwrap();
         upsert_agents_managed_block(temp.path(), claude_md).unwrap();
-        let updated = fs::read_to_string(&agents_path).unwrap();
-        assert_eq!(updated, format!("{project_prose}\n\n{expected_managed}\n"));
-        assert!(!updated.contains(LEGACY_DEV_RULES_START_PREFIX));
-        assert!(!updated.contains(LEGACY_DEV_RULES_END));
+        assert_eq!(
+            fs::read_to_string(&agents_path).unwrap(),
+            format!("{project_prose}\n\n{expected_managed}\n")
+        );
 
-        // 4. Fresh migration with only legacy dev-rules block
-        fs::write(&agents_path, format!("{legacy_block}\n")).unwrap();
+        // Without a managed block, it is prepended above existing prose.
+        fs::write(&agents_path, format!("{project_prose}\n")).unwrap();
         upsert_agents_managed_block(temp.path(), claude_md).unwrap();
         assert_eq!(
             fs::read_to_string(&agents_path).unwrap(),
-            format!("{expected_managed}\n")
+            format!("{expected_managed}\n\n{project_prose}\n")
         );
     }
 
     #[test]
-    fn sync_cursor_rules_removes_retired_legacy_rule_and_preserves_custom_rules() {
+    fn sync_cursor_rules_copies_governance_rules_and_preserves_custom_rules() {
         let temp = tempfile::tempdir().unwrap();
         let gov_src = temp.path().join("gov");
         let rules_src = gov_src.join("rules");
@@ -2279,16 +2158,10 @@ mod tests {
         let project_root = temp.path().join("project");
         let rules_dst = project_root.join(".cursor/rules");
         fs::create_dir_all(&rules_dst).unwrap();
-        fs::write(
-            rules_dst.join("dev-rules-convention.mdc"),
-            b"legacy convention\n",
-        )
-        .unwrap();
         fs::write(rules_dst.join("custom-project.mdc"), b"custom rule\n").unwrap();
 
         sync_cursor_rules(&gov_src, &project_root).unwrap();
 
-        assert!(!rules_dst.join("dev-rules-convention.mdc").exists());
         assert_eq!(
             fs::read_to_string(rules_dst.join("product-dev.mdc")).unwrap(),
             "product dev rule\n"
