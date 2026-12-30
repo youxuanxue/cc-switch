@@ -322,6 +322,7 @@ struct StoredPlan {
 struct Runtime {
     service: PlatformService,
     device: DeviceIdentity,
+    device_root: PathBuf,
 }
 
 fn runtime(db: &Arc<Database>) -> Result<Runtime, String> {
@@ -329,8 +330,9 @@ fn runtime(db: &Arc<Database>) -> Result<Runtime, String> {
     let device = DeviceIdentity::load_or_create(&device_root)
         .map_err(|_| "device_state_unavailable".to_owned())?;
     Ok(Runtime {
-        service: PlatformService::new(Arc::clone(db), device_root, device.clone()),
+        service: PlatformService::new(Arc::clone(db), device_root.clone(), device.clone()),
         device,
+        device_root,
     })
 }
 
@@ -1320,16 +1322,19 @@ fn read_git_branch(project_root: &Path) -> (bool, Option<String>) {
     (true, branch)
 }
 
+fn bundled_release_envelope(
+    platform_root: &Path,
+) -> Result<crate::platform::release::ReleaseEnvelope, String> {
+    let bytes = fs::read(platform_root.join("catalog/release.json"))
+        .map_err(|_| "bundled_release_envelope_unavailable".to_owned())?;
+    serde_json::from_slice(&bytes).map_err(|_| "bundled_release_envelope_invalid".to_owned())
+}
+
 fn inspect_project_sync(
     platform_root: &Path,
     project_root: &Path,
 ) -> Result<ProjectGovernanceStatus, String> {
-    let envelope_bytes = fs::read(platform_root.join("catalog/release.json"))
-        .map_err(|_| "bundled_release_envelope_unavailable".to_owned())?;
-    let envelope: crate::platform::release::ReleaseEnvelope =
-        serde_json::from_slice(&envelope_bytes)
-            .map_err(|_| "bundled_release_envelope_invalid".to_owned())?;
-    let bundled_version = envelope.governance.version.clone();
+    let bundled_version = bundled_release_envelope(platform_root)?.governance.version;
     let name = project_root
         .file_name()
         .and_then(|s| s.to_str())
@@ -1352,12 +1357,12 @@ fn inspect_project_sync(
         .ok()
         .and_then(|raw| serde_json::from_str::<governance::ProjectLock>(&raw).ok())
         .map(|lock| lock.version);
+    // Same convergence check the PlatformService uses after apply: lock verified
+    // against the bundled governance and every projected output matches.
     let status = if !lock_path.is_file() {
         "not_applied"
-    } else if governance::verify(project_root, &platform_root.join("governance")).is_ok()
-        && project_root
-            .join(".cc-switch/governance/governance.json")
-            .is_file()
+    } else if PlatformService::check_project(project_root, &platform_root.join("governance"))
+        .is_ok()
     {
         "up_to_date"
     } else {
@@ -1374,76 +1379,99 @@ fn inspect_project_sync(
     })
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
-    for entry in fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else if path.is_file() {
-            fs::copy(&path, &target).map_err(|e| format!("copy {}: {e}", target.display()))?;
-            #[cfg(unix)]
-            if let Ok(meta) = fs::metadata(&path) {
-                let _ = fs::set_permissions(&target, meta.permissions());
-            }
-        }
+fn one_click_service_error(error: ServiceError) -> String {
+    match error {
+        ServiceError::Project(err) => err.code.to_owned(),
+        other => service_error(other),
     }
-    Ok(())
 }
 
-fn ensure_trailing_newline(mut text: String) -> String {
-    if !text.ends_with('\n') {
-        text.push('\n');
+fn one_click_orchestrate_error(error: OrchestratePlanError) -> String {
+    match error {
+        OrchestratePlanError::Service(err) => one_click_service_error(*err),
+        other => orchestrate_error(other),
     }
-    text
 }
 
-fn upsert_agents_managed_block(project_root: &Path, claude_md: &str) -> Result<(), String> {
-    const START: &str = "<!-- cc-switch-platform:managed:start -->";
-    const END: &str = "<!-- cc-switch-platform:managed:end -->";
-    let block = format!("{START}\n{}\n{END}", claude_md.trim());
-    let agents_path = project_root.join("AGENTS.md");
-    let next = if let Ok(existing) = fs::read_to_string(&agents_path) {
-        if existing.trim().is_empty() {
-            format!("{block}\n")
-        } else if let (Some(s), Some(e)) = (existing.find(START), existing.find(END)) {
-            if s < e {
-                let after = &existing[e + END.len()..];
-                ensure_trailing_newline(format!("{}{}{}", &existing[..s], block, after))
-            } else {
-                ensure_trailing_newline(format!(
-                    "{block}\n\n{}",
-                    existing.trim_start_matches(['\r', '\n'])
-                ))
-            }
-        } else {
-            ensure_trailing_newline(format!(
-                "{block}\n\n{}",
-                existing.trim_start_matches(['\r', '\n'])
-            ))
-        }
-    } else {
-        format!("{block}\n")
-    };
-    fs::write(&agents_path, next).map_err(|e| format!("write AGENTS.md: {e}"))
-}
-
-fn sync_cursor_rules(gov_src: &Path, project_root: &Path) -> Result<(), String> {
-    let rules_dst = project_root.join(".cursor/rules");
-    let rules_src = gov_src.join("rules");
-    if rules_src.is_dir() {
-        fs::create_dir_all(&rules_dst).map_err(|e| format!("create .cursor/rules: {e}"))?;
-        for entry in fs::read_dir(&rules_src).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if entry.path().is_file() {
-                fs::copy(entry.path(), rules_dst.join(entry.file_name()))
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+/// One-click project governance apply. Pins the project lock to the bundled
+/// release, then runs the same plan → approve → apply PlatformService path as
+/// the advanced panel (transactional, journaled, fail-closed on foreign files).
+fn apply_project_with_bundle(
+    db: &Arc<Database>,
+    platform_root: &Path,
+    project_root: &Path,
+) -> Result<ProjectGovernanceStatus, String> {
+    if !project_root.join(".git").exists() {
+        return Err("所选目录不是 Git 仓库".to_owned());
     }
-    Ok(())
+    PlatformService::verify_release(platform_root, &platform_root.join("catalog/release.json"))
+        .map_err(|e| format!("release_verify_failed: {e}"))?;
+    let envelope = bundled_release_envelope(platform_root)?;
+    let governance_root = platform_root.join(&envelope.governance.path);
+    let runtime = runtime(db)?;
+
+    let cc_switch_existed = project_root.join(".cc-switch").exists();
+
+    let adopted = crate::platform::project::adopt_existing_governance_if_untracked(
+        &runtime.device_root,
+        project_root,
+        &governance_root,
+    )
+    .map_err(|e| e.code.to_owned())?;
+
+    let lock = governance::ProjectLock::for_release(&envelope);
+    let mut lock_bytes =
+        serde_json::to_vec_pretty(&lock).map_err(|_| "project_lock_encoding_failed")?;
+    lock_bytes.push(b'\n');
+    let prev_lock = crate::platform::project::write_project_lock_safely(project_root, &lock_bytes)
+        .map_err(|e| {
+            if adopted {
+                let _ = crate::platform::project::remove_device_state_for_project(
+                    &runtime.device_root,
+                    project_root,
+                );
+            }
+            e.code.to_owned()
+        })?;
+
+    let result: Result<(), String> = (|| {
+        let orchestrated = runtime
+            .service
+            .orchestrate_plan(OrchestratedPlanInput::ProjectApply {
+                release_root: platform_root.to_path_buf(),
+                expected_release: None,
+                governance_root,
+                expected_governance: None,
+                project_root: project_root.to_path_buf(),
+            })
+            .map_err(one_click_orchestrate_error)?;
+        let grant = runtime
+            .service
+            .approve(&orchestrated.plan)
+            .map_err(one_click_service_error)?;
+        runtime
+            .service
+            .apply(&orchestrated.plan, &grant)
+            .map_err(one_click_service_error)?;
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        crate::platform::project::restore_project_lock_safely(
+            project_root,
+            prev_lock.as_deref(),
+            !cc_switch_existed,
+        );
+        if adopted {
+            let _ = crate::platform::project::remove_device_state_for_project(
+                &runtime.device_root,
+                project_root,
+            );
+        }
+        return Err(err);
+    }
+
+    inspect_project_sync(platform_root, project_root)
 }
 
 #[tauri::command]
@@ -1459,73 +1487,15 @@ pub async fn platform_inspect_project(
 #[tauri::command]
 pub async fn platform_apply_project(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     path: String,
 ) -> Result<ProjectGovernanceStatus, String> {
     let platform_root = resolve_bundled_platform_root(&app)?;
     let project_root = PathBuf::from(&path);
-    if !project_root.join(".git").exists() {
-        return Err("所选目录不是 Git 仓库".to_owned());
-    }
-    let envelope_path = platform_root.join("catalog/release.json");
-    PlatformService::verify_release(&platform_root, &envelope_path)
-        .map_err(|e| format!("release_verify_failed: {e}"))?;
-    let envelope_bytes =
-        fs::read(&envelope_path).map_err(|_| "bundled_release_envelope_unavailable".to_owned())?;
-    let envelope: crate::platform::release::ReleaseEnvelope =
-        serde_json::from_slice(&envelope_bytes)
-            .map_err(|_| "bundled_release_envelope_invalid".to_owned())?;
-
-    // 1. Write .cc-switch/governance.lock.json
-    let lock = governance::ProjectLock {
-        version: envelope.governance.version,
-        digest: envelope.governance.proof.digest,
-        generator_contract: governance::builtin_generator_contract(),
-    };
-    let cc_switch_dir = project_root.join(".cc-switch");
-    fs::create_dir_all(&cc_switch_dir).map_err(|e| format!("create .cc-switch: {e}"))?;
-    let lock_json =
-        serde_json::to_string_pretty(&lock).map_err(|e| format!("serialize lock: {e}"))?;
-    fs::write(
-        project_root.join(governance::PROJECT_LOCK_PATH),
-        format!("{lock_json}\n"),
-    )
-    .map_err(|e| format!("write governance.lock.json: {e}"))?;
-
-    // 2. Sync .cc-switch/governance/ cleanly (excluding rules/ which go to .cursor/rules/)
-    let gov_src = platform_root.join("governance");
-    let gov_dst = cc_switch_dir.join("governance");
-    if gov_dst.exists() {
-        fs::remove_dir_all(&gov_dst).map_err(|e| format!("clean old governance: {e}"))?;
-    }
-    fs::create_dir_all(&gov_dst).map_err(|e| format!("create governance dir: {e}"))?;
-    for entry in fs::read_dir(&gov_src).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        if name == "rules" {
-            continue;
-        }
-        let src_path = entry.path();
-        let dst_path = gov_dst.join(&name);
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else if src_path.is_file() {
-            fs::copy(&src_path, &dst_path).map_err(|e| e.to_string())?;
-        }
-    }
-
-    // 3. Sync .cursor/rules/*.mdc
-    sync_cursor_rules(&gov_src, &project_root)?;
-
-    // 4. Upsert AGENTS.md managed block
-    if let Ok(claude_md) = fs::read_to_string(gov_src.join("global/CLAUDE.md")) {
-        upsert_agents_managed_block(&project_root, &claude_md)?;
-    }
-
-    // 5. Verify lock against bundled governance package
-    governance::verify(&project_root, &gov_src)
-        .map_err(|e| format!("governance_verify_failed: {e}"))?;
-
-    inspect_project_sync(&platform_root, &project_root)
+    super::run_db_task::<_, String, _>(&state, move |state| {
+        apply_project_with_bundle(&state.db, &platform_root, &project_root)
+    })
+    .await
 }
 
 fn passed(id: &str, summary: &str) -> PlatformCheck {
@@ -2007,6 +1977,7 @@ mod tests {
                     device.clone(),
                 ),
                 device: device.clone(),
+                device_root: device_root.clone(),
             },
             &stored.service_plan,
         )
@@ -2114,61 +2085,225 @@ mod tests {
     }
 
     #[test]
-    fn upsert_agents_managed_block_replaces_block_in_place_and_keeps_prose() {
+    #[serial_test::serial]
+    fn one_click_project_apply_uses_service_and_converges() {
         let temp = tempfile::tempdir().unwrap();
-        let claude_md = "# Managed Rules\n\nFollow platform governance.\n";
-        let expected_managed = format!(
-            "<!-- cc-switch-platform:managed:start -->\n{}\n<!-- cc-switch-platform:managed:end -->",
-            claude_md.trim()
-        );
-        let stale_managed =
-            "<!-- cc-switch-platform:managed:start -->\nold\n<!-- cc-switch-platform:managed:end -->";
-        let project_prose = "# Project Notes\n\nKeep this section.";
-        let agents_path = temp.path().join("AGENTS.md");
+        let home = temp.path().join("home");
+        let _env = EnvVars::new()
+            .set("HOME", &home)
+            .set("USERPROFILE", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+        let project = temp.path().join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(project.join("AGENTS.md"), b"User project text.\n").unwrap();
+        fs::create_dir_all(project.join(".cursor/rules")).unwrap();
+        fs::write(project.join(".cursor/rules/custom.mdc"), b"custom\n").unwrap();
+        let db = Arc::new(Database::memory().unwrap());
+        let platform = release_root();
 
-        // Existing managed block is replaced in place; surrounding prose stays.
-        fs::write(
-            &agents_path,
-            format!("{project_prose}\n\n{stale_managed}\n"),
-        )
-        .unwrap();
-        upsert_agents_managed_block(temp.path(), claude_md).unwrap();
-        assert_eq!(
-            fs::read_to_string(&agents_path).unwrap(),
-            format!("{project_prose}\n\n{expected_managed}\n")
-        );
+        let before = inspect_project_sync(&platform, &project).unwrap();
+        assert_eq!(before.status, "not_applied");
 
-        // Without a managed block, it is prepended above existing prose.
-        fs::write(&agents_path, format!("{project_prose}\n")).unwrap();
-        upsert_agents_managed_block(temp.path(), claude_md).unwrap();
+        let applied = apply_project_with_bundle(&db, &platform, &project).unwrap();
+        assert_eq!(applied.status, "up_to_date");
         assert_eq!(
-            fs::read_to_string(&agents_path).unwrap(),
-            format!("{expected_managed}\n\n{project_prose}\n")
+            applied.installed_version.as_deref(),
+            Some(applied.bundled_version.as_str())
+        );
+        let agents = fs::read_to_string(project.join("AGENTS.md")).unwrap();
+        assert!(agents.contains(crate::platform::project::MANAGED_START));
+        assert!(agents.contains("User project text."));
+        assert_eq!(
+            fs::read(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
+            fs::read(platform.join("governance/rules/product-dev.mdc")).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(project.join(".cursor/rules/custom.mdc")).unwrap(),
+            "custom\n"
+        );
+        assert!(project
+            .join(".cc-switch/governance/templates/preflight.sh")
+            .is_file());
+
+        // Re-applying is a no-op and stays converged.
+        let again = apply_project_with_bundle(&db, &platform, &project).unwrap();
+        assert_eq!(again.status, "up_to_date");
+
+        // Drift in a managed output is reported as outdated and refuses to overwrite silently.
+        fs::write(project.join(".cursor/rules/product-dev.mdc"), b"edited\n").unwrap();
+        assert_eq!(
+            inspect_project_sync(&platform, &project).unwrap().status,
+            "outdated"
+        );
+        let lock_before = fs::read(project.join(PROJECT_LOCK_PATH)).unwrap();
+        assert_eq!(
+            apply_project_with_bundle(&db, &platform, &project).unwrap_err(),
+            "managed_rule_modified"
+        );
+        assert_eq!(
+            fs::read(project.join(PROJECT_LOCK_PATH)).unwrap(),
+            lock_before
         );
     }
 
     #[test]
-    fn sync_cursor_rules_copies_governance_rules_and_preserves_custom_rules() {
+    #[serial_test::serial]
+    fn one_click_project_apply_upgrades_untracked_legacy_one_click_project() {
         let temp = tempfile::tempdir().unwrap();
-        let gov_src = temp.path().join("gov");
-        let rules_src = gov_src.join("rules");
-        fs::create_dir_all(&rules_src).unwrap();
-        fs::write(rules_src.join("product-dev.mdc"), b"product dev rule\n").unwrap();
+        let home = temp.path().join("home");
+        let _env = EnvVars::new()
+            .set("HOME", &home)
+            .set("USERPROFILE", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+        let project = temp.path().join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::create_dir_all(project.join(".cc-switch/governance/global")).unwrap();
+        fs::create_dir_all(project.join(".cc-switch/governance/scripts")).unwrap();
+        fs::create_dir_all(project.join(".cursor/rules")).unwrap();
 
-        let project_root = temp.path().join("project");
-        let rules_dst = project_root.join(".cursor/rules");
-        fs::create_dir_all(&rules_dst).unwrap();
-        fs::write(rules_dst.join("custom-project.mdc"), b"custom rule\n").unwrap();
+        let old_lock = ProjectLock {
+            version: "2026-12-01-old.1".to_owned(),
+            digest: "0".repeat(64),
+            generator_contract: builtin_generator_contract(),
+        };
+        fs::write(
+            project.join(PROJECT_LOCK_PATH),
+            serde_json::to_vec_pretty(&old_lock).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            project.join(".cc-switch/governance/governance.json"),
+            b"{\"version\":\"2026-12-01-old.1\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join(".cc-switch/governance/global/CLAUDE.md"),
+            b"# Old Constitution\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join(".cc-switch/governance/scripts/retired.py"),
+            b"# retired script\n",
+        )
+        .unwrap();
+        fs::write(project.join(".cursor/rules/product-dev.mdc"), b"old rule\n").unwrap();
+        fs::write(project.join(".cursor/rules/custom.mdc"), b"custom rule\n").unwrap();
+        fs::write(
+            project.join("AGENTS.md"),
+            format!(
+                "{}\n# Old Managed\n{}\n\n# Project Notes\nKeep me.\n",
+                crate::platform::project::MANAGED_START,
+                crate::platform::project::MANAGED_END
+            ),
+        )
+        .unwrap();
 
-        sync_cursor_rules(&gov_src, &project_root).unwrap();
-
+        let db = Arc::new(Database::memory().unwrap());
+        let platform = release_root();
         assert_eq!(
-            fs::read_to_string(rules_dst.join("product-dev.mdc")).unwrap(),
-            "product dev rule\n"
+            inspect_project_sync(&platform, &project).unwrap().status,
+            "outdated"
+        );
+
+        let upgraded = apply_project_with_bundle(&db, &platform, &project).unwrap();
+        assert_eq!(upgraded.status, "up_to_date");
+        assert_eq!(
+            upgraded.installed_version.as_deref(),
+            Some(upgraded.bundled_version.as_str())
         );
         assert_eq!(
-            fs::read_to_string(rules_dst.join("custom-project.mdc")).unwrap(),
+            fs::read(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
+            fs::read(platform.join("governance/rules/product-dev.mdc")).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(project.join(".cursor/rules/custom.mdc")).unwrap(),
             "custom rule\n"
+        );
+        assert!(!project
+            .join(".cc-switch/governance/global/CLAUDE.md")
+            .exists());
+        assert!(!project
+            .join(".cc-switch/governance/scripts/retired.py")
+            .exists());
+        let agents = fs::read_to_string(project.join("AGENTS.md")).unwrap();
+        assert!(agents.contains("# Project Notes\nKeep me."));
+        assert!(!agents.contains("# Old Managed"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn one_click_project_apply_rolls_back_lock_on_foreign_conflict() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let _env = EnvVars::new()
+            .set("HOME", &home)
+            .set("USERPROFILE", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+        let project = temp.path().join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::create_dir_all(project.join(".cursor/rules")).unwrap();
+        fs::write(
+            project.join(".cursor/rules/product-dev.mdc"),
+            b"foreign rule\n",
+        )
+        .unwrap();
+
+        let db = Arc::new(Database::memory().unwrap());
+        let err = apply_project_with_bundle(&db, &release_root(), &project).unwrap_err();
+        assert_eq!(err, "foreign_rule_output");
+        assert_eq!(
+            fs::read_to_string(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
+            "foreign rule\n"
+        );
+        assert!(!project.join(PROJECT_LOCK_PATH).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn one_click_project_apply_rejects_symlinked_lock_and_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let _env = EnvVars::new()
+            .set("HOME", &home)
+            .set("USERPROFILE", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+        let db = Arc::new(Database::memory().unwrap());
+        let platform = release_root();
+
+        // Case 1: symlinked .cc-switch parent directory
+        let project1 = temp.path().join("project1");
+        let outside_dir = temp.path().join("outside-dir");
+        fs::create_dir_all(project1.join(".git")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, project1.join(".cc-switch")).unwrap();
+        assert_eq!(
+            apply_project_with_bundle(&db, &platform, &project1).unwrap_err(),
+            "unsafe_output_parent"
+        );
+        assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
+
+        // Case 2: symlinked .cc-switch/governance.lock.json file
+        let project2 = temp.path().join("project2");
+        let outside_file = temp.path().join("outside-lock.json");
+        fs::create_dir_all(project2.join(".git")).unwrap();
+        fs::create_dir_all(project2.join(".cc-switch")).unwrap();
+        fs::write(&outside_file, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&outside_file, project2.join(PROJECT_LOCK_PATH)).unwrap();
+        assert_eq!(
+            apply_project_with_bundle(&db, &platform, &project2).unwrap_err(),
+            "expected_regular_file"
+        );
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn one_click_project_apply_rejects_non_git_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::memory().unwrap());
+        assert_eq!(
+            apply_project_with_bundle(&db, &release_root(), temp.path()).unwrap_err(),
+            "所选目录不是 Git 仓库"
         );
     }
 }

@@ -76,6 +76,17 @@ pub struct ProjectLock {
     pub generator_contract: GeneratorContract,
 }
 
+impl ProjectLock {
+    /// The lock that pins a project to the governance shipped in `envelope`.
+    pub fn for_release(envelope: &release::ReleaseEnvelope) -> Self {
+        Self {
+            version: envelope.governance.version.clone(),
+            digest: envelope.governance.proof.digest.clone(),
+            generator_contract: builtin_generator_contract(),
+        }
+    }
+}
+
 /// A governance tree verified through the real release envelope and project lock.
 #[derive(Debug, Clone)]
 pub struct VerifiedGovernance {
