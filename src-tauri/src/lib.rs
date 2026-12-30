@@ -2100,6 +2100,11 @@ pub fn run() {
             commands::launch_egress_target,
             commands::toggle_egress_lightsail_tunnel,
             commands::apply_clash_overlay,
+            commands::save_browser_split_routing,
+            commands::apply_browser_split_routing,
+            commands::clear_browser_split_routing,
+            commands::launch_chrome_with_split_pac,
+            commands::verify_browser_split_routing,
             commands::classify_stale_registered_wts_worktrees,
             commands::remove_stale_registered_wts_worktrees,
             // Cursor Official auth and session recovery

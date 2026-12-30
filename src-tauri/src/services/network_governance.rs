@@ -2,13 +2,14 @@
 //! fail-closed app launcher, Lightsail SOCKS5 tunnel control, and Clash overlay
 //! merge/reload (replaces `egress-launcher`, `lightsail-socks`, and `clash-overlay`).
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Sequence, Value as YamlValue};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -18,6 +19,11 @@ const STORE_REL_PATH: &str = ".cc-switch/network-governance.json";
 const STORE_VERSION: u32 = 1;
 const LULU_RULES_PLIST_PATH: &str = "/Library/Objective-See/LuLu/rules.plist";
 const LULU_PREFS_PLIST_PATH: &str = "/Library/Objective-See/LuLu/preferences.plist";
+const CHROME_MANAGED_PLIST_PATH: &str = "/Library/Managed Preferences/com.google.Chrome.plist";
+const CHROME_BINARY_PATH: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const CHROME_PROCESS_NAME: &str = "Google Chrome";
+const PAC_DATA_URL_PREFIX: &str = "data:application/x-ns-proxy-autoconfig;base64,";
+const DEFAULT_FALLBACK_PROXY: &str = "PROXY 127.0.0.1:7890; DIRECT";
 const DEFAULT_CLASH_OUTPUT: &str = "shadowsocks_2001286-merged.yaml";
 const DEFAULT_CLASH_SUBSCRIPTION: &str = "shadowsocks_2001286.yaml";
 const DEFAULT_CLASH_FALLBACK: &str = "01856687-ed72-4162-b1a1-44c199a00d05.yaml";
@@ -37,6 +43,8 @@ struct NetworkGovernanceStore {
     profiles: Vec<EgressProfile>,
     #[serde(default)]
     clash_dir: Option<String>,
+    #[serde(default)]
+    browser_split_routing: Option<BrowserSplitRoutingConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -136,11 +144,137 @@ pub struct ClashOverlayStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct BrowserSplitRoutingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub egress_profile_id: String,
+    #[serde(default = "default_egress_pac_directive")]
+    pub egress_pac_directive: String,
+    #[serde(default = "default_fallback_proxy")]
+    pub fallback_proxy: String,
+    #[serde(default = "default_true")]
+    pub bypass_local: bool,
+    #[serde(default = "default_google_split_domains")]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub sync_to_clash_overlay: bool,
+    #[serde(default)]
+    pub clash_policy_group: Option<String>,
+}
+
+impl Default for BrowserSplitRoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            egress_profile_id: String::new(),
+            egress_pac_directive: default_egress_pac_directive(),
+            fallback_proxy: default_fallback_proxy(),
+            bypass_local: true,
+            domains: default_google_split_domains(),
+            sync_to_clash_overlay: false,
+            clash_policy_group: None,
+        }
+    }
+}
+
+fn default_egress_pac_directive() -> String {
+    "PROXY".to_owned()
+}
+
+fn default_fallback_proxy() -> String {
+    DEFAULT_FALLBACK_PROXY.to_owned()
+}
+
+pub fn default_google_split_domains() -> Vec<String> {
+    [
+        "google.com",
+        "googleapis.com",
+        "gstatic.com",
+        "googleusercontent.com",
+        "googlevideo.com",
+        "ggpht.com",
+        "gvt1.com",
+        "gvt2.com",
+        "g.co",
+        "goo.gl",
+        "youtu.be",
+        "youtube.com",
+        "ytimg.com",
+        "gmail.com",
+        "googlemail.com",
+        "recaptcha.net",
+        "withgoogle.com",
+        "deepmind.com",
+        "deepmind.google",
+        "ai.google.dev",
+        "google.dev",
+        "pki.goog",
+        "goog",
+        "google",
+        "chromium.org",
+        "android.com",
+        "firebaseapp.com",
+        "appspot.com",
+        "gcr.io",
+        "pkg.dev",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSplitRoutingStatus {
+    pub config: BrowserSplitRoutingConfig,
+    pub status: String,
+    pub managed_plist_path: String,
+    pub expected_pac_sha256: Option<String>,
+    pub applied_pac_sha256: Option<String>,
+    pub domain_count: usize,
+    pub chrome_running: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSplitRoutingApplyResult {
+    pub status: BrowserSplitRoutingStatus,
+    pub domain_count: usize,
+    pub pac_sha256: String,
+    pub chrome_running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSplitRoutingLaunchResult {
+    pub pid: u32,
+    pub observed_ip: String,
+    pub domain_count: usize,
+    pub pac_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSplitRoutingVerifyResult {
+    pub status: BrowserSplitRoutingStatus,
+    pub egress_ip: Option<String>,
+    pub egress_expected_ip: Option<String>,
+    pub egress_matched: bool,
+    pub fallback_reachable: Option<bool>,
+    pub policy_matches_expected: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct NetworkGovernanceSnapshot {
     pub lulu_installed: bool,
     pub lulu_readable: bool,
     pub profiles: Vec<EgressProfileStatus>,
     pub clash_overlay: ClashOverlayStatus,
+    pub browser_split_routing: BrowserSplitRoutingStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -427,6 +561,7 @@ fn load_store_for_home(home: &Path) -> Result<NetworkGovernanceStore, String> {
         version: STORE_VERSION,
         profiles: seeded,
         clash_dir: None,
+        browser_split_routing: None,
     };
     if !store.profiles.is_empty() {
         save_store_for_home(home, &store)?;
@@ -1349,7 +1484,11 @@ fn append_unique_strings(seq: &mut Sequence, items: &[YamlValue]) {
     }
 }
 
-fn merge_clash_mappings(subscription: &Mapping, overlay: &Mapping) -> Mapping {
+fn merge_clash_mappings(
+    subscription: &Mapping,
+    overlay: &Mapping,
+    extra_prepend_rules: &[String],
+) -> Mapping {
     let mut merged = subscription.clone();
 
     // Keep explicitly managed listener settings in the generated config. This
@@ -1512,16 +1651,27 @@ fn merge_clash_mappings(subscription: &Mapping, overlay: &Mapping) -> Mapping {
             .any(|p| r == p || r.starts_with(&format!("{p},")))
     });
 
-    let prepend_rules: Vec<String> = overlay
+    let mut prepend_rules: Vec<String> = overlay
         .get(yaml_key("rules_prepend"))
         .and_then(|v| v.as_sequence())
         .map(|seq| {
             seq.iter()
                 .filter_map(|v| v.as_str().map(normalize_rule))
+                .filter(|s| !s.is_empty())
                 .collect()
         })
         .unwrap_or_default();
-    let prepend_ids: HashSet<String> = prepend_rules.iter().map(|r| rule_identity(r)).collect();
+    let mut prepend_ids: HashSet<String> = prepend_rules.iter().map(|r| rule_identity(r)).collect();
+    for extra in extra_prepend_rules {
+        let norm = normalize_rule(extra);
+        if norm.is_empty() {
+            continue;
+        }
+        let id = rule_identity(&norm);
+        if prepend_ids.insert(id) {
+            prepend_rules.push(norm);
+        }
+    }
     rules.retain(|r| !prepend_ids.contains(&rule_identity(r)));
 
     let mut rule_ids: HashSet<String> = rules.iter().map(|r| rule_identity(r)).collect();
@@ -1599,7 +1749,10 @@ fn sha256_text(text: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn inspect_clash_overlay_for_dir(clash_dir: &Path) -> ClashOverlayStatus {
+fn inspect_clash_overlay_for_dir(
+    clash_dir: &Path,
+    extra_prepend_rules: &[String],
+) -> ClashOverlayStatus {
     let dir_str = clash_dir.to_string_lossy().into_owned();
     if !clash_dir.exists() {
         return ClashOverlayStatus {
@@ -1700,7 +1853,7 @@ fn inspect_clash_overlay_for_dir(clash_dir: &Path) -> ClashOverlayStatus {
             message: format!("Unsafe output filename in overlay.yaml: {raw_output_name}"),
         };
     };
-    let merged = merge_clash_mappings(&subscription, &overlay);
+    let merged = merge_clash_mappings(&subscription, &overlay, extra_prepend_rules);
     let rule_count = merged
         .get(yaml_key("rules"))
         .and_then(|v| v.as_sequence())
@@ -1784,6 +1937,7 @@ fn resolve_clash_api(merged: &Mapping) -> (String, String) {
 fn apply_clash_overlay_for_dir(
     clash_dir: &Path,
     bootstrap: bool,
+    extra_prepend_rules: &[String],
 ) -> Result<(PathBuf, usize, String, String), String> {
     let overlay_path = clash_dir.join("custom/overlay.yaml");
     if !overlay_path.is_file() {
@@ -1823,7 +1977,7 @@ fn apply_clash_overlay_for_dir(
         .and_then(|v| v.as_str())
         .unwrap_or(DEFAULT_CLASH_OUTPUT);
     let output_name = validate_clash_output_filename(raw_output_name)?;
-    let merged = merge_clash_mappings(&subscription, &overlay);
+    let merged = merge_clash_mappings(&subscription, &overlay, extra_prepend_rules);
     let rule_count = merged
         .get(yaml_key("rules"))
         .and_then(|v| v.as_sequence())
@@ -1850,8 +2004,9 @@ pub async fn apply_clash_overlay(
     let home = resolve_home()?;
     let store = load_store_for_home(&home)?;
     let clash_dir = resolve_clash_dir_for_home(&home, store.clash_dir.as_deref())?;
+    let extra_rules = synthesize_clash_ssot_rules(store.browser_split_routing.as_ref());
     let (out_path, rule_count, controller, secret) =
-        apply_clash_overlay_for_dir(&clash_dir, bootstrap)?;
+        apply_clash_overlay_for_dir(&clash_dir, bootstrap, &extra_rules)?;
 
     if !reload {
         return Ok(ClashOverlayApplyResult {
@@ -1898,6 +2053,874 @@ pub async fn apply_clash_overlay(
 }
 
 // ---------------------------------------------------------------------------
+// Chrome Native Split Routing (PAC) & Managed Policy
+// ---------------------------------------------------------------------------
+
+fn validate_domain_label_host(host: &str) -> Result<String, String> {
+    let normalized = host.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > 253 {
+        return Err(format!(
+            "Invalid domain '{host}': must be 1..=253 characters"
+        ));
+    }
+    if normalized.starts_with('.') || normalized.ends_with('.') || normalized.contains("..") {
+        return Err(format!("Invalid domain '{host}': malformed dots"));
+    }
+    for label in normalized.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!(
+                "Invalid domain '{host}': label length out of range"
+            ));
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return Err(format!(
+                "Invalid domain '{host}': label must start and end with ASCII alphanumeric"
+            ));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return Err(format!(
+                "Invalid domain '{host}': only ASCII [a-z0-9.-] characters are allowed"
+            ));
+        }
+    }
+    Ok(normalized)
+}
+
+fn validate_proxy_host(host: &str) -> Result<String, String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err("Proxy host cannot be empty".to_owned());
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner.parse::<IpAddr>().is_ok() {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(format!("Invalid bracketed IP address: '{host}'"));
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Ok(trimmed.to_owned());
+    }
+    validate_domain_label_host(trimmed)
+}
+
+fn parse_host_port_token(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    let (host_raw, port_raw) = trimmed
+        .rsplit_once(':')
+        .ok_or_else(|| format!("Invalid proxy endpoint '{raw}': expected host:port"))?;
+    let port: u16 = port_raw
+        .parse()
+        .map_err(|_| format!("Invalid proxy port in '{raw}'"))?;
+    if port == 0 {
+        return Err(format!("Proxy port must be non-zero in '{raw}'"));
+    }
+    let host = validate_proxy_host(host_raw)?;
+    Ok((host, port))
+}
+
+fn validate_and_normalize_domains(domains: &[String]) -> Result<Vec<String>, String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in domains {
+        if raw.contains('\n') || raw.contains('\r') {
+            return Err(format!("Invalid domain '{raw}': newlines are not allowed"));
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = validate_domain_label_host(trimmed)?;
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    if out.is_empty() {
+        return Err("At least one valid split-routing domain is required".to_owned());
+    }
+    Ok(out)
+}
+
+fn validate_egress_pac_directive(raw: &str) -> Result<String, String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "PROXY" | "SOCKS5" => Ok(upper),
+        _ => Err(format!(
+            "Invalid egressPacDirective '{raw}': must be PROXY or SOCKS5"
+        )),
+    }
+}
+
+fn validate_and_normalize_fallback_proxy(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("fallbackProxy cannot be empty (use DIRECT for direct fallback)".to_owned());
+    }
+    let mut normalized_parts = Vec::new();
+    for segment in trimmed.split(';') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            return Err(format!(
+                "Invalid fallbackProxy '{raw}': empty segment between semicolons"
+            ));
+        }
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        match tokens.as_slice() {
+            [directive] if directive.eq_ignore_ascii_case("DIRECT") => {
+                normalized_parts.push("DIRECT".to_owned());
+            }
+            [directive, endpoint]
+                if directive.eq_ignore_ascii_case("PROXY")
+                    || directive.eq_ignore_ascii_case("SOCKS5") =>
+            {
+                let (host, port) = parse_host_port_token(endpoint)?;
+                normalized_parts.push(format!("{} {host}:{port}", directive.to_ascii_uppercase()));
+            }
+            _ => {
+                return Err(format!(
+                    "Invalid fallbackProxy token '{seg}': expected DIRECT, PROXY host:port, or SOCKS5 host:port"
+                ));
+            }
+        }
+    }
+    if normalized_parts.is_empty() {
+        return Err("fallbackProxy must contain at least one directive".to_owned());
+    }
+    Ok(normalized_parts.join("; "))
+}
+
+fn extract_fallback_proxy_endpoint(fallback_proxy: &str) -> Option<(String, u16)> {
+    for segment in fallback_proxy.split(';') {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        if let [directive, endpoint] = tokens.as_slice() {
+            if directive.eq_ignore_ascii_case("PROXY") || directive.eq_ignore_ascii_case("SOCKS5") {
+                if let Ok((host, port)) = parse_host_port_token(endpoint) {
+                    let clean_host = host
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(&host)
+                        .to_owned();
+                    return Some((clean_host, port));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn validate_and_normalize_browser_split_config(
+    config: BrowserSplitRoutingConfig,
+    profiles: &[EgressProfile],
+) -> Result<BrowserSplitRoutingConfig, String> {
+    let egress_profile_id = config.egress_profile_id.trim().to_owned();
+    if egress_profile_id.is_empty() {
+        return Err("egressProfileId is required".to_owned());
+    }
+    if !profiles.iter().any(|p| p.id == egress_profile_id) {
+        return Err(format!("Egress profile not found: {egress_profile_id}"));
+    }
+
+    let egress_pac_directive = validate_egress_pac_directive(&config.egress_pac_directive)?;
+    let fallback_proxy = validate_and_normalize_fallback_proxy(&config.fallback_proxy)?;
+    let domains = validate_and_normalize_domains(&config.domains)?;
+
+    let clash_policy_group = config
+        .clash_policy_group
+        .map(|g| g.trim().to_owned())
+        .filter(|g| !g.is_empty());
+
+    if let Some(group) = &clash_policy_group {
+        if group.contains(',') || group.contains('\n') || group.contains('\r') {
+            return Err("clashPolicyGroup cannot contain commas or newlines".to_owned());
+        }
+    }
+    if config.sync_to_clash_overlay && clash_policy_group.is_none() {
+        return Err("clashPolicyGroup is required when syncToClashOverlay is enabled".to_owned());
+    }
+
+    Ok(BrowserSplitRoutingConfig {
+        enabled: config.enabled,
+        egress_profile_id,
+        egress_pac_directive,
+        fallback_proxy,
+        bypass_local: config.bypass_local,
+        domains,
+        sync_to_clash_overlay: config.sync_to_clash_overlay,
+        clash_policy_group,
+    })
+}
+
+fn generate_pac_script(
+    config: &BrowserSplitRoutingConfig,
+    profile: &EgressProfile,
+) -> Result<String, String> {
+    let directive = validate_egress_pac_directive(&config.egress_pac_directive)?;
+    let host = validate_proxy_host(&profile.proxy_host)?;
+    if profile.proxy_port == 0 {
+        return Err("Egress profile proxy_port must be non-zero".to_owned());
+    }
+    let fallback = validate_and_normalize_fallback_proxy(&config.fallback_proxy)?;
+    let domains = validate_and_normalize_domains(&config.domains)?;
+
+    let egress_return = format!("{directive} {host}:{}", profile.proxy_port);
+
+    let mut script = String::new();
+    script.push_str("function FindProxyForURL(url, host) {\n");
+    script.push_str("  var h = (host || \"\").toLowerCase();\n");
+    script.push_str("  if (h.endsWith(\".\")) {\n");
+    script.push_str("    h = h.slice(0, -1);\n");
+    script.push_str("  }\n");
+    if config.bypass_local {
+        script.push_str(
+            "  if (isPlainHostName(h) || h === \"localhost\" || h === \"127.0.0.1\" || h === \"::1\" || h === \"[::1]\" || h.endsWith(\".local\")) {\n",
+        );
+        script.push_str("    return \"DIRECT\";\n");
+        script.push_str("  }\n");
+    }
+    script.push_str("  var domains = [\n");
+    for (idx, d) in domains.iter().enumerate() {
+        let comma = if idx + 1 < domains.len() { "," } else { "" };
+        script.push_str(&format!("    \"{d}\"{comma}\n"));
+    }
+    script.push_str("  ];\n");
+    script.push_str("  for (var i = 0; i < domains.length; i++) {\n");
+    script.push_str("    var d = domains[i];\n");
+    script.push_str("    if (h === d || h.endsWith(\".\" + d)) {\n");
+    script.push_str(&format!("      return \"{egress_return}\";\n"));
+    script.push_str("    }\n");
+    script.push_str("  }\n");
+    script.push_str(&format!("  return \"{fallback}\";\n"));
+    script.push_str("}\n");
+    Ok(script)
+}
+
+fn pac_script_to_data_url(pac_script: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(pac_script.as_bytes());
+    format!("{PAC_DATA_URL_PREFIX}{encoded}")
+}
+
+fn decode_pac_data_url(url: &str) -> Option<String> {
+    let b64 = url.trim().strip_prefix(PAC_DATA_URL_PREFIX)?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn synthesize_clash_ssot_rules(config: Option<&BrowserSplitRoutingConfig>) -> Vec<String> {
+    let Some(cfg) = config else {
+        return Vec::new();
+    };
+    if !cfg.sync_to_clash_overlay {
+        return Vec::new();
+    }
+    let Some(group) = cfg
+        .clash_policy_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty() && !g.contains(',') && !g.contains('\n') && !g.contains('\r'))
+    else {
+        return Vec::new();
+    };
+    let Ok(domains) = validate_and_normalize_domains(&cfg.domains) else {
+        return Vec::new();
+    };
+    domains
+        .into_iter()
+        .map(|d| format!("DOMAIN-SUFFIX,{d},{group}"))
+        .collect()
+}
+
+fn read_managed_chrome_policy(plist_path: &Path) -> Option<(Option<String>, Option<String>)> {
+    if !plist_path.is_file() {
+        return None;
+    }
+    let val = plist::Value::from_file(plist_path).ok()?;
+    let dict = val.as_dictionary()?;
+    let mode = dict
+        .get("ProxyMode")
+        .and_then(|v| v.as_string())
+        .map(str::to_owned);
+    let pac_url = dict
+        .get("ProxyPacUrl")
+        .and_then(|v| v.as_string())
+        .map(str::to_owned);
+    Some((mode, pac_url))
+}
+
+fn build_updated_chrome_plist_bytes(
+    existing_plist_path: &Path,
+    proxy_mode: Option<&str>,
+    proxy_pac_url: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut dict = if existing_plist_path.is_file() {
+        let val = plist::Value::from_file(existing_plist_path).map_err(|e| {
+            format!(
+                "Failed to read existing Chrome managed plist {}: {e}",
+                existing_plist_path.display()
+            )
+        })?;
+        val.as_dictionary().cloned().ok_or_else(|| {
+            format!(
+                "Existing Chrome managed plist {} is not a dictionary",
+                existing_plist_path.display()
+            )
+        })?
+    } else {
+        plist::Dictionary::new()
+    };
+
+    match (proxy_mode, proxy_pac_url) {
+        (Some(mode), Some(url)) => {
+            dict.insert(
+                "ProxyMode".to_owned(),
+                plist::Value::String(mode.to_owned()),
+            );
+            dict.insert(
+                "ProxyPacUrl".to_owned(),
+                plist::Value::String(url.to_owned()),
+            );
+        }
+        _ => {
+            dict.remove("ProxyMode");
+            dict.remove("ProxyPacUrl");
+            if dict.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+
+    let mut buf = Vec::new();
+    plist::Value::Dictionary(dict)
+        .to_writer_xml(&mut buf)
+        .map_err(|e| format!("Failed to serialize Chrome managed plist: {e}"))?;
+    Ok(Some(buf))
+}
+
+#[cfg(target_os = "macos")]
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_double_quote(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+#[cfg(target_os = "macos")]
+fn install_managed_chrome_plist_macos(
+    plist_path: &Path,
+    payload: Option<&[u8]>,
+) -> Result<(), String> {
+    let dst_str = plist_path
+        .to_str()
+        .ok_or_else(|| format!("Invalid managed plist path: {}", plist_path.display()))?;
+    let parent_str = plist_path
+        .parent()
+        .and_then(|p| p.to_str())
+        .ok_or_else(|| format!("Invalid managed plist parent: {}", plist_path.display()))?;
+
+    let _tmpdir;
+    let shell_cmd = if let Some(bytes) = payload {
+        let dir = tempfile::tempdir().map_err(|e| format!("Failed to create tempdir: {e}"))?;
+        let tmp_plist = dir.path().join("com.google.Chrome.plist");
+        fs::write(&tmp_plist, bytes)
+            .map_err(|e| format!("Failed to write temp plist {}: {e}", tmp_plist.display()))?;
+
+        // Validate syntax locally before requesting admin privileges.
+        let lint = Command::new("plutil")
+            .args(["-lint"])
+            .arg(&tmp_plist)
+            .output()
+            .map_err(|e| format!("Failed to execute plutil -lint: {e}"))?;
+        if !lint.status.success() {
+            let err = String::from_utf8_lossy(&lint.stderr);
+            let out = String::from_utf8_lossy(&lint.stdout);
+            return Err(format!(
+                "Generated Chrome plist failed plutil -lint: {} {}",
+                out.trim(),
+                err.trim()
+            ));
+        }
+
+        let tmp_str = tmp_plist
+            .to_str()
+            .ok_or_else(|| "Invalid temp plist path".to_owned())?;
+        let tmp_dst = format!("{dst_str}.cc-switch-tmp");
+        let cmd = format!(
+            "mkdir -p {parent} && plutil -lint {src} && cp {src} {tmp_dst} && chown root:wheel {tmp_dst} && chmod 644 {tmp_dst} && mv -f {tmp_dst} {dst}",
+            parent = shell_single_quote(parent_str),
+            src = shell_single_quote(tmp_str),
+            tmp_dst = shell_single_quote(&tmp_dst),
+            dst = shell_single_quote(dst_str),
+        );
+        _tmpdir = Some(dir);
+        cmd
+    } else {
+        if !plist_path.exists() {
+            return Ok(());
+        }
+        _tmpdir = None;
+        format!("rm -f {}", shell_single_quote(dst_str))
+    };
+
+    let script = format!(
+        "do shell script {} with administrator privileges",
+        applescript_double_quote(&shell_cmd)
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("Failed to execute osascript: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "Administrator authorization failed or was cancelled".to_owned()
+        } else {
+            format!("Failed to update Chrome managed policy: {stderr}")
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_managed_chrome_plist_macos(
+    _plist_path: &Path,
+    _payload: Option<&[u8]>,
+) -> Result<(), String> {
+    Err("Chrome managed policy is only supported on macOS".to_owned())
+}
+
+fn effective_browser_split_config(store: &NetworkGovernanceStore) -> BrowserSplitRoutingConfig {
+    if let Some(cfg) = &store.browser_split_routing {
+        cfg.clone()
+    } else {
+        let mut cfg = BrowserSplitRoutingConfig::default();
+        if let Some(first) = store.profiles.first() {
+            cfg.egress_profile_id = first.id.clone();
+        }
+        cfg
+    }
+}
+
+fn inspect_browser_split_routing_for_paths(
+    store: &NetworkGovernanceStore,
+    plist_path: &Path,
+    is_macos: bool,
+    chrome_running: bool,
+) -> BrowserSplitRoutingStatus {
+    let config = effective_browser_split_config(store);
+    let domain_count = config.domains.len();
+    let managed_plist_path = plist_path.to_string_lossy().into_owned();
+
+    if !is_macos {
+        return BrowserSplitRoutingStatus {
+            config,
+            status: "unsupported_os".to_owned(),
+            managed_plist_path,
+            expected_pac_sha256: None,
+            applied_pac_sha256: None,
+            domain_count,
+            chrome_running: false,
+            message: "Chrome native split routing is only supported on macOS".to_owned(),
+        };
+    }
+
+    let applied_pac_sha256 = read_managed_chrome_policy(plist_path).and_then(|(mode, pac_url)| {
+        if mode.as_deref() != Some("pac_script") {
+            return None;
+        }
+        let url = pac_url?;
+        if let Some(decoded) = decode_pac_data_url(&url) {
+            Some(sha256_text(&decoded))
+        } else {
+            Some(sha256_text(&url))
+        }
+    });
+
+    if !config.enabled {
+        let message = if applied_pac_sha256.is_some() {
+            "Disabled in cc-switch, but a Chrome managed PAC policy is still present".to_owned()
+        } else {
+            "Browser split routing is disabled".to_owned()
+        };
+        return BrowserSplitRoutingStatus {
+            config,
+            status: "disabled".to_owned(),
+            managed_plist_path,
+            expected_pac_sha256: None,
+            applied_pac_sha256,
+            domain_count,
+            chrome_running,
+            message,
+        };
+    }
+
+    let Some(profile) = store
+        .profiles
+        .iter()
+        .find(|p| p.id == config.egress_profile_id)
+    else {
+        return BrowserSplitRoutingStatus {
+            config: config.clone(),
+            status: "profile_missing".to_owned(),
+            managed_plist_path,
+            expected_pac_sha256: None,
+            applied_pac_sha256,
+            domain_count,
+            chrome_running,
+            message: format!("Egress profile '{}' not found", config.egress_profile_id),
+        };
+    };
+
+    let expected_pac_sha256 = match generate_pac_script(&config, profile) {
+        Ok(script) => Some(sha256_text(&script)),
+        Err(err) => {
+            return BrowserSplitRoutingStatus {
+                config,
+                status: "drifted".to_owned(),
+                managed_plist_path,
+                expected_pac_sha256: None,
+                applied_pac_sha256,
+                domain_count,
+                chrome_running,
+                message: format!("Invalid split routing configuration: {err}"),
+            };
+        }
+    };
+
+    let (status, message) = if applied_pac_sha256.is_some()
+        && applied_pac_sha256 == expected_pac_sha256
+    {
+        (
+            "applied",
+            "Chrome managed PAC policy matches expected split routing".to_owned(),
+        )
+    } else if applied_pac_sha256.is_none() {
+        (
+            "drifted",
+            "Chrome managed PAC policy is not applied yet".to_owned(),
+        )
+    } else {
+        (
+            "drifted",
+            "Chrome managed PAC policy differs from current split routing configuration".to_owned(),
+        )
+    };
+
+    BrowserSplitRoutingStatus {
+        config,
+        status: status.to_owned(),
+        managed_plist_path,
+        expected_pac_sha256,
+        applied_pac_sha256,
+        domain_count,
+        chrome_running,
+        message,
+    }
+}
+
+fn save_browser_split_routing_for_paths(
+    home: &Path,
+    plist_path: &Path,
+    config: BrowserSplitRoutingConfig,
+    is_macos: bool,
+    chrome_running: bool,
+) -> Result<BrowserSplitRoutingStatus, String> {
+    let mut store = load_store_for_home(home)?;
+    let normalized = validate_and_normalize_browser_split_config(config, &store.profiles)?;
+    store.browser_split_routing = Some(normalized);
+    save_store_for_home(home, &store)?;
+    Ok(inspect_browser_split_routing_for_paths(
+        &store,
+        plist_path,
+        is_macos,
+        chrome_running,
+    ))
+}
+
+pub fn save_browser_split_routing(
+    config: BrowserSplitRoutingConfig,
+) -> Result<BrowserSplitRoutingStatus, String> {
+    let home = resolve_home()?;
+    let is_macos = std::env::consts::OS == "macos";
+    let chrome_running = is_macos && is_process_running(CHROME_PROCESS_NAME);
+    save_browser_split_routing_for_paths(
+        &home,
+        Path::new(CHROME_MANAGED_PLIST_PATH),
+        config,
+        is_macos,
+        chrome_running,
+    )
+}
+
+fn apply_browser_split_routing_with<F>(
+    home: &Path,
+    plist_path: &Path,
+    is_macos: bool,
+    chrome_running: bool,
+    installer: F,
+) -> Result<BrowserSplitRoutingApplyResult, String>
+where
+    F: FnOnce(&Path, Option<&[u8]>) -> Result<(), String>,
+{
+    if !is_macos {
+        return Err("Chrome managed policy is only supported on macOS".to_owned());
+    }
+    let mut store = load_store_for_home(home)?;
+    let raw_cfg = store
+        .browser_split_routing
+        .clone()
+        .unwrap_or_else(|| effective_browser_split_config(&store));
+    let mut cfg = validate_and_normalize_browser_split_config(raw_cfg, &store.profiles)?;
+    let profile = store
+        .profiles
+        .iter()
+        .find(|p| p.id == cfg.egress_profile_id)
+        .cloned()
+        .ok_or_else(|| format!("Egress profile not found: {}", cfg.egress_profile_id))?;
+
+    let pac_script = generate_pac_script(&cfg, &profile)?;
+    let pac_sha256 = sha256_text(&pac_script);
+    let data_url = pac_script_to_data_url(&pac_script);
+    let domain_count = cfg.domains.len();
+
+    let plist_bytes =
+        build_updated_chrome_plist_bytes(plist_path, Some("pac_script"), Some(&data_url))?;
+    installer(plist_path, plist_bytes.as_deref())?;
+
+    cfg.enabled = true;
+    store.browser_split_routing = Some(cfg);
+    save_store_for_home(home, &store)?;
+
+    let status = inspect_browser_split_routing_for_paths(&store, plist_path, true, chrome_running);
+    Ok(BrowserSplitRoutingApplyResult {
+        status,
+        domain_count,
+        pac_sha256,
+        chrome_running,
+    })
+}
+
+pub fn apply_browser_split_routing() -> Result<BrowserSplitRoutingApplyResult, String> {
+    let home = resolve_home()?;
+    let is_macos = std::env::consts::OS == "macos";
+    let chrome_running = is_macos && is_process_running(CHROME_PROCESS_NAME);
+    apply_browser_split_routing_with(
+        &home,
+        Path::new(CHROME_MANAGED_PLIST_PATH),
+        is_macos,
+        chrome_running,
+        install_managed_chrome_plist_macos,
+    )
+}
+
+fn clear_browser_split_routing_with<F>(
+    home: &Path,
+    plist_path: &Path,
+    is_macos: bool,
+    chrome_running: bool,
+    installer: F,
+) -> Result<BrowserSplitRoutingStatus, String>
+where
+    F: FnOnce(&Path, Option<&[u8]>) -> Result<(), String>,
+{
+    if !is_macos {
+        return Err("Chrome managed policy is only supported on macOS".to_owned());
+    }
+    let mut store = load_store_for_home(home)?;
+    if plist_path.is_file() {
+        let plist_bytes = build_updated_chrome_plist_bytes(plist_path, None, None)?;
+        installer(plist_path, plist_bytes.as_deref())?;
+    }
+    if let Some(cfg) = store.browser_split_routing.as_mut() {
+        cfg.enabled = false;
+        save_store_for_home(home, &store)?;
+    }
+    Ok(inspect_browser_split_routing_for_paths(
+        &store,
+        plist_path,
+        true,
+        chrome_running,
+    ))
+}
+
+pub fn clear_browser_split_routing() -> Result<BrowserSplitRoutingStatus, String> {
+    let home = resolve_home()?;
+    let is_macos = std::env::consts::OS == "macos";
+    let chrome_running = is_macos && is_process_running(CHROME_PROCESS_NAME);
+    clear_browser_split_routing_with(
+        &home,
+        Path::new(CHROME_MANAGED_PLIST_PATH),
+        is_macos,
+        chrome_running,
+        install_managed_chrome_plist_macos,
+    )
+}
+
+fn prepare_chrome_split_pac_launch(
+    store: &NetworkGovernanceStore,
+    chrome_binary: &Path,
+    is_macos: bool,
+    chrome_running: bool,
+) -> Result<(Command, EgressProfile, usize, String), String> {
+    if !is_macos {
+        return Err("Launching Chrome with split PAC is only supported on macOS".to_owned());
+    }
+    let raw_cfg = store
+        .browser_split_routing
+        .clone()
+        .unwrap_or_else(|| effective_browser_split_config(store));
+    let cfg = validate_and_normalize_browser_split_config(raw_cfg, &store.profiles)?;
+    let profile = store
+        .profiles
+        .iter()
+        .find(|p| p.id == cfg.egress_profile_id)
+        .cloned()
+        .ok_or_else(|| format!("Egress profile not found: {}", cfg.egress_profile_id))?;
+
+    if chrome_running {
+        return Err(
+            "Google Chrome is already running; quit Chrome first because existing instances ignore --proxy-pac-url"
+                .to_owned(),
+        );
+    }
+    if !chrome_binary.is_file() {
+        return Err(format!(
+            "Google Chrome binary not found at {}",
+            chrome_binary.display()
+        ));
+    }
+
+    let pac_script = generate_pac_script(&cfg, &profile)?;
+    let pac_sha256 = sha256_text(&pac_script);
+    let data_url = pac_script_to_data_url(&pac_script);
+    let domain_count = cfg.domains.len();
+
+    let mut cmd = Command::new(chrome_binary);
+    cmd.arg(format!("--proxy-pac-url={data_url}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    Ok((cmd, profile, domain_count, pac_sha256))
+}
+
+pub async fn launch_chrome_with_split_pac() -> Result<BrowserSplitRoutingLaunchResult, String> {
+    let home = resolve_home()?;
+    let store = load_store_for_home(&home)?;
+    let is_macos = std::env::consts::OS == "macos";
+    let chrome_running = is_macos && is_process_running(CHROME_PROCESS_NAME);
+
+    let (mut cmd, profile, domain_count, pac_sha256) = prepare_chrome_split_pac_launch(
+        &store,
+        Path::new(CHROME_BINARY_PATH),
+        is_macos,
+        chrome_running,
+    )?;
+
+    // Fail-closed: verify egress IP before launching Chrome.
+    let check = verify_egress_ip(&profile).await;
+    if !check.matched {
+        return Err(check.error.unwrap_or_else(|| {
+            "Egress IP verification failed; Chrome launch blocked with no fallback".to_owned()
+        }));
+    }
+    let observed_ip = check.observed_ip.unwrap_or_default();
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch Google Chrome: {e}"))?;
+
+    Ok(BrowserSplitRoutingLaunchResult {
+        pid: child.id(),
+        observed_ip,
+        domain_count,
+        pac_sha256,
+    })
+}
+
+pub async fn verify_browser_split_routing() -> Result<BrowserSplitRoutingVerifyResult, String> {
+    let home = resolve_home()?;
+    let store = load_store_for_home(&home)?;
+    let is_macos = std::env::consts::OS == "macos";
+    let chrome_running = is_macos && is_process_running(CHROME_PROCESS_NAME);
+    let status = inspect_browser_split_routing_for_paths(
+        &store,
+        Path::new(CHROME_MANAGED_PLIST_PATH),
+        is_macos,
+        chrome_running,
+    );
+
+    let profile = store
+        .profiles
+        .iter()
+        .find(|p| p.id == status.config.egress_profile_id)
+        .cloned();
+
+    let (egress_ip, egress_expected_ip, egress_matched, egress_error) = match profile {
+        Some(p) => {
+            let check = verify_egress_ip(&p).await;
+            (
+                check.observed_ip,
+                Some(check.expected_ip),
+                check.matched,
+                check.error,
+            )
+        }
+        None => (
+            None,
+            None,
+            false,
+            Some(format!(
+                "Egress profile '{}' not found",
+                status.config.egress_profile_id
+            )),
+        ),
+    };
+
+    let fallback_reachable = extract_fallback_proxy_endpoint(&status.config.fallback_proxy)
+        .map(|(host, port)| is_port_listening(&host, port));
+
+    let policy_matches_expected = status.expected_pac_sha256.is_some()
+        && status.expected_pac_sha256 == status.applied_pac_sha256;
+
+    let mut notes = Vec::new();
+    if policy_matches_expected {
+        notes.push("Chrome managed PAC matches expected hash".to_owned());
+    } else {
+        notes.push(status.message.clone());
+    }
+    if egress_matched {
+        if let Some(ip) = &egress_ip {
+            notes.push(format!("Egress IP verified ({ip})"));
+        }
+    } else if let Some(err) = egress_error {
+        notes.push(err);
+    }
+    if let Some(reachable) = fallback_reachable {
+        notes.push(if reachable {
+            "Fallback proxy reachable".to_owned()
+        } else {
+            "Fallback proxy port not listening".to_owned()
+        });
+    }
+
+    Ok(BrowserSplitRoutingVerifyResult {
+        status,
+        egress_ip,
+        egress_expected_ip,
+        egress_matched,
+        fallback_reachable,
+        policy_matches_expected,
+        message: notes.join("; "),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Snapshot
 // ---------------------------------------------------------------------------
 
@@ -1907,6 +2930,7 @@ pub fn get_snapshot() -> Result<NetworkGovernanceSnapshot, String> {
         &home,
         Path::new(LULU_RULES_PLIST_PATH),
         Path::new(LULU_PREFS_PLIST_PATH),
+        Path::new(CHROME_MANAGED_PLIST_PATH),
         true,
     )
 }
@@ -1915,9 +2939,20 @@ fn get_snapshot_for_paths(
     home: &Path,
     lulu_plist: &Path,
     lulu_prefs_plist: &Path,
+    chrome_managed_plist: &Path,
     require_ext_process: bool,
 ) -> Result<NetworkGovernanceSnapshot, String> {
     let store = load_store_for_home(home)?;
+    let is_macos = std::env::consts::OS == "macos";
+    let chrome_running = is_macos && require_ext_process && is_process_running(CHROME_PROCESS_NAME);
+    let browser_split_routing = inspect_browser_split_routing_for_paths(
+        &store,
+        chrome_managed_plist,
+        is_macos,
+        chrome_running,
+    );
+    let extra_clash_rules = synthesize_clash_ssot_rules(store.browser_split_routing.as_ref());
+
     let lulu_installed = lulu_plist.exists() || Path::new("/Applications/LuLu.app").exists();
     let decoded_lulu = decode_lulu_rules_plist(lulu_plist).ok();
     let runtime_ok = check_lulu_runtime_active(lulu_prefs_plist, require_ext_process).is_ok();
@@ -1967,13 +3002,14 @@ fn get_snapshot_for_paths(
         .collect();
 
     let clash_dir = resolve_clash_dir_for_home(home, store.clash_dir.as_deref())?;
-    let clash_overlay = inspect_clash_overlay_for_dir(&clash_dir);
+    let clash_overlay = inspect_clash_overlay_for_dir(&clash_dir, &extra_clash_rules);
 
     Ok(NetworkGovernanceSnapshot {
         lulu_installed,
         lulu_readable,
         profiles,
         clash_overlay,
+        browser_split_routing,
     })
 }
 
@@ -2298,6 +3334,7 @@ mod tests {
                 version: STORE_VERSION,
                 profiles: vec![profile.clone()],
                 clash_dir: None,
+                browser_split_routing: None,
             },
         )
         .unwrap();
@@ -2315,7 +3352,14 @@ mod tests {
         .unwrap();
         assert!(launch_err.contains("disabled"));
 
-        let snap = get_snapshot_for_paths(home.path(), &plist_path, &prefs_path, false).unwrap();
+        let snap = get_snapshot_for_paths(
+            home.path(),
+            &plist_path,
+            &prefs_path,
+            &tmp.path().join("chrome-managed.plist"),
+            false,
+        )
+        .unwrap();
         assert!(!snap.lulu_readable);
         assert!(!snap.profiles[0].targets[0].lulu_isolated);
 
@@ -2333,7 +3377,7 @@ mod tests {
             "output: ../../.zshrc\n",
         )
         .unwrap();
-        let clash_err = apply_clash_overlay_for_dir(&clash_dir, false)
+        let clash_err = apply_clash_overlay_for_dir(&clash_dir, false, &[])
             .err()
             .unwrap();
         assert!(clash_err.contains("Unsafe Clash output filename"));
@@ -2389,11 +3433,12 @@ mod tests {
         )
         .unwrap();
 
-        let status1 = inspect_clash_overlay_for_dir(&clash_dir);
+        let status1 = inspect_clash_overlay_for_dir(&clash_dir, &[]);
         assert_eq!(status1.status, "drifted");
         assert_eq!(status1.output_file.as_deref(), Some("merged.yaml"));
 
-        let (out_path, rule_count, _, _) = apply_clash_overlay_for_dir(&clash_dir, false).unwrap();
+        let (out_path, rule_count, _, _) =
+            apply_clash_overlay_for_dir(&clash_dir, false, &[]).unwrap();
         assert_eq!(rule_count, 3);
         let merged_text = fs::read_to_string(&out_path).unwrap();
         assert!(merged_text.contains("DOMAIN-SUFFIX,example.com,Proxy"));
@@ -2401,14 +3446,14 @@ mod tests {
         assert!(merged_text.contains("bind-address: 0.0.0.0"));
         assert!(merged_text.contains("MATCH,Final"));
 
-        let status2 = inspect_clash_overlay_for_dir(&clash_dir);
+        let status2 = inspect_clash_overlay_for_dir(&clash_dir, &[]);
         assert_eq!(status2.status, "synced");
 
         #[cfg(unix)]
         {
             fs::remove_dir_all(clash_dir.join("custom")).unwrap();
             std::os::unix::fs::symlink("/nonexistent/custom", clash_dir.join("custom")).unwrap();
-            let status3 = inspect_clash_overlay_for_dir(&clash_dir);
+            let status3 = inspect_clash_overlay_for_dir(&clash_dir, &[]);
             assert_eq!(status3.status, "broken_symlink");
         }
     }
@@ -2541,5 +3586,521 @@ mod tests {
             .filter(|a| a.starts_with("--proxy-server="))
             .collect();
         assert_eq!(proxy_args, vec!["--proxy-server=socks5://127.0.0.1:1171"]);
+    }
+
+    fn sample_egress_profile() -> EgressProfile {
+        EgressProfile {
+            id: "or4".to_owned(),
+            name: "OR4".to_owned(),
+            proxy_host: "127.0.0.1".to_owned(),
+            proxy_port: 1171,
+            expected_ip: "198.51.100.10".to_owned(),
+            require_lulu_isolation: false,
+            lightsail: None,
+            targets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn legacy_network_governance_json_loads_without_browser_split_routing() {
+        let home = tempfile::tempdir().unwrap();
+        let store_path = home.path().join(STORE_REL_PATH);
+        fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        fs::write(
+            &store_path,
+            r#"{
+  "version": 1,
+  "profiles": [
+    {
+      "id": "or4",
+      "name": "OR4",
+      "proxyHost": "127.0.0.1",
+      "proxyPort": 1171,
+      "expectedIp": "198.51.100.10"
+    }
+  ],
+  "clashDir": null
+}"#,
+        )
+        .unwrap();
+
+        let store = load_store_for_home(home.path()).unwrap();
+        assert_eq!(store.version, 1);
+        assert_eq!(store.profiles.len(), 1);
+        assert!(store.browser_split_routing.is_none());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let status = inspect_browser_split_routing_for_paths(
+            &store,
+            &tmp.path().join("com.google.Chrome.plist"),
+            true,
+            false,
+        );
+        assert_eq!(status.status, "disabled");
+        assert!(!status.config.enabled);
+        assert_eq!(status.config.egress_profile_id, "or4");
+        assert_eq!(status.config.egress_pac_directive, "PROXY");
+        assert_eq!(status.config.fallback_proxy, DEFAULT_FALLBACK_PROXY);
+        assert_eq!(status.domain_count, default_google_split_domains().len());
+    }
+
+    #[test]
+    fn generates_deterministic_fail_closed_pac_and_evaluates_correctly() {
+        let profile = sample_egress_profile();
+        let cfg = BrowserSplitRoutingConfig {
+            enabled: true,
+            egress_profile_id: "or4".to_owned(),
+            egress_pac_directive: "PROXY".to_owned(),
+            fallback_proxy: "PROXY 127.0.0.1:7890; DIRECT".to_owned(),
+            bypass_local: true,
+            domains: vec!["google.com".to_owned(), "googleapis.com".to_owned()],
+            sync_to_clash_overlay: false,
+            clash_policy_group: None,
+        };
+
+        let pac1 = generate_pac_script(&cfg, &profile).unwrap();
+        let pac2 = generate_pac_script(&cfg, &profile).unwrap();
+        assert_eq!(pac1, pac2);
+        assert!(!pac1.contains("dnsResolve"));
+        assert!(pac1.contains("return \"PROXY 127.0.0.1:1171\";"));
+        assert!(!pac1.contains("PROXY 127.0.0.1:1171; DIRECT"));
+
+        let data_url = pac_script_to_data_url(&pac1);
+        assert!(data_url.starts_with(PAC_DATA_URL_PREFIX));
+        assert_eq!(
+            decode_pac_data_url(&data_url).as_deref(),
+            Some(pac1.as_str())
+        );
+
+        // Execute the generated PAC in QuickJS to verify exact routing decisions.
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let harness = format!(
+                "function isPlainHostName(h) {{ return h.indexOf('.') === -1 && h.indexOf(':') === -1; }}\n{pac1}"
+            );
+            ctx.eval::<(), _>(harness).unwrap();
+
+            let eval_host = |host: &str| -> String {
+                ctx.eval::<String, _>(format!(
+                    "FindProxyForURL('https://{host}/', '{host}')"
+                ))
+                .unwrap()
+            };
+
+            assert_eq!(eval_host("google.com"), "PROXY 127.0.0.1:1171");
+            assert_eq!(eval_host("gemini.google.com"), "PROXY 127.0.0.1:1171");
+            assert_eq!(eval_host("GEMINI.GOOGLE.COM."), "PROXY 127.0.0.1:1171");
+            assert_eq!(eval_host("clients4.googleapis.com"), "PROXY 127.0.0.1:1171");
+            // Suffix boundary: evilgoogle.com must NOT match google.com
+            assert_eq!(
+                eval_host("evilgoogle.com"),
+                "PROXY 127.0.0.1:7890; DIRECT"
+            );
+            assert_eq!(eval_host("example.com"), "PROXY 127.0.0.1:7890; DIRECT");
+            // Local bypass
+            assert_eq!(eval_host("localhost"), "DIRECT");
+            assert_eq!(eval_host("127.0.0.1"), "DIRECT");
+            assert_eq!(eval_host("::1"), "DIRECT");
+            assert_eq!(eval_host("intranet"), "DIRECT");
+            assert_eq!(eval_host("printer.local"), "DIRECT");
+        });
+
+        // SOCKS5 directive + bypass_local: false
+        let socks_cfg = BrowserSplitRoutingConfig {
+            egress_pac_directive: "SOCKS5".to_owned(),
+            bypass_local: false,
+            fallback_proxy: "DIRECT".to_owned(),
+            ..cfg
+        };
+        let socks_pac = generate_pac_script(&socks_cfg, &profile).unwrap();
+        assert!(socks_pac.contains("return \"SOCKS5 127.0.0.1:1171\";"));
+        assert!(!socks_pac.contains("isPlainHostName"));
+        assert!(socks_pac.contains("return \"DIRECT\";"));
+    }
+
+    #[test]
+    fn rejects_pac_injection_and_invalid_browser_split_configs() {
+        let profiles = vec![sample_egress_profile()];
+        let base = BrowserSplitRoutingConfig {
+            enabled: true,
+            egress_profile_id: "or4".to_owned(),
+            egress_pac_directive: "PROXY".to_owned(),
+            fallback_proxy: "PROXY 127.0.0.1:7890; DIRECT".to_owned(),
+            bypass_local: true,
+            domains: vec!["google.com".to_owned()],
+            sync_to_clash_overlay: false,
+            clash_policy_group: None,
+        };
+
+        // Domain injection attempts
+        for bad_domain in [
+            "google.com\"; alert(1); //",
+            ".google.com",
+            "google..com",
+            "-google.com",
+            "google.com/path",
+            "google com",
+            "google.com\n",
+        ] {
+            let mut cfg = base.clone();
+            cfg.domains = vec![bad_domain.to_owned()];
+            assert!(
+                validate_and_normalize_browser_split_config(cfg, &profiles).is_err(),
+                "expected invalid domain '{bad_domain}' to be rejected"
+            );
+        }
+
+        // Fallback proxy injection / malformed attempts
+        for bad_fallback in [
+            "",
+            "PROXY 127.0.0.1:7890\"; return \"DIRECT",
+            "HTTP 127.0.0.1:7890",
+            "PROXY 127.0.0.1:0",
+            "PROXY 127.0.0.1",
+            "DIRECT; ; DIRECT",
+        ] {
+            let mut cfg = base.clone();
+            cfg.fallback_proxy = bad_fallback.to_owned();
+            assert!(
+                validate_and_normalize_browser_split_config(cfg, &profiles).is_err(),
+                "expected invalid fallback '{bad_fallback}' to be rejected"
+            );
+        }
+
+        // Invalid directive
+        let mut bad_dir = base.clone();
+        bad_dir.egress_pac_directive = "HTTPS".to_owned();
+        assert!(validate_and_normalize_browser_split_config(bad_dir, &profiles).is_err());
+
+        // Missing profile
+        let mut bad_prof = base.clone();
+        bad_prof.egress_profile_id = "nonexistent".to_owned();
+        assert!(validate_and_normalize_browser_split_config(bad_prof, &profiles).is_err());
+
+        // Clash sync enabled without policy group
+        let mut bad_sync = base.clone();
+        bad_sync.sync_to_clash_overlay = true;
+        bad_sync.clash_policy_group = None;
+        assert!(validate_and_normalize_browser_split_config(bad_sync, &profiles).is_err());
+
+        // Clash policy group with comma
+        let mut bad_group = base;
+        bad_group.sync_to_clash_overlay = true;
+        bad_group.clash_policy_group = Some("Group,DIRECT".to_owned());
+        assert!(validate_and_normalize_browser_split_config(bad_group, &profiles).is_err());
+    }
+
+    #[test]
+    fn managed_plist_apply_preserves_unrelated_keys_detects_drift_and_clears_cleanly() {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let plist_path = tmp.path().join("com.google.Chrome.plist");
+
+        save_store_for_home(
+            home.path(),
+            &NetworkGovernanceStore {
+                version: STORE_VERSION,
+                profiles: vec![sample_egress_profile()],
+                clash_dir: None,
+                browser_split_routing: None,
+            },
+        )
+        .unwrap();
+
+        // Pre-populate plist with an unrelated managed Chrome key.
+        let mut existing = plist::Dictionary::new();
+        existing.insert(
+            "HomepageLocation".to_owned(),
+            plist::Value::String("https://example.com".to_owned()),
+        );
+        plist::Value::Dictionary(existing)
+            .to_file_xml(&plist_path)
+            .unwrap();
+
+        let mock_installer = |path: &Path, payload: Option<&[u8]>| -> Result<(), String> {
+            match payload {
+                Some(bytes) => fs::write(path, bytes).map_err(|e| e.to_string()),
+                None => {
+                    if path.exists() {
+                        fs::remove_file(path).map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                }
+            }
+        };
+
+        // Save config (enabled=true) -> drifted before apply
+        let saved = save_browser_split_routing_for_paths(
+            home.path(),
+            &plist_path,
+            BrowserSplitRoutingConfig {
+                enabled: true,
+                egress_profile_id: "or4".to_owned(),
+                egress_pac_directive: "proxy".to_owned(),
+                fallback_proxy: "proxy 127.0.0.1:7890; direct".to_owned(),
+                bypass_local: true,
+                domains: vec![
+                    "GOOGLE.COM".to_owned(),
+                    "google.com".to_owned(),
+                    "googleapis.com".to_owned(),
+                ],
+                sync_to_clash_overlay: false,
+                clash_policy_group: None,
+            },
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(saved.status, "drifted");
+        assert_eq!(saved.config.egress_pac_directive, "PROXY");
+        assert_eq!(saved.config.fallback_proxy, "PROXY 127.0.0.1:7890; DIRECT");
+        assert_eq!(saved.config.domains, vec!["google.com", "googleapis.com"]);
+        assert!(saved.chrome_running);
+
+        // Apply -> applied, and unrelated key preserved
+        let applied =
+            apply_browser_split_routing_with(home.path(), &plist_path, true, true, mock_installer)
+                .unwrap();
+        assert_eq!(applied.status.status, "applied");
+        assert_eq!(applied.domain_count, 2);
+        assert_eq!(
+            applied.status.expected_pac_sha256.as_deref(),
+            Some(applied.pac_sha256.as_str())
+        );
+        assert_eq!(
+            applied.status.applied_pac_sha256.as_deref(),
+            Some(applied.pac_sha256.as_str())
+        );
+
+        let on_disk = plist::Value::from_file(&plist_path).unwrap();
+        let dict = on_disk.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("HomepageLocation").and_then(|v| v.as_string()),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            dict.get("ProxyMode").and_then(|v| v.as_string()),
+            Some("pac_script")
+        );
+        assert!(dict
+            .get("ProxyPacUrl")
+            .and_then(|v| v.as_string())
+            .is_some_and(|u| u.starts_with(PAC_DATA_URL_PREFIX)));
+
+        // Mutate domains -> inspect detects drift
+        let drifted = save_browser_split_routing_for_paths(
+            home.path(),
+            &plist_path,
+            BrowserSplitRoutingConfig {
+                enabled: true,
+                egress_profile_id: "or4".to_owned(),
+                egress_pac_directive: "PROXY".to_owned(),
+                fallback_proxy: "PROXY 127.0.0.1:7890; DIRECT".to_owned(),
+                bypass_local: true,
+                domains: vec!["google.com".to_owned()],
+                sync_to_clash_overlay: false,
+                clash_policy_group: None,
+            },
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(drifted.status, "drifted");
+        assert_ne!(drifted.expected_pac_sha256, drifted.applied_pac_sha256);
+
+        // Clear -> removes ProxyMode & ProxyPacUrl, keeps HomepageLocation, sets enabled=false
+        let cleared =
+            clear_browser_split_routing_with(home.path(), &plist_path, true, false, mock_installer)
+                .unwrap();
+        assert_eq!(cleared.status, "disabled");
+        assert!(!cleared.config.enabled);
+        assert!(cleared.applied_pac_sha256.is_none());
+
+        let after_clear = plist::Value::from_file(&plist_path).unwrap();
+        let after_dict = after_clear.as_dictionary().unwrap();
+        assert_eq!(
+            after_dict
+                .get("HomepageLocation")
+                .and_then(|v| v.as_string()),
+            Some("https://example.com")
+        );
+        assert!(after_dict.get("ProxyMode").is_none());
+        assert!(after_dict.get("ProxyPacUrl").is_none());
+
+        // When plist has ONLY proxy keys, clear deletes the plist file cleanly
+        let clean_plist = tmp.path().join("clean.plist");
+        apply_browser_split_routing_with(home.path(), &clean_plist, true, false, mock_installer)
+            .unwrap();
+        assert!(clean_plist.is_file());
+        clear_browser_split_routing_with(home.path(), &clean_plist, true, false, mock_installer)
+            .unwrap();
+        assert!(!clean_plist.exists());
+
+        // First-time Apply when browser_split_routing is None uses effective default config
+        let fresh_home = tempfile::tempdir().unwrap();
+        save_store_for_home(
+            fresh_home.path(),
+            &NetworkGovernanceStore {
+                version: STORE_VERSION,
+                profiles: vec![sample_egress_profile()],
+                clash_dir: None,
+                browser_split_routing: None,
+            },
+        )
+        .unwrap();
+        let fresh_plist = tmp.path().join("fresh.plist");
+        let fresh_applied = apply_browser_split_routing_with(
+            fresh_home.path(),
+            &fresh_plist,
+            true,
+            false,
+            mock_installer,
+        )
+        .unwrap();
+        assert_eq!(fresh_applied.status.status, "applied");
+        assert_eq!(fresh_applied.status.config.egress_profile_id, "or4");
+        assert_eq!(
+            fresh_applied.domain_count,
+            default_google_split_domains().len()
+        );
+
+        // First-time Launch when browser_split_routing is None also uses effective default config
+        let fresh_store_none = NetworkGovernanceStore {
+            version: STORE_VERSION,
+            profiles: vec![sample_egress_profile()],
+            clash_dir: None,
+            browser_split_routing: None,
+        };
+        let (_, launch_prof, launch_domains, _) =
+            prepare_chrome_split_pac_launch(&fresh_store_none, Path::new("/bin/sh"), true, false)
+                .unwrap();
+        assert_eq!(launch_prof.id, "or4");
+        assert_eq!(launch_domains, default_google_split_domains().len());
+
+        // Non-macOS reports unsupported_os
+        let store = load_store_for_home(home.path()).unwrap();
+        let non_mac = inspect_browser_split_routing_for_paths(&store, &plist_path, false, false);
+        assert_eq!(non_mac.status, "unsupported_os");
+    }
+
+    #[test]
+    fn cli_fallback_launch_checks_running_chrome_and_builds_pac_arg() {
+        let store = NetworkGovernanceStore {
+            version: STORE_VERSION,
+            profiles: vec![sample_egress_profile()],
+            clash_dir: None,
+            browser_split_routing: Some(BrowserSplitRoutingConfig {
+                enabled: false,
+                egress_profile_id: "or4".to_owned(),
+                egress_pac_directive: "PROXY".to_owned(),
+                fallback_proxy: "PROXY 127.0.0.1:7890; DIRECT".to_owned(),
+                bypass_local: true,
+                domains: vec!["google.com".to_owned()],
+                sync_to_clash_overlay: false,
+                clash_policy_group: None,
+            }),
+        };
+
+        // Non-macOS blocked
+        let err_os = prepare_chrome_split_pac_launch(&store, Path::new("/bin/sh"), false, false)
+            .err()
+            .unwrap();
+        assert!(err_os.contains("macOS"));
+
+        // Running Chrome blocked
+        let err_running = prepare_chrome_split_pac_launch(&store, Path::new("/bin/sh"), true, true)
+            .err()
+            .unwrap();
+        assert!(err_running.contains("already running"));
+
+        // Missing binary blocked
+        let err_bin = prepare_chrome_split_pac_launch(
+            &store,
+            Path::new("/nonexistent/Google Chrome"),
+            true,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(err_bin.contains("not found"));
+
+        // Valid launch builds exact --proxy-pac-url=<data_url>
+        let (cmd, profile, domain_count, pac_sha256) =
+            prepare_chrome_split_pac_launch(&store, Path::new("/bin/sh"), true, false).unwrap();
+        assert_eq!(profile.id, "or4");
+        assert_eq!(domain_count, 1);
+        let args: Vec<String> = cmd
+            .get_args()
+            .filter_map(|a| a.to_str().map(str::to_owned))
+            .collect();
+        assert_eq!(args.len(), 1);
+        let pac_url = args[0].strip_prefix("--proxy-pac-url=").unwrap();
+        let decoded = decode_pac_data_url(pac_url).unwrap();
+        assert_eq!(sha256_text(&decoded), pac_sha256);
+    }
+
+    #[test]
+    fn clash_ssot_sync_synthesizes_rules_without_mutating_overlay() {
+        let home = tempfile::tempdir().unwrap();
+        let clash_dir = home.path().join(".config/clash");
+        fs::create_dir_all(clash_dir.join("subscription")).unwrap();
+        fs::create_dir_all(clash_dir.join("custom")).unwrap();
+
+        fs::write(
+            clash_dir.join("subscription/raw.yaml"),
+            "proxies:\n  - name: NodeA\n    type: ss\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\nrules:\n  - DOMAIN-SUFFIX,google.com,Proxy\n  - MATCH,Proxy\n",
+        )
+        .unwrap();
+        let overlay_original =
+            "output: merged.yaml\nrules_prepend:\n  - DOMAIN-SUFFIX,openai.com,FixedGroup\n";
+        let overlay_path = clash_dir.join("custom/overlay.yaml");
+        fs::write(&overlay_path, overlay_original).unwrap();
+
+        let cfg = BrowserSplitRoutingConfig {
+            enabled: true,
+            egress_profile_id: "or4".to_owned(),
+            egress_pac_directive: "PROXY".to_owned(),
+            fallback_proxy: "PROXY 127.0.0.1:7890; DIRECT".to_owned(),
+            bypass_local: true,
+            domains: vec!["google.com".to_owned(), "googleapis.com".to_owned()],
+            sync_to_clash_overlay: true,
+            clash_policy_group: Some("FixedGroup".to_owned()),
+        };
+
+        let extra_rules = synthesize_clash_ssot_rules(Some(&cfg));
+        assert_eq!(
+            extra_rules,
+            vec![
+                "DOMAIN-SUFFIX,google.com,FixedGroup",
+                "DOMAIN-SUFFIX,googleapis.com,FixedGroup",
+            ]
+        );
+
+        let status_before = inspect_clash_overlay_for_dir(&clash_dir, &extra_rules);
+        assert_eq!(status_before.status, "drifted");
+
+        let (out_path, rule_count, _, _) =
+            apply_clash_overlay_for_dir(&clash_dir, false, &extra_rules).unwrap();
+        // openai.com + google.com (replaces subscription's Proxy rule) + googleapis.com + MATCH,Proxy = 4
+        assert_eq!(rule_count, 4);
+        let merged = fs::read_to_string(&out_path).unwrap();
+        assert!(merged.contains("DOMAIN-SUFFIX,google.com,FixedGroup"));
+        assert!(merged.contains("DOMAIN-SUFFIX,googleapis.com,FixedGroup"));
+        assert!(!merged.contains("DOMAIN-SUFFIX,google.com,Proxy"));
+
+        // overlay.yaml must remain untouched
+        assert_eq!(fs::read_to_string(&overlay_path).unwrap(), overlay_original);
+
+        // Synced right after apply
+        let status_synced = inspect_clash_overlay_for_dir(&clash_dir, &extra_rules);
+        assert_eq!(status_synced.status, "synced");
+
+        // Adding a domain to SSOT triggers Clash overlay drift detection
+        let mut cfg2 = cfg;
+        cfg2.domains.push("gstatic.com".to_owned());
+        let extra_rules2 = synthesize_clash_ssot_rules(Some(&cfg2));
+        let status_drifted = inspect_clash_overlay_for_dir(&clash_dir, &extra_rules2);
+        assert_eq!(status_drifted.status, "drifted");
     }
 }
