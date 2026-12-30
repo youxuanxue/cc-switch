@@ -1,5 +1,7 @@
 use crate::services::network_governance::{
-    self, ClashOverlayApplyResult, EgressIpCheckResult, EgressLaunchResult, EgressProfile,
+    self, BrowserSplitRoutingApplyResult, BrowserSplitRoutingConfig,
+    BrowserSplitRoutingLaunchResult, BrowserSplitRoutingStatus, BrowserSplitRoutingVerifyResult,
+    ClashOverlayApplyResult, EgressIpCheckResult, EgressLaunchResult, EgressProfile,
     NetworkGovernanceSnapshot,
 };
 
@@ -55,4 +57,39 @@ pub async fn apply_clash_overlay(
     reload: bool,
 ) -> Result<ClashOverlayApplyResult, String> {
     network_governance::apply_clash_overlay(bootstrap, reload).await
+}
+
+#[tauri::command]
+pub async fn save_browser_split_routing(
+    config: BrowserSplitRoutingConfig,
+) -> Result<BrowserSplitRoutingStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        network_governance::save_browser_split_routing(config)
+    })
+    .await
+    .map_err(|e| format!("Failed to save browser split routing: {e}"))?
+}
+
+#[tauri::command]
+pub async fn apply_browser_split_routing() -> Result<BrowserSplitRoutingApplyResult, String> {
+    tauri::async_runtime::spawn_blocking(network_governance::apply_browser_split_routing)
+        .await
+        .map_err(|e| format!("Failed to apply browser split routing: {e}"))?
+}
+
+#[tauri::command]
+pub async fn clear_browser_split_routing() -> Result<BrowserSplitRoutingStatus, String> {
+    tauri::async_runtime::spawn_blocking(network_governance::clear_browser_split_routing)
+        .await
+        .map_err(|e| format!("Failed to clear browser split routing: {e}"))?
+}
+
+#[tauri::command]
+pub async fn launch_chrome_with_split_pac() -> Result<BrowserSplitRoutingLaunchResult, String> {
+    network_governance::launch_chrome_with_split_pac().await
+}
+
+#[tauri::command]
+pub async fn verify_browser_split_routing() -> Result<BrowserSplitRoutingVerifyResult, String> {
+    network_governance::verify_browser_split_routing().await
 }

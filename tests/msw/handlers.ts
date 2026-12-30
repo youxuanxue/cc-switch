@@ -570,6 +570,33 @@ export const handlers = [
         ruleCount: 42,
         message: "merged.yaml drifted from overlay merge",
       },
+      browserSplitRouting: {
+        config: {
+          enabled: false,
+          egressProfileId: "or4",
+          egressPacDirective: "PROXY",
+          fallbackProxy: "PROXY 127.0.0.1:7890; DIRECT",
+          bypassLocal: true,
+          domains: ["google.com", "googleapis.com"],
+          syncToClashOverlay: false,
+          clashPolicyGroup: null,
+        },
+        defaultDomains: [
+          "google.com",
+          "googleapis.com",
+          "gstatic.com",
+          "deepmind.google",
+          "ai.google.dev",
+        ],
+        status: "disabled",
+        managedPlistPath:
+          "/Library/Managed Preferences/com.google.Chrome.plist",
+        expectedPacSha256: null,
+        appliedPacSha256: null,
+        domainCount: 2,
+        chromeRunning: false,
+        message: "Browser split routing is disabled",
+      },
     }),
   ),
 
@@ -609,6 +636,154 @@ export const handlers = [
       ruleCount: 42,
       reloaded: true,
       reloadMessage: "HTTP 204 via 127.0.0.1:9090",
+    }),
+  ),
+
+  http.post(
+    `${TAURI_ENDPOINT}/save_browser_split_routing`,
+    async ({ request }) => {
+      const payload = await withJson<{
+        config: {
+          enabled: boolean;
+          egressProfileId: string;
+          egressPacDirective: "PROXY" | "SOCKS5";
+          fallbackProxy: string;
+          bypassLocal: boolean;
+          domains: string[];
+          syncToClashOverlay: boolean;
+          clashPolicyGroup: string | null;
+        };
+      }>(request);
+      const domains = payload.config?.domains ?? ["google.com"];
+      return success({
+        config: payload.config,
+        defaultDomains: [
+          "google.com",
+          "googleapis.com",
+          "gstatic.com",
+          "deepmind.google",
+          "ai.google.dev",
+        ],
+        status: payload.config?.enabled ? "drifted" : "disabled",
+        managedPlistPath:
+          "/Library/Managed Preferences/com.google.Chrome.plist",
+        expectedPacSha256: "expected-sha256",
+        appliedPacSha256: null,
+        domainCount: domains.length,
+        chromeRunning: false,
+        message: "Browser split routing config saved",
+      });
+    },
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/apply_browser_split_routing`, () =>
+    success({
+      status: {
+        config: {
+          enabled: true,
+          egressProfileId: "or4",
+          egressPacDirective: "PROXY",
+          fallbackProxy: "PROXY 127.0.0.1:7890; DIRECT",
+          bypassLocal: true,
+          domains: ["google.com", "googleapis.com"],
+          syncToClashOverlay: false,
+          clashPolicyGroup: null,
+        },
+        defaultDomains: [
+          "google.com",
+          "googleapis.com",
+          "gstatic.com",
+          "deepmind.google",
+          "ai.google.dev",
+        ],
+        status: "applied",
+        managedPlistPath:
+          "/Library/Managed Preferences/com.google.Chrome.plist",
+        expectedPacSha256: "applied-sha256",
+        appliedPacSha256: "applied-sha256",
+        domainCount: 2,
+        chromeRunning: false,
+        message: "Managed Chrome policy applied",
+      },
+      domainCount: 2,
+      pacSha256: "applied-sha256",
+      chromeRunning: false,
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/clear_browser_split_routing`, () =>
+    success({
+      config: {
+        enabled: false,
+        egressProfileId: "or4",
+        egressPacDirective: "PROXY",
+        fallbackProxy: "PROXY 127.0.0.1:7890; DIRECT",
+        bypassLocal: true,
+        domains: ["google.com", "googleapis.com"],
+        syncToClashOverlay: false,
+        clashPolicyGroup: null,
+      },
+      defaultDomains: [
+        "google.com",
+        "googleapis.com",
+        "gstatic.com",
+        "deepmind.google",
+        "ai.google.dev",
+      ],
+      status: "disabled",
+      managedPlistPath: "/Library/Managed Preferences/com.google.Chrome.plist",
+      expectedPacSha256: null,
+      appliedPacSha256: null,
+      domainCount: 2,
+      chromeRunning: false,
+      message: "Managed Chrome policy cleared",
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/launch_chrome_with_split_pac`, () =>
+    success({
+      pid: 54321,
+      observedIp: "198.51.100.10",
+      domainCount: 2,
+      pacSha256: "launch-sha256",
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/verify_browser_split_routing`, () =>
+    success({
+      status: {
+        config: {
+          enabled: true,
+          egressProfileId: "or4",
+          egressPacDirective: "PROXY",
+          fallbackProxy: "PROXY 127.0.0.1:7890; DIRECT",
+          bypassLocal: true,
+          domains: ["google.com", "googleapis.com"],
+          syncToClashOverlay: false,
+          clashPolicyGroup: null,
+        },
+        defaultDomains: [
+          "google.com",
+          "googleapis.com",
+          "gstatic.com",
+          "deepmind.google",
+          "ai.google.dev",
+        ],
+        status: "applied",
+        managedPlistPath:
+          "/Library/Managed Preferences/com.google.Chrome.plist",
+        expectedPacSha256: "applied-sha256",
+        appliedPacSha256: "applied-sha256",
+        domainCount: 2,
+        chromeRunning: false,
+        message: "Managed Chrome policy matches expected PAC",
+      },
+      egressIp: "198.51.100.10",
+      egressExpectedIp: "198.51.100.10",
+      egressMatched: true,
+      fallbackReachable: true,
+      policyMatchesExpected: true,
+      message: "Egress IP matched and Chrome managed policy is in sync",
     }),
   ),
 

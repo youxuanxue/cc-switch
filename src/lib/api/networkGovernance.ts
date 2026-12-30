@@ -68,11 +68,68 @@ export interface ClashOverlayStatus {
   message: string;
 }
 
+export type BrowserSplitPacDirective = "PROXY" | "SOCKS5";
+
+export type BrowserSplitRoutingState =
+  | "disabled"
+  | "applied"
+  | "drifted"
+  | "profile_missing"
+  | "unsupported_os";
+
+export interface BrowserSplitRoutingConfig {
+  enabled: boolean;
+  egressProfileId: string;
+  egressPacDirective: BrowserSplitPacDirective;
+  fallbackProxy: string;
+  bypassLocal: boolean;
+  domains: string[];
+  syncToClashOverlay: boolean;
+  clashPolicyGroup: string | null;
+}
+
+export interface BrowserSplitRoutingStatus {
+  config: BrowserSplitRoutingConfig;
+  defaultDomains: string[];
+  status: BrowserSplitRoutingState;
+  managedPlistPath: string;
+  expectedPacSha256: string | null;
+  appliedPacSha256: string | null;
+  domainCount: number;
+  chromeRunning: boolean;
+  message: string;
+}
+
+export interface BrowserSplitRoutingApplyResult {
+  status: BrowserSplitRoutingStatus;
+  domainCount: number;
+  pacSha256: string;
+  chromeRunning: boolean;
+}
+
+export interface BrowserSplitRoutingLaunchResult {
+  pid: number;
+  observedIp: string;
+  domainCount: number;
+  pacSha256: string;
+}
+
+export interface BrowserSplitRoutingVerifyResult {
+  status: BrowserSplitRoutingStatus;
+  egressIp: string | null;
+  egressExpectedIp: string | null;
+  egressMatched: boolean;
+  fallbackReachable: boolean | null;
+  policyMatchesExpected: boolean;
+  message: string;
+}
+
 export interface NetworkGovernanceSnapshot {
   luluInstalled: boolean;
   luluReadable: boolean;
   profiles: EgressProfileStatus[];
   clashOverlay: ClashOverlayStatus;
+  browserSplitRouting: BrowserSplitRoutingStatus;
 }
 
 export interface EgressIpCheckResult {
@@ -136,5 +193,27 @@ export const networkGovernanceApi = {
     reload: boolean,
   ): Promise<ClashOverlayApplyResult> {
     return await invoke("apply_clash_overlay", { bootstrap, reload });
+  },
+
+  async saveBrowserSplitRouting(
+    config: BrowserSplitRoutingConfig,
+  ): Promise<BrowserSplitRoutingStatus> {
+    return await invoke("save_browser_split_routing", { config });
+  },
+
+  async applyBrowserSplitRouting(): Promise<BrowserSplitRoutingApplyResult> {
+    return await invoke("apply_browser_split_routing");
+  },
+
+  async clearBrowserSplitRouting(): Promise<BrowserSplitRoutingStatus> {
+    return await invoke("clear_browser_split_routing");
+  },
+
+  async launchChromeWithSplitPac(): Promise<BrowserSplitRoutingLaunchResult> {
+    return await invoke("launch_chrome_with_split_pac");
+  },
+
+  async verifyBrowserSplitRouting(): Promise<BrowserSplitRoutingVerifyResult> {
+    return await invoke("verify_browser_split_routing");
   },
 };
