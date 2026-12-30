@@ -228,6 +228,7 @@ pub fn default_google_split_domains() -> Vec<String> {
 #[serde(rename_all = "camelCase")]
 pub struct BrowserSplitRoutingStatus {
     pub config: BrowserSplitRoutingConfig,
+    pub default_domains: Vec<String>,
     pub status: String,
     pub managed_plist_path: String,
     pub expected_pac_sha256: Option<String>,
@@ -889,7 +890,25 @@ fn is_process_running(process_name: &str) -> bool {
 // Strict Fail-Closed Exit IP Verification & App Launch
 // ---------------------------------------------------------------------------
 
-pub async fn verify_egress_ip(profile: &EgressProfile) -> EgressIpCheckResult {
+fn resolve_egress_probe_proxy_url(
+    directive: &str,
+    host: &str,
+    port: u16,
+) -> Result<(&'static str, String), String> {
+    let normalized = validate_egress_pac_directive(directive)?;
+    let (scheme, label) = match normalized.as_str() {
+        "PROXY" => ("http", "HTTP CONNECT (PROXY)"),
+        "SOCKS5" => ("socks5h", "SOCKS5"),
+        _ => unreachable!("validated above"),
+    };
+    Ok((label, format!("{scheme}://{host}:{port}")))
+}
+
+async fn verify_egress_ip_for_directive_with_url(
+    profile: &EgressProfile,
+    directive: &str,
+    probe_url: &str,
+) -> EgressIpCheckResult {
     let expected = profile.expected_ip.trim().to_owned();
     if expected.is_empty() {
         return EgressIpCheckResult {
@@ -901,7 +920,20 @@ pub async fn verify_egress_ip(profile: &EgressProfile) -> EgressIpCheckResult {
         };
     }
 
-    let proxy_url = format!("socks5h://{}:{}", profile.proxy_host, profile.proxy_port);
+    let (protocol_label, proxy_url) =
+        match resolve_egress_probe_proxy_url(directive, &profile.proxy_host, profile.proxy_port) {
+            Ok(v) => v,
+            Err(e) => {
+                return EgressIpCheckResult {
+                    profile_id: profile.id.clone(),
+                    observed_ip: None,
+                    expected_ip: expected,
+                    matched: false,
+                    error: Some(e),
+                };
+            }
+        };
+
     let proxy = match reqwest::Proxy::all(&proxy_url) {
         Ok(p) => p,
         Err(e) => {
@@ -910,7 +942,7 @@ pub async fn verify_egress_ip(profile: &EgressProfile) -> EgressIpCheckResult {
                 observed_ip: None,
                 expected_ip: expected,
                 matched: false,
-                error: Some(format!("Invalid SOCKS5 proxy {proxy_url}: {e}")),
+                error: Some(format!("Invalid {protocol_label} proxy {proxy_url}: {e}")),
             };
         }
     };
@@ -934,7 +966,7 @@ pub async fn verify_egress_ip(profile: &EgressProfile) -> EgressIpCheckResult {
         }
     };
 
-    match client.get(IPIFY_URL).send().await {
+    match client.get(probe_url).send().await {
         Ok(resp) => match resp.text().await {
             Ok(body) => {
                 let observed = body.trim().to_owned();
@@ -948,7 +980,7 @@ pub async fn verify_egress_ip(profile: &EgressProfile) -> EgressIpCheckResult {
                         None
                     } else {
                         Some(format!(
-                            "Exit IP mismatch: got {observed}, expected {expected} (no fallback allowed)"
+                            "Exit IP mismatch via {protocol_label} ({proxy_url}): got {observed}, expected {expected} (no fallback allowed)"
                         ))
                     },
                 }
@@ -958,7 +990,9 @@ pub async fn verify_egress_ip(profile: &EgressProfile) -> EgressIpCheckResult {
                 observed_ip: None,
                 expected_ip: expected,
                 matched: false,
-                error: Some(format!("Failed to read exit IP response: {e}")),
+                error: Some(format!(
+                    "Failed to read exit IP response via {protocol_label} ({proxy_url}): {e}"
+                )),
             },
         },
         Err(e) => EgressIpCheckResult {
@@ -967,10 +1001,21 @@ pub async fn verify_egress_ip(profile: &EgressProfile) -> EgressIpCheckResult {
             expected_ip: expected,
             matched: false,
             error: Some(format!(
-                "Egress proxy unreachable via {proxy_url} (fail-closed, no fallback): {e}"
+                "Egress {protocol_label} proxy unreachable via {proxy_url} (fail-closed, no fallback): {e}"
             )),
         },
     }
+}
+
+async fn verify_egress_ip_for_directive(
+    profile: &EgressProfile,
+    directive: &str,
+) -> EgressIpCheckResult {
+    verify_egress_ip_for_directive_with_url(profile, directive, IPIFY_URL).await
+}
+
+pub async fn verify_egress_ip(profile: &EgressProfile) -> EgressIpCheckResult {
+    verify_egress_ip_for_directive(profile, "SOCKS5").await
 }
 
 pub async fn verify_egress_profile_ip(profile_id: &str) -> Result<EgressIpCheckResult, String> {
@@ -2354,7 +2399,7 @@ fn build_updated_chrome_plist_bytes(
     existing_plist_path: &Path,
     proxy_mode: Option<&str>,
     proxy_pac_url: Option<&str>,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<(bool, Option<Vec<u8>>), String> {
     let mut dict = if existing_plist_path.is_file() {
         let val = plist::Value::from_file(existing_plist_path).map_err(|e| {
             format!(
@@ -2384,10 +2429,13 @@ fn build_updated_chrome_plist_bytes(
             );
         }
         _ => {
-            dict.remove("ProxyMode");
-            dict.remove("ProxyPacUrl");
+            let removed_mode = dict.remove("ProxyMode").is_some();
+            let removed_pac = dict.remove("ProxyPacUrl").is_some();
+            if !removed_mode && !removed_pac {
+                return Ok((false, None));
+            }
             if dict.is_empty() {
-                return Ok(None);
+                return Ok((true, None));
             }
         }
     }
@@ -2396,7 +2444,7 @@ fn build_updated_chrome_plist_bytes(
     plist::Value::Dictionary(dict)
         .to_writer_xml(&mut buf)
         .map_err(|e| format!("Failed to serialize Chrome managed plist: {e}"))?;
-    Ok(Some(buf))
+    Ok((true, Some(buf)))
 }
 
 #[cfg(target_os = "macos")]
@@ -2513,12 +2561,14 @@ fn inspect_browser_split_routing_for_paths(
     chrome_running: bool,
 ) -> BrowserSplitRoutingStatus {
     let config = effective_browser_split_config(store);
+    let default_domains = default_google_split_domains();
     let domain_count = config.domains.len();
     let managed_plist_path = plist_path.to_string_lossy().into_owned();
 
     if !is_macos {
         return BrowserSplitRoutingStatus {
             config,
+            default_domains,
             status: "unsupported_os".to_owned(),
             managed_plist_path,
             expected_pac_sha256: None,
@@ -2549,6 +2599,7 @@ fn inspect_browser_split_routing_for_paths(
         };
         return BrowserSplitRoutingStatus {
             config,
+            default_domains,
             status: "disabled".to_owned(),
             managed_plist_path,
             expected_pac_sha256: None,
@@ -2566,6 +2617,7 @@ fn inspect_browser_split_routing_for_paths(
     else {
         return BrowserSplitRoutingStatus {
             config: config.clone(),
+            default_domains,
             status: "profile_missing".to_owned(),
             managed_plist_path,
             expected_pac_sha256: None,
@@ -2581,6 +2633,7 @@ fn inspect_browser_split_routing_for_paths(
         Err(err) => {
             return BrowserSplitRoutingStatus {
                 config,
+                default_domains,
                 status: "drifted".to_owned(),
                 managed_plist_path,
                 expected_pac_sha256: None,
@@ -2613,6 +2666,7 @@ fn inspect_browser_split_routing_for_paths(
 
     BrowserSplitRoutingStatus {
         config,
+        default_domains,
         status: status.to_owned(),
         managed_plist_path,
         expected_pac_sha256,
@@ -2688,7 +2742,7 @@ where
     let data_url = pac_script_to_data_url(&pac_script);
     let domain_count = cfg.domains.len();
 
-    let plist_bytes =
+    let (_, plist_bytes) =
         build_updated_chrome_plist_bytes(plist_path, Some("pac_script"), Some(&data_url))?;
     installer(plist_path, plist_bytes.as_deref())?;
 
@@ -2733,8 +2787,10 @@ where
     }
     let mut store = load_store_for_home(home)?;
     if plist_path.is_file() {
-        let plist_bytes = build_updated_chrome_plist_bytes(plist_path, None, None)?;
-        installer(plist_path, plist_bytes.as_deref())?;
+        let (changed, plist_bytes) = build_updated_chrome_plist_bytes(plist_path, None, None)?;
+        if changed {
+            installer(plist_path, plist_bytes.as_deref())?;
+        }
     }
     if let Some(cfg) = store.browser_split_routing.as_mut() {
         cfg.enabled = false;
@@ -2766,7 +2822,7 @@ fn prepare_chrome_split_pac_launch(
     chrome_binary: &Path,
     is_macos: bool,
     chrome_running: bool,
-) -> Result<(Command, EgressProfile, usize, String), String> {
+) -> Result<(Command, EgressProfile, String, usize, String), String> {
     if !is_macos {
         return Err("Launching Chrome with split PAC is only supported on macOS".to_owned());
     }
@@ -2806,7 +2862,13 @@ fn prepare_chrome_split_pac_launch(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    Ok((cmd, profile, domain_count, pac_sha256))
+    Ok((
+        cmd,
+        profile,
+        cfg.egress_pac_directive,
+        domain_count,
+        pac_sha256,
+    ))
 }
 
 pub async fn launch_chrome_with_split_pac() -> Result<BrowserSplitRoutingLaunchResult, String> {
@@ -2815,15 +2877,16 @@ pub async fn launch_chrome_with_split_pac() -> Result<BrowserSplitRoutingLaunchR
     let is_macos = std::env::consts::OS == "macos";
     let chrome_running = is_macos && is_process_running(CHROME_PROCESS_NAME);
 
-    let (mut cmd, profile, domain_count, pac_sha256) = prepare_chrome_split_pac_launch(
-        &store,
-        Path::new(CHROME_BINARY_PATH),
-        is_macos,
-        chrome_running,
-    )?;
+    let (mut cmd, profile, egress_pac_directive, domain_count, pac_sha256) =
+        prepare_chrome_split_pac_launch(
+            &store,
+            Path::new(CHROME_BINARY_PATH),
+            is_macos,
+            chrome_running,
+        )?;
 
-    // Fail-closed: verify egress IP before launching Chrome.
-    let check = verify_egress_ip(&profile).await;
+    // Fail-closed: verify egress IP using the protocol matching egressPacDirective before launching Chrome.
+    let check = verify_egress_ip_for_directive(&profile, &egress_pac_directive).await;
     if !check.matched {
         return Err(check.error.unwrap_or_else(|| {
             "Egress IP verification failed; Chrome launch blocked with no fallback".to_owned()
@@ -2863,7 +2926,8 @@ pub async fn verify_browser_split_routing() -> Result<BrowserSplitRoutingVerifyR
 
     let (egress_ip, egress_expected_ip, egress_matched, egress_error) = match profile {
         Some(p) => {
-            let check = verify_egress_ip(&p).await;
+            let check =
+                verify_egress_ip_for_directive(&p, &status.config.egress_pac_directive).await;
             (
                 check.observed_ip,
                 Some(check.expected_ip),
@@ -3972,16 +4036,18 @@ mod tests {
             clash_dir: None,
             browser_split_routing: None,
         };
-        let (_, launch_prof, launch_domains, _) =
+        let (_, launch_prof, launch_directive, launch_domains, _) =
             prepare_chrome_split_pac_launch(&fresh_store_none, Path::new("/bin/sh"), true, false)
                 .unwrap();
         assert_eq!(launch_prof.id, "or4");
+        assert_eq!(launch_directive, "PROXY");
         assert_eq!(launch_domains, default_google_split_domains().len());
 
-        // Non-macOS reports unsupported_os
+        // Non-macOS reports unsupported_os and still exposes SSOT default_domains
         let store = load_store_for_home(home.path()).unwrap();
         let non_mac = inspect_browser_split_routing_for_paths(&store, &plist_path, false, false);
         assert_eq!(non_mac.status, "unsupported_os");
+        assert_eq!(non_mac.default_domains, default_google_split_domains());
     }
 
     #[test]
@@ -4026,9 +4092,10 @@ mod tests {
         assert!(err_bin.contains("not found"));
 
         // Valid launch builds exact --proxy-pac-url=<data_url>
-        let (cmd, profile, domain_count, pac_sha256) =
+        let (cmd, profile, directive, domain_count, pac_sha256) =
             prepare_chrome_split_pac_launch(&store, Path::new("/bin/sh"), true, false).unwrap();
         assert_eq!(profile.id, "or4");
+        assert_eq!(directive, "PROXY");
         assert_eq!(domain_count, 1);
         let args: Vec<String> = cmd
             .get_args()
@@ -4102,5 +4169,216 @@ mod tests {
         let extra_rules2 = synthesize_clash_ssot_rules(Some(&cfg2));
         let status_drifted = inspect_clash_overlay_for_dir(&clash_dir, &extra_rules2);
         assert_eq!(status_drifted.status, "drifted");
+    }
+
+    #[test]
+    fn clear_skips_installer_when_plist_has_only_unrelated_mdm_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let plist_path = tmp.path().join("com.google.Chrome.plist");
+
+        save_store_for_home(
+            home.path(),
+            &NetworkGovernanceStore {
+                version: STORE_VERSION,
+                profiles: vec![sample_egress_profile()],
+                clash_dir: None,
+                browser_split_routing: Some(BrowserSplitRoutingConfig {
+                    enabled: true,
+                    egress_profile_id: "or4".to_owned(),
+                    ..BrowserSplitRoutingConfig::default()
+                }),
+            },
+        )
+        .unwrap();
+
+        let mut existing = plist::Dictionary::new();
+        existing.insert(
+            "HomepageLocation".to_owned(),
+            plist::Value::String("https://corp.example.com".to_owned()),
+        );
+        plist::Value::Dictionary(existing)
+            .to_file_xml(&plist_path)
+            .unwrap();
+
+        let mut installer_called = false;
+        let cleared = clear_browser_split_routing_with(
+            home.path(),
+            &plist_path,
+            true,
+            false,
+            |_, _| -> Result<(), String> {
+                installer_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(
+            !installer_called,
+            "installer must not be invoked when ProxyMode/ProxyPacUrl are absent"
+        );
+        assert_eq!(cleared.status, "disabled");
+        assert!(!cleared.config.enabled);
+        assert_eq!(cleared.default_domains, default_google_split_domains());
+        let on_disk = plist::Value::from_file(&plist_path).unwrap();
+        assert_eq!(
+            on_disk
+                .as_dictionary()
+                .and_then(|d| d.get("HomepageLocation"))
+                .and_then(|v| v.as_string()),
+            Some("https://corp.example.com")
+        );
+    }
+
+    #[test]
+    fn browser_split_status_exposes_ssot_default_domains_across_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plist_path = tmp.path().join("com.google.Chrome.plist");
+        let expected = default_google_split_domains();
+
+        // profile_missing state
+        let missing_store = NetworkGovernanceStore {
+            version: STORE_VERSION,
+            profiles: Vec::new(),
+            clash_dir: None,
+            browser_split_routing: Some(BrowserSplitRoutingConfig {
+                enabled: true,
+                egress_profile_id: "missing".to_owned(),
+                ..BrowserSplitRoutingConfig::default()
+            }),
+        };
+        let missing =
+            inspect_browser_split_routing_for_paths(&missing_store, &plist_path, true, false);
+        assert_eq!(missing.status, "profile_missing");
+        assert_eq!(missing.default_domains, expected);
+
+        // unsupported_os state
+        let unsupported =
+            inspect_browser_split_routing_for_paths(&missing_store, &plist_path, false, false);
+        assert_eq!(unsupported.status, "unsupported_os");
+        assert_eq!(unsupported.default_domains, expected);
+
+        // Serializes as camelCase `defaultDomains`
+        let json = serde_json::to_value(&missing).unwrap();
+        assert_eq!(
+            json.get("defaultDomains")
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
+            Some(expected.len())
+        );
+    }
+
+    #[test]
+    fn resolve_egress_probe_proxy_url_matches_directive_protocol() {
+        let (http_label, http_url) =
+            resolve_egress_probe_proxy_url("PROXY", "127.0.0.1", 1171).unwrap();
+        assert!(http_label.contains("PROXY"));
+        assert_eq!(http_url, "http://127.0.0.1:1171");
+
+        let (http_lower_label, http_lower_url) =
+            resolve_egress_probe_proxy_url("proxy", "127.0.0.1", 1171).unwrap();
+        assert!(http_lower_label.contains("PROXY"));
+        assert_eq!(http_lower_url, "http://127.0.0.1:1171");
+
+        let (socks_label, socks_url) =
+            resolve_egress_probe_proxy_url("SOCKS5", "127.0.0.1", 1171).unwrap();
+        assert!(socks_label.contains("SOCKS5"));
+        assert_eq!(socks_url, "socks5h://127.0.0.1:1171");
+
+        assert!(resolve_egress_probe_proxy_url("HTTPS", "127.0.0.1", 1171).is_err());
+    }
+
+    #[tokio::test]
+    async fn verify_egress_ip_for_directive_probes_matching_protocol_and_rejects_mismatch() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Spawn a mock HTTP-only proxy: responds 200 with expected IP to HTTP GET requests,
+        // and immediately closes non-HTTP (e.g. SOCKS5 0x05) connections.
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = http_listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n > 0 && buf[..n].starts_with(b"GET ") {
+                    let body = "198.51.100.10";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                // Non-HTTP (SOCKS5 greeting 0x05...) is dropped without response.
+            }
+        });
+
+        let mut profile = sample_egress_profile();
+        profile.proxy_port = http_port;
+
+        // PROXY directive succeeds against HTTP-only proxy.
+        let ok_http =
+            verify_egress_ip_for_directive_with_url(&profile, "PROXY", "http://example.invalid/ip")
+                .await;
+        assert!(
+            ok_http.matched,
+            "expected HTTP proxy probe to match: {ok_http:?}"
+        );
+        assert_eq!(ok_http.observed_ip.as_deref(), Some("198.51.100.10"));
+        assert!(ok_http.error.is_none());
+
+        // SOCKS5 directive fails against HTTP-only proxy with protocol-specific error.
+        let bad_socks = verify_egress_ip_for_directive_with_url(
+            &profile,
+            "SOCKS5",
+            "http://example.invalid/ip",
+        )
+        .await;
+        assert!(!bad_socks.matched);
+        let err = bad_socks.error.unwrap_or_default();
+        assert!(
+            err.contains("SOCKS5") && err.contains("socks5h://"),
+            "expected SOCKS5-specific error, got: {err}"
+        );
+        let _ = http_server.join();
+
+        // Spawn a mock SOCKS5-only listener: drops HTTP requests immediately.
+        let socks_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        let socks_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = socks_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 64];
+                let _ = stream.read(&mut buf);
+                // Not a valid HTTP response -> close connection to simulate SOCKS5-only tunnel.
+            }
+        });
+        profile.proxy_port = socks_port;
+
+        let bad_http =
+            verify_egress_ip_for_directive_with_url(&profile, "PROXY", "http://example.invalid/ip")
+                .await;
+        assert!(!bad_http.matched);
+        let err_http = bad_http.error.unwrap_or_default();
+        assert!(
+            err_http.contains("HTTP CONNECT (PROXY)") && err_http.contains("http://"),
+            "expected HTTP CONNECT (PROXY)-specific error, got: {err_http}"
+        );
+        let _ = socks_server.join();
+
+        // Invalid directive fails closed without network call.
+        let invalid =
+            verify_egress_ip_for_directive_with_url(&profile, "HTTPS", "http://example.invalid/ip")
+                .await;
+        assert!(!invalid.matched);
+        assert!(invalid
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Invalid egressPacDirective")));
     }
 }

@@ -90,6 +90,7 @@ export interface BrowserSplitRoutingConfig {
 
 export interface BrowserSplitRoutingStatus {
   config: BrowserSplitRoutingConfig;
+  defaultDomains: string[];
   status: BrowserSplitRoutingState;
   managedPlistPath: string;
   expectedPacSha256: string | null;

@@ -140,4 +140,291 @@ describe("NetworkGovernanceSection", () => {
       );
     });
   });
+
+  it("saves browser split routing config with ClashX SSOT sync toggle and policy group", async () => {
+    const saveSplitSpy = vi.spyOn(
+      networkGovernanceApi,
+      "saveBrowserSplitRouting",
+    );
+
+    render(<NetworkGovernanceSection />);
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "settings.networkGovernance.browserSplitStatusDisabled",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    const fallbackInput = screen.getByLabelText(
+      "settings.networkGovernance.browserSplitFallbackLabel",
+    );
+    fireEvent.change(fallbackInput, {
+      target: { value: "PROXY 127.0.0.1:7891; DIRECT" },
+    });
+
+    fireEvent.click(
+      screen.getByText("settings.networkGovernance.browserSplitSyncClash"),
+    );
+    const clashGroupInput = screen.getByPlaceholderText(
+      "settings.networkGovernance.browserSplitClashGroupPlaceholder",
+    );
+    fireEvent.change(clashGroupInput, { target: { value: "Google-Egress" } });
+
+    const domainsInput = screen.getByLabelText(
+      /settings\.networkGovernance\.browserSplitDomainsLabel/,
+    );
+    fireEvent.change(domainsInput, {
+      target: { value: "Google.com\n# comment\nGOOGLE.COM\nopenai.com\n" },
+    });
+
+    fireEvent.click(
+      screen.getByText("settings.networkGovernance.browserSplitSave"),
+    );
+
+    await waitFor(() => {
+      expect(saveSplitSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          egressProfileId: "or4",
+          fallbackProxy: "PROXY 127.0.0.1:7891; DIRECT",
+          domains: ["google.com", "openai.com"],
+          syncToClashOverlay: true,
+          clashPolicyGroup: "Google-Egress",
+        }),
+      );
+    });
+  });
+
+  it("auto-saves dirty browser split draft before Apply without firing a stale refresh", async () => {
+    const getSnapshotSpy = vi.spyOn(networkGovernanceApi, "getSnapshot");
+    const saveSplitSpy = vi.spyOn(
+      networkGovernanceApi,
+      "saveBrowserSplitRouting",
+    );
+    const applySplitSpy = vi.spyOn(
+      networkGovernanceApi,
+      "applyBrowserSplitRouting",
+    );
+
+    render(<NetworkGovernanceSection />);
+    await waitFor(() => {
+      expect(getSnapshotSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const fallbackInput = screen.getByLabelText(
+      "settings.networkGovernance.browserSplitFallbackLabel",
+    );
+    fireEvent.change(fallbackInput, {
+      target: { value: "PROXY 127.0.0.1:8888; DIRECT" },
+    });
+
+    fireEvent.click(
+      screen.getByText("settings.networkGovernance.browserSplitApply"),
+    );
+
+    await waitFor(() => {
+      expect(saveSplitSpy).toHaveBeenCalledTimes(1);
+      expect(applySplitSpy).toHaveBeenCalledTimes(1);
+      expect(getSnapshotSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(saveSplitSpy.mock.invocationCallOrder[0]).toBeLessThan(
+      applySplitSpy.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("auto-saves dirty browser split draft before Launch Chrome without sudo and skips intermediate refresh", async () => {
+    const getSnapshotSpy = vi.spyOn(networkGovernanceApi, "getSnapshot");
+    const saveSplitSpy = vi.spyOn(
+      networkGovernanceApi,
+      "saveBrowserSplitRouting",
+    );
+    const launchSpy = vi.spyOn(
+      networkGovernanceApi,
+      "launchChromeWithSplitPac",
+    );
+
+    render(<NetworkGovernanceSection />);
+    await waitFor(() => {
+      expect(getSnapshotSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const domainsInput = screen.getByLabelText(
+      /settings\.networkGovernance\.browserSplitDomainsLabel/,
+    );
+    fireEvent.change(domainsInput, {
+      target: { value: "google.com\nyoutube.com" },
+    });
+
+    fireEvent.click(
+      screen.getByText("settings.networkGovernance.browserSplitLaunchNoSudo"),
+    );
+
+    await waitFor(() => {
+      expect(saveSplitSpy).toHaveBeenCalledTimes(1);
+      expect(launchSpy).toHaveBeenCalledTimes(1);
+      expect(getSnapshotSpy).toHaveBeenCalledTimes(2);
+      expect(toastSuccess).toHaveBeenCalledWith(
+        expect.stringContaining(
+          "settings.networkGovernance.browserSplitLaunchedToast",
+        ),
+      );
+    });
+  });
+
+  it("clears managed policy, verifies status display, and resets domains from backend defaultDomains", async () => {
+    const clearSpy = vi.spyOn(networkGovernanceApi, "clearBrowserSplitRouting");
+    const verifySpy = vi.spyOn(
+      networkGovernanceApi,
+      "verifyBrowserSplitRouting",
+    );
+
+    render(<NetworkGovernanceSection />);
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "settings.networkGovernance.browserSplitStatusDisabled",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    const domainsInput = screen.getByLabelText(
+      /settings\.networkGovernance\.browserSplitDomainsLabel/,
+    ) as HTMLTextAreaElement;
+    fireEvent.change(domainsInput, { target: { value: "example.com" } });
+    expect(domainsInput.value).toBe("example.com");
+
+    fireEvent.click(
+      screen.getByText("settings.networkGovernance.browserSplitResetDefaults"),
+    );
+    expect(domainsInput.value).toBe(
+      [
+        "google.com",
+        "googleapis.com",
+        "gstatic.com",
+        "deepmind.google",
+        "ai.google.dev",
+      ].join("\n"),
+    );
+
+    fireEvent.click(
+      screen.getByText("settings.networkGovernance.browserSplitVerify"),
+    );
+    await waitFor(() => {
+      expect(verifySpy).toHaveBeenCalledTimes(1);
+      expect(
+        screen.getByText(
+          'settings.networkGovernance.browserSplitVerifyEgressOk:{"ip":"198.51.100.10"}',
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "settings.networkGovernance.browserSplitVerifyPolicyOk",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "settings.networkGovernance.browserSplitVerifyFallbackUp",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "Egress IP matched and Chrome managed policy is in sync",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      screen.getByText("settings.networkGovernance.browserSplitClear"),
+    );
+    await waitFor(() => {
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(
+        screen.queryByText(
+          "settings.networkGovernance.browserSplitVerifyPolicyOk",
+        ),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("disables Apply, Clear, and Launch actions when browser split routing reports unsupported_os", async () => {
+    vi.spyOn(networkGovernanceApi, "getSnapshot").mockResolvedValue({
+      luluInstalled: false,
+      luluReadable: false,
+      profiles: [
+        {
+          profile: {
+            id: "or4",
+            name: "OR4",
+            proxyHost: "127.0.0.1",
+            proxyPort: 1171,
+            expectedIp: "198.51.100.10",
+            requireLuluIsolation: false,
+            lightsail: null,
+            targets: [],
+          },
+          portListening: true,
+          tunnelPid: null,
+          targets: [],
+        },
+      ],
+      clashOverlay: {
+        clashDir: "~/.config/clash",
+        status: "missing_files",
+        outputFile: null,
+        ruleCount: null,
+        message: "Missing overlay.yaml",
+      },
+      browserSplitRouting: {
+        config: {
+          enabled: false,
+          egressProfileId: "or4",
+          egressPacDirective: "PROXY",
+          fallbackProxy: "PROXY 127.0.0.1:7890; DIRECT",
+          bypassLocal: true,
+          domains: [],
+          syncToClashOverlay: false,
+          clashPolicyGroup: null,
+        },
+        defaultDomains: ["google.com", "deepmind.google"],
+        status: "unsupported_os",
+        managedPlistPath:
+          "/Library/Managed Preferences/com.google.Chrome.plist",
+        expectedPacSha256: null,
+        appliedPacSha256: null,
+        domainCount: 0,
+        chromeRunning: false,
+        message: "Managed Chrome split routing is only supported on macOS",
+      },
+    });
+
+    render(<NetworkGovernanceSection />);
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "settings.networkGovernance.browserSplitStatusUnsupportedOs",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    expect(
+      screen.getByRole("button", {
+        name: "settings.networkGovernance.browserSplitApply",
+      }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", {
+        name: "settings.networkGovernance.browserSplitClear",
+      }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", {
+        name: "settings.networkGovernance.browserSplitLaunchNoSudo",
+      }),
+    ).toBeDisabled();
+
+    const domainsInput = screen.getByLabelText(
+      /settings\.networkGovernance\.browserSplitDomainsLabel/,
+    ) as HTMLTextAreaElement;
+    expect(domainsInput.value).toBe("google.com\ndeepmind.google");
+  });
 });

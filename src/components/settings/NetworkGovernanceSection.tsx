@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   CheckCircle2,
@@ -108,39 +108,6 @@ const DEFAULT_CHATGPT_TARGET: EgressTargetConfig = {
   ],
 };
 
-const DEFAULT_GOOGLE_SPLIT_DOMAINS: string[] = [
-  "google.com",
-  "googleapis.com",
-  "gstatic.com",
-  "googleusercontent.com",
-  "googlevideo.com",
-  "ggpht.com",
-  "gvt1.com",
-  "gvt2.com",
-  "g.co",
-  "goo.gl",
-  "youtu.be",
-  "youtube.com",
-  "ytimg.com",
-  "gmail.com",
-  "googlemail.com",
-  "recaptcha.net",
-  "withgoogle.com",
-  "deepmind.com",
-  "deepmind.google",
-  "ai.google.dev",
-  "google.dev",
-  "pki.goog",
-  "goog",
-  "google",
-  "chromium.org",
-  "android.com",
-  "firebaseapp.com",
-  "appspot.com",
-  "gcr.io",
-  "pkg.dev",
-];
-
 interface BrowserSplitDraft {
   enabled: boolean;
   egressProfileId: string;
@@ -158,7 +125,7 @@ const DEFAULT_BROWSER_SPLIT_DRAFT: BrowserSplitDraft = {
   egressPacDirective: "PROXY",
   fallbackProxy: "PROXY 127.0.0.1:7890; DIRECT",
   bypassLocal: true,
-  domainsText: DEFAULT_GOOGLE_SPLIT_DOMAINS.join("\n"),
+  domainsText: "",
   syncToClashOverlay: false,
   clashPolicyGroup: "",
 };
@@ -166,6 +133,7 @@ const DEFAULT_BROWSER_SPLIT_DRAFT: BrowserSplitDraft = {
 function configToSplitDraft(
   cfg: BrowserSplitRoutingConfig,
   fallbackProfileId: string,
+  defaultDomains: string[],
 ): BrowserSplitDraft {
   return {
     enabled: cfg.enabled,
@@ -173,10 +141,9 @@ function configToSplitDraft(
     egressPacDirective: cfg.egressPacDirective,
     fallbackProxy: cfg.fallbackProxy || "PROXY 127.0.0.1:7890; DIRECT",
     bypassLocal: cfg.bypassLocal,
-    domainsText: (cfg.domains.length > 0
-      ? cfg.domains
-      : DEFAULT_GOOGLE_SPLIT_DOMAINS
-    ).join("\n"),
+    domainsText: (cfg.domains.length > 0 ? cfg.domains : defaultDomains).join(
+      "\n",
+    ),
     syncToClashOverlay: cfg.syncToClashOverlay,
     clashPolicyGroup: cfg.clashPolicyGroup ?? "",
   };
@@ -256,7 +223,7 @@ export function NetworkGovernanceSection() {
   const [splitDraft, setSplitDraft] = useState<BrowserSplitDraft>(
     DEFAULT_BROWSER_SPLIT_DRAFT,
   );
-  const [splitDirty, setSplitDirty] = useState(false);
+  const splitDirtyRef = useRef(false);
   const [savingSplit, setSavingSplit] = useState(false);
   const [applyingSplit, setApplyingSplit] = useState(false);
   const [clearingSplit, setClearingSplit] = useState(false);
@@ -270,19 +237,15 @@ export function NetworkGovernanceSection() {
     try {
       const data = await networkGovernanceApi.getSnapshot();
       setSnapshot(data);
-      if (data.browserSplitRouting) {
-        setSplitDirty((dirty) => {
-          if (!dirty) {
-            const firstProfileId = data.profiles[0]?.profile.id ?? "";
-            setSplitDraft(
-              configToSplitDraft(
-                data.browserSplitRouting.config,
-                firstProfileId,
-              ),
-            );
-          }
-          return dirty;
-        });
+      if (data.browserSplitRouting && !splitDirtyRef.current) {
+        const firstProfileId = data.profiles[0]?.profile.id ?? "";
+        setSplitDraft(
+          configToSplitDraft(
+            data.browserSplitRouting.config,
+            firstProfileId,
+            data.browserSplitRouting.defaultDomains,
+          ),
+        );
       }
     } catch (err) {
       toast.error(String(err));
@@ -460,7 +423,9 @@ export function NetworkGovernanceSection() {
     };
   };
 
-  const handleSaveBrowserSplit = async (): Promise<boolean> => {
+  const handleSaveBrowserSplit = async (
+    skipRefresh = false,
+  ): Promise<boolean> => {
     const config = buildSplitConfig();
     if (!config) return false;
     setSavingSplit(true);
@@ -470,11 +435,14 @@ export function NetworkGovernanceSection() {
         configToSplitDraft(
           status.config,
           snapshot?.profiles[0]?.profile.id ?? "",
+          status.defaultDomains,
         ),
       );
-      setSplitDirty(false);
+      splitDirtyRef.current = false;
       toast.success(t("settings.networkGovernance.browserSplitSavedToast"));
-      void refresh();
+      if (!skipRefresh) {
+        void refresh();
+      }
       return true;
     } catch (err) {
       toast.error(String(err));
@@ -485,8 +453,8 @@ export function NetworkGovernanceSection() {
   };
 
   const handleApplyBrowserSplit = async () => {
-    if (splitDirty) {
-      const saved = await handleSaveBrowserSplit();
+    if (splitDirtyRef.current) {
+      const saved = await handleSaveBrowserSplit(true);
       if (!saved) return;
     }
     setApplyingSplit(true);
@@ -496,9 +464,10 @@ export function NetworkGovernanceSection() {
         configToSplitDraft(
           res.status.config,
           snapshot?.profiles[0]?.profile.id ?? "",
+          res.status.defaultDomains,
         ),
       );
-      setSplitDirty(false);
+      splitDirtyRef.current = false;
       toast.success(
         t("settings.networkGovernance.browserSplitAppliedToast", {
           count: res.domainCount,
@@ -520,9 +489,10 @@ export function NetworkGovernanceSection() {
         configToSplitDraft(
           status.config,
           snapshot?.profiles[0]?.profile.id ?? "",
+          status.defaultDomains,
         ),
       );
-      setSplitDirty(false);
+      splitDirtyRef.current = false;
       setSplitVerifyResult(null);
       toast.success(t("settings.networkGovernance.browserSplitClearedToast"));
       void refresh();
@@ -534,8 +504,8 @@ export function NetworkGovernanceSection() {
   };
 
   const handleLaunchChromeSplit = async () => {
-    if (splitDirty) {
-      const saved = await handleSaveBrowserSplit();
+    if (splitDirtyRef.current) {
+      const saved = await handleSaveBrowserSplit(true);
       if (!saved) return;
     }
     setLaunchingChrome(true);
@@ -1063,7 +1033,7 @@ export function NetworkGovernanceSection() {
                 value={splitDraft.egressProfileId}
                 onValueChange={(value) => {
                   setSplitDraft((d) => ({ ...d, egressProfileId: value }));
-                  setSplitDirty(true);
+                  splitDirtyRef.current = true;
                 }}
               >
                 <SelectTrigger id="browser-split-profile">
@@ -1098,7 +1068,7 @@ export function NetworkGovernanceSection() {
                     ...d,
                     egressPacDirective: value as BrowserSplitPacDirective,
                   }));
-                  setSplitDirty(true);
+                  splitDirtyRef.current = true;
                 }}
               >
                 <SelectTrigger id="browser-split-directive">
@@ -1134,7 +1104,7 @@ export function NetworkGovernanceSection() {
               value={splitDraft.fallbackProxy}
               onChange={(e) => {
                 setSplitDraft((d) => ({ ...d, fallbackProxy: e.target.value }));
-                setSplitDirty(true);
+                splitDirtyRef.current = true;
               }}
             />
           </div>
@@ -1145,7 +1115,7 @@ export function NetworkGovernanceSection() {
                 checked={splitDraft.bypassLocal}
                 onCheckedChange={(v) => {
                   setSplitDraft((d) => ({ ...d, bypassLocal: Boolean(v) }));
-                  setSplitDirty(true);
+                  splitDirtyRef.current = true;
                 }}
               />
               <span>
@@ -1161,7 +1131,7 @@ export function NetworkGovernanceSection() {
                     ...d,
                     syncToClashOverlay: Boolean(v),
                   }));
-                  setSplitDirty(true);
+                  splitDirtyRef.current = true;
                 }}
               />
               <span>
@@ -1182,7 +1152,7 @@ export function NetworkGovernanceSection() {
                   ...d,
                   clashPolicyGroup: e.target.value,
                 }));
-                setSplitDirty(true);
+                splitDirtyRef.current = true;
               }}
             />
           )}
@@ -1207,12 +1177,16 @@ export function NetworkGovernanceSection() {
                 size="sm"
                 variant="ghost"
                 className="h-7 px-2 text-xs"
+                disabled={
+                  !browserSplit || browserSplit.defaultDomains.length === 0
+                }
                 onClick={() => {
+                  if (!browserSplit) return;
                   setSplitDraft((d) => ({
                     ...d,
-                    domainsText: DEFAULT_GOOGLE_SPLIT_DOMAINS.join("\n"),
+                    domainsText: browserSplit.defaultDomains.join("\n"),
                   }));
-                  setSplitDirty(true);
+                  splitDirtyRef.current = true;
                 }}
               >
                 <RotateCcw className="mr-1 h-3 w-3" />
@@ -1226,7 +1200,7 @@ export function NetworkGovernanceSection() {
               value={splitDraft.domainsText}
               onChange={(e) => {
                 setSplitDraft((d) => ({ ...d, domainsText: e.target.value }));
-                setSplitDirty(true);
+                splitDirtyRef.current = true;
               }}
             />
           </div>
