@@ -8,7 +8,7 @@
 
 ## 2. 会话级硬纪律
 
-- 研发与测试按 `.cursor/rules/product-dev.mdc`、`.cursor/rules/test-philosophy.mdc`。
+- 研发与测试遵循平台工作流（product-dev）与验证纪律（test-philosophy）规则。
 - 默认直接执行；只有该规则列出的停机情形才先问人。业务决策不猜测；同一问题连续 3 次失败暂停、等待人工介入。
 - 提交、推送、PR、部署、发布前跑 preflight；失败修复重跑，禁止 `--no-verify`（紧急回滚除外）。
 - 含 submodule 的仓库做 worktree 操作用 `git-worktree-submodule`（`wtree.py`）；其余可用 harness 原生 worktree。
