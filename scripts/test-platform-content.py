@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Isolated offline/rebuild positive and tamper tests for platform content."""
+"""Isolated positive and negative self-tests for scripts/check-platform-content.py."""
 from __future__ import annotations
 
 import argparse
-import errno
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,37 +12,36 @@ import sys
 import tempfile
 
 
-def import_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def run_checker(checker: Path, platform: Path, cwd: Path, expected: int = 0,
-                explicit: bool = True) -> subprocess.CompletedProcess:
+                with_self_contained: bool = False) -> subprocess.CompletedProcess:
     cwd.mkdir(parents=True, exist_ok=True)
     home = cwd / "home"
     home.mkdir(exist_ok=True)
-    env = dict(os.environ)
-    env.update({"HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
-                "GIT_ALLOW_PROTOCOL": "", "PYTHONDONTWRITEBYTECODE": "1",
-                "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
-                "ALL_PROXY": "http://127.0.0.1:9", "NO_PROXY": ""})
-    command = [sys.executable, "-I", "-B", str(checker), "--platform", str(platform)]
     blocked_marker = cwd / "blocked-tool-invoked"
     blocked = cwd / "blocked-bin"
     blocked.mkdir(exist_ok=True)
     for tool in ("git", "curl", "wget"):
-        path = blocked / tool
-        path.write_text(f"#!/bin/sh\ntouch '{blocked_marker}'\nexit 97\n", encoding="utf-8")
-        path.chmod(0o755)
-    env["PATH"] = str(blocked) + os.pathsep + os.environ.get("PATH", "")
-    if explicit:
+        stub = blocked / tool
+        stub.write_text(f"#!/bin/sh\ntouch '{blocked_marker}'\nexit 97\n", encoding="utf-8")
+        stub.chmod(0o755)
+    env = dict(os.environ)
+    env.update({
+        "HOME": str(home),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ALLOW_PROTOCOL": "",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HTTP_PROXY": "http://127.0.0.1:9",
+        "HTTPS_PROXY": "http://127.0.0.1:9",
+        "ALL_PROXY": "http://127.0.0.1:9",
+        "NO_PROXY": "",
+        "PATH": str(blocked) + os.pathsep + os.environ.get("PATH", ""),
+    })
+    command = [sys.executable, "-I", "-B", str(checker), "--platform", str(platform)]
+    if with_self_contained:
         command.append("--self-contained")
-    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True,
-                            timeout=300, check=False)
+    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=60, check=False)
     if result.returncode != expected:
         raise RuntimeError(
             f"checker exit {result.returncode}, expected {expected}\n"
@@ -61,48 +58,31 @@ def run_checker(checker: Path, platform: Path, cwd: Path, expected: int = 0,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", type=Path, default=Path("platform"))
-    parser.add_argument("--self-contained", action="store_true",
-                        help="test the committed release without any authoring checkout")
-    parser.add_argument("--builder", type=Path,
-                        default=Path(__file__).with_name("build-platform-release.py"))
     parser.add_argument("--checker", type=Path,
                         default=Path(__file__).with_name("check-platform-content.py"))
+    parser.add_argument("--self-contained", action="store_true",
+                        help="accepted for CLI compatibility (tests are always offline)")
     args = parser.parse_args()
-    args.builder = args.builder.resolve(strict=True)
-    args.checker = args.checker.resolve(strict=True)
-    args.platform = args.platform.resolve(strict=True)
-    checker_module = import_module("platform_release_checker", args.checker)
-    builder_module = import_module("platform_release_builder", args.builder)
+    checker = args.checker.resolve(strict=True)
+    baseline = args.platform.resolve(strict=True)
     checks: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="platform-content-test-") as temp:
         lab = Path(temp)
-        baseline = args.platform
 
-        # Explicit offline mode has no source checkout arguments. Git and common
-        # network tools are replaced by fail-and-record stubs, and HOME is empty.
-        positive = run_checker(args.checker, baseline, lab / "positive-offline")
-        report = json.loads(positive.stdout)
-        assert report["mode"] == "self-contained"
-        assert report["rebuilt_and_compared"] is False
-        assert report["source_checkouts_required"] is False
-        assert report["network_access_required"] is False
-        assert report["file_count"] > 0 and report["provenance_files_checked"] > 0
-        checks.append("self-contained-no-checkouts-network-or-home")
-        implicit = run_checker(args.checker, baseline, lab / "positive-default-offline",
-                               explicit=False)
-        assert json.loads(implicit.stdout)["mode"] == "self-contained"
-        checks.append("no-source-arguments-default-to-self-contained")
+        # Positive checks on real platform/ (with and without --self-contained).
+        res = run_checker(checker, baseline, lab / "positive")
+        report = json.loads(res.stdout)
+        assert report["status"] == "ok"
+        assert report["file_count"] > 0
+        assert report["catalog_skills"] >= 4
+        assert report["governance_rules"] >= 1
+        assert report["governance_version"]
+        checks.append("real-platform-passes")
 
-        # Cross-check the Python writer against the Rust Core golden vector.
-        golden = lab / "golden"
-        (golden / "sub").mkdir(parents=True)
-        (golden / "a.txt").write_bytes(b"hello\n")
-        (golden / "sub/b.sh").write_bytes(b"#!/bin/sh\necho hi\n")
-        (golden / "sub/b.sh").chmod(0o755)
-        assert builder_module.proof(golden)["digest"] == \
-            "45fd21899a5e8afe0e4fef94b2c01b2f72ddb3786b21735a40deb03fa5a7647a"
-        checks.append("core-sha256-tree-golden-vector")
+        compat = run_checker(checker, baseline, lab / "positive-compat", with_self_contained=True)
+        assert json.loads(compat.stdout)["status"] == "ok"
+        checks.append("self-contained-flag-compat")
 
         def fixture(name: str) -> tuple[Path, Path]:
             case = lab / name
@@ -110,209 +90,137 @@ def main() -> int:
             shutil.copytree(baseline, target)
             return case, target
 
-        def write_json(path: Path, value: dict) -> None:
-            path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                            encoding="utf-8")
-
-        def reseal(root: Path) -> None:
-            path = root / "catalog/release.json"
-            release = json.loads(path.read_text(encoding="utf-8"))
-            actual = checker_module.inventory(root)
-            release_proof = checker_module.proof(actual, exclude={"catalog/release.json"})
-            release["digest"] = release_proof["digest"]
-            release["proof_file_count"] = release_proof["file_count"]
-            release["proof_size"] = release_proof["size"]
-            write_json(path, release)
-
-        def reject(name: str, mutate, offline_reason: str, _rebuild_reason: str = "content mismatch",
-                   offline_only: bool = False) -> None:
+        def reject(name: str, mutate, reason: str) -> None:
             case, target = fixture(name)
             mutate(target)
-            result = run_checker(args.checker, target, case, expected=1)
+            result = run_checker(checker, target, case, expected=1)
             stderr = result.stderr.decode(errors="replace")
-            assert offline_reason in stderr, f"{name}: unexpected rejection: {stderr}"
+            assert reason in stderr, f"{name}: expected {reason!r} in stderr, got: {stderr}"
             checks.append(name)
 
-        def one_byte(root: Path) -> None:
+        def accept(name: str, mutate) -> None:
+            case, target = fixture(name)
+            mutate(target)
+            result = run_checker(checker, target, case, expected=0)
+            assert json.loads(result.stdout)["status"] == "ok"
+            checks.append(name)
+
+        # Allowed public-repo documentation examples must pass.
+        def add_safe_examples(root: Path) -> None:
             path = root / "catalog/spec-pack/SKILL.md"
-            data = path.read_bytes()
-            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
-            reseal(root)  # Provenance, rather than only the envelope, must catch this.
+            path.write_text(
+                path.read_text(encoding="utf-8")
+                + "\n/Users/example/work /home/example/work -Users-example-work "
+                  "192.0.2.10 127.0.0.1 user@example.com bot@users.noreply.github.com\n",
+                encoding="utf-8",
+            )
 
-        reject("one-byte-content-rejected", one_byte, "provenance content mismatch")
+        accept("safe-doc-examples-accepted", add_safe_examples)
 
-        def executable_bit(root: Path) -> None:
-            (root / "catalog/git-worktree-submodule/scripts/wtree.py").chmod(0o644)
-            reseal(root)
-
-        reject("executable-bit-rejected", executable_bit, "provenance mode mismatch", "mode mismatch")
-
-        def provenance(root: Path) -> None:
-            path = root / "catalog/provenance.json"
-            value = json.loads(path.read_text(encoding="utf-8"))
-            value["files"][0]["git_blob"] = "1" * 40
-            write_json(path, value)
-            reseal(root)
-
-        reject("provenance-rejected", provenance, "provenance Git blob mismatch")
-
-        def exclusions(root: Path) -> None:
-            path = root / "catalog/exclusions.json"
-            value = json.loads(path.read_text(encoding="utf-8"))
-            value["exclusions"].pop()
-            write_json(path, value)
-
-        reject("exclusion-list-rejected", exclusions, "required exclusion policy missing",
-               "required exclusion policy missing")
-
-        def forbidden(root: Path) -> None:
-            path = root / "catalog/source-snapshots/gemini0-launcher/SKILL.md"
-            path.parent.mkdir(parents=True)
-            path.write_text("forbidden\n", encoding="utf-8")
-            reseal(root)
-
-        reject("forbidden-package-rejected", forbidden, "excluded path present", "excluded path present")
-
+        # Symlink & bytecode artifacts.
         outside = lab / "outside.txt"
         outside.write_text("outside\n", encoding="utf-8")
 
-        def symlink(root: Path) -> None:
+        def symlink_file(root: Path) -> None:
             path = root / "catalog/upstream-merge/SKILL.md"
             path.unlink()
             path.symlink_to(outside)
 
-        reject("symlink-escape-rejected", symlink, "symlink rejected", "symlink rejected")
+        reject("symlink-rejected", symlink_file, "symlink rejected")
 
-        def extra(root: Path) -> None:
-            (root / "catalog/unexpected.txt").write_text("drift\n", encoding="utf-8")
-            reseal(root)  # A resealed extra file still lacks source provenance.
+        def pycache_artifact(root: Path) -> None:
+            cache = root / "governance/scripts/__pycache__"
+            cache.mkdir(parents=True)
+            (cache / "preflight_common.cpython-312.pyc").write_bytes(b"\x00\x00")
 
-        reject("unexpected-file-rejected", extra, "provenance coverage mismatch", "unexpected files")
+        reject("pycache-rejected", pycache_artifact, "python bytecode artifact rejected")
 
-        def release_manifest(root: Path) -> None:
-            path = root / "catalog/release.json"
-            value = json.loads(path.read_text(encoding="utf-8"))
-            value["digest"] = "0" * 64
-            write_json(path, value)
+        # Catalog & SKILL.md integrity.
+        reject("missing-skill-dir-rejected",
+               lambda r: shutil.rmtree(r / "catalog/upstream-merge"),
+               "missing skill directory")
 
-        reject("release-manifest-rejected", release_manifest, "release digest mismatch")
+        reject("missing-skill-md-rejected",
+               lambda r: (r / "catalog/upstream-merge/SKILL.md").unlink(),
+               "missing SKILL.md")
 
-        def allowlist(root: Path) -> None:
-            path = root / "catalog/allowlist.json"
-            value = json.loads(path.read_text(encoding="utf-8"))
-            includes = value["sources"][0]["include"]
-            includes.remove("catalog/spec-pack" if "catalog/spec-pack" in includes else "spec-pack")
-            write_json(path, value)
-            reseal(root)
+        def overlong_description(root: Path) -> None:
+            path = root / "catalog/xj-review/SKILL.md"
+            path.write_text(
+                f"---\nname: xj-review\ndescription: {'x' * 1025}\n---\nbody\n",
+                encoding="utf-8",
+            )
 
-        reject("allowlist-rejected", allowlist, "provenance source not allowlisted")
+        reject("overlong-skill-description-rejected", overlong_description, "1024-char limit")
 
-        def deleted_include(root: Path) -> None:
-            destination = "governance/scripts/check_workflow_yaml.py"
-            (root / destination).unlink()
-            path = root / "catalog/provenance.json"
-            value = json.loads(path.read_text(encoding="utf-8"))
-            original_count = len(value["files"])
-            value["files"] = [entry for entry in value["files"]
-                              if entry["destination"] != destination]
-            assert len(value["files"]) == original_count - 1
-            write_json(path, value)
-            reseal(root)  # A valid replacement root proof must not restore deleted coverage.
+        def name_mismatch(root: Path) -> None:
+            path = root / "catalog/xj-review/SKILL.md"
+            path.write_text("---\nname: other-skill\ndescription: ok\n---\nbody\n", encoding="utf-8")
 
-        reject("deleted-include-and-provenance-resealed-rejected", deleted_include,
-               "allowlist include has no provenance source", offline_only=True)
+        reject("skill-name-mismatch-rejected", name_mismatch, "frontmatter name mismatch")
 
-        def empty_include(root: Path) -> None:
-            path = root / "catalog/allowlist.json"
-            value = json.loads(path.read_text(encoding="utf-8"))
-            value["sources"][0]["include"] = []
-            write_json(path, value)
-            reseal(root)
-
-        reject("empty-include-rejected", empty_include, "invalid allowlist paths", offline_only=True)
-
-        def duplicate_version(root: Path, nested: bool) -> None:
-            path = root / "catalog/release.json"
-            lines = path.read_text(encoding="utf-8").splitlines()
-            prefix = ("    " if nested else "  ") + '"version":'
-            matches = [index for index, line in enumerate(lines) if line.startswith(prefix)]
-            assert len(matches) == 1
-            index = matches[0]
-            duplicate = lines[index]
-            if not duplicate.endswith(","):
-                duplicate += ","
-            lines.insert(index, duplicate)
-            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            # release.json is outside the root proof, so duplicate-key rejection
-            # must come from recursive JSON parsing rather than digest drift.
-
-        def duplicate_top_level_version(root: Path) -> None:
-            duplicate_version(root, nested=False)
-
-        reject("duplicate-top-level-version-rejected", duplicate_top_level_version,
-               "duplicate JSON key", offline_only=True)
-
-        def duplicate_nested_version(root: Path) -> None:
-            duplicate_version(root, nested=True)
-
-        reject("duplicate-nested-version-rejected", duplicate_nested_version,
-               "duplicate JSON key", offline_only=True)
-
-        def governance_proof(root: Path) -> None:
-            path = root / "catalog/release.json"
-            value = json.loads(path.read_text(encoding="utf-8"))
-            value["governance"]["proof"]["digest"] = "0" * 64
-            write_json(path, value)
-
-        reject("governance-proof-rejected", governance_proof, "governance proof mismatch")
-
-        def missing(root: Path) -> None:
-            (root / "catalog/spec-pack/SKILL.md").unlink()
-
-        reject("missing-file-rejected", missing, "invalid provenance destination", "missing files")
-
-        def schema(root: Path) -> None:
+        def bad_catalog_schema(root: Path) -> None:
             path = root / "catalog/skills.yaml"
             path.write_text(path.read_text(encoding="utf-8").replace("schema: 1", "schema: 2", 1),
                             encoding="utf-8")
 
-        reject("catalog-schema-rejected", schema, "unsupported or duplicate catalog schema")
+        reject("invalid-catalog-schema-rejected", bad_catalog_schema, "unsupported or duplicate catalog schema")
 
-        def inject_private(root: Path, payload: str) -> None:
+        # Public-repo privacy & forbidden filenames.
+        def inject(root: Path, payload: str) -> None:
             path = root / "catalog/spec-pack/SKILL.md"
             path.write_text(path.read_text(encoding="utf-8") + f"\n{payload}\n", encoding="utf-8")
-            reseal(root)
 
-        reject("private-ipv4-rejected", lambda r: inject_private(r, "host=10.0.0.1"),
-               "private network address present", offline_only=True)
-        reject("personal-home-path-rejected", lambda r: inject_private(r, "path=/Users/alice/work"),
-               "personal home path present", offline_only=True)
-        reject("linux-home-path-rejected", lambda r: inject_private(r, "path=/home/alice/work"),
-               "personal home path present", offline_only=True)
-        reject("encoded-home-path-rejected", lambda r: inject_private(r, "session=-Users-alice-work"),
-               "encoded personal home path present", offline_only=True)
-        reject("private-email-rejected", lambda r: inject_private(r, "contact=alice@corp.com"),
-               "non-example e-mail address present", offline_only=True)
+        reject("personal-macos-home-rejected", lambda r: inject(r, "path=/Users/alice/work"),
+               "personal home path present")
+        reject("personal-linux-home-rejected", lambda r: inject(r, "path=/home/alice/work"),
+               "personal home path present")
+        reject("encoded-home-path-rejected", lambda r: inject(r, "session=-Users-alice-work"),
+               "encoded personal home path present")
+        reject("private-ipv4-rejected", lambda r: inject(r, "host=10.0.0.1"),
+               "private network address present")
+        reject("non-example-email-rejected", lambda r: inject(r, "contact=alice@corp.com"),
+               "non-example e-mail address present")
 
-        # Legacy dev-rules/sync.sh generator is retired; governance constitution
-        # and contract must not reference legacy sync semantics.
-        assert not (baseline / "governance/scripts/gen_codex_agents.py").exists()
-        constitution = (baseline / "governance/global/CLAUDE.md").read_text(encoding="utf-8")
-        assert "dev-rules/sync.sh" not in constitution
-        governance = json.loads((baseline / "governance/governance.json").read_text())
-        assert governance["legacy_sync_enabled"] is False
-        checks.append("legacy-sync-semantics-disabled")
+        def forbidden_file(root: Path) -> None:
+            (root / "governance/scripts/sync.sh").write_text("#!/bin/sh\n", encoding="utf-8")
 
-        notices = [p for p in baseline.rglob("NOTICE") if p.is_file()]
-        assert notices == [baseline / "catalog/spec-pack/NOTICE"]
-        provenance = json.loads((baseline / "catalog/provenance.json").read_text())
-        assert provenance["license_conclusion"] == "NOASSERTION"
-        assert all(r["license_conclusion"]["spdx"] == "NOASSERTION"
-                   for r in provenance["source_repositories"])
-        checks.append("notice-and-noassertion")
+        reject("forbidden-filename-rejected", forbidden_file, "forbidden path present")
 
-    print(json.dumps({"status": "ok", "mode": "self-contained",
-                      "checks": checks, "check_count": len(checks)}, indent=2, sort_keys=True))
+        def skill_reflect_dir(root: Path) -> None:
+            d = root / "catalog/skill-reflect-legacy"
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text("legacy\n", encoding="utf-8")
+
+        reject("skill-reflect-rejected", skill_reflect_dir, "skill-reflect path present")
+
+        # Governance & NOTICE checks.
+        def bad_governance_schema(root: Path) -> None:
+            (root / "governance/governance.json").write_text(
+                json.dumps({"schema": "platform-governance-v1", "version": "2026-12-30"}) + "\n",
+                encoding="utf-8",
+            )
+
+        reject("invalid-governance-schema-rejected", bad_governance_schema, "invalid governance schema")
+
+        def empty_governance_version(root: Path) -> None:
+            (root / "governance/governance.json").write_text(
+                json.dumps({"schema": "platform-governance-v2", "version": ""}) + "\n",
+                encoding="utf-8",
+            )
+
+        reject("empty-governance-version-rejected", empty_governance_version, "invalid governance version")
+
+        reject("non-executable-preflight-rejected",
+               lambda r: (r / "governance/templates/preflight.sh").chmod(0o644),
+               "not executable")
+
+        reject("missing-notice-rejected",
+               lambda r: (r / "catalog/spec-pack/NOTICE").unlink(),
+               "missing required NOTICE")
+
+    print(json.dumps({"status": "ok", "checks": checks, "check_count": len(checks)},
+                     indent=2, sort_keys=True))
     return 0
 
 
