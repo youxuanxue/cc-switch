@@ -408,8 +408,8 @@ function rustFiles(dir: string): string[] {
 describe("CI platform path coverage", () => {
   it.each([
     "platform/catalog/skills.yaml",
-    "scripts/build-platform-release.py",
-    "src-tauri/src/platform/release.rs",
+    "scripts/check-platform-content.py",
+    "src-tauri/src/platform/project.rs",
   ])(
     "routes %s to offline content, backend, and real browser checks",
     (file) => {
@@ -431,7 +431,7 @@ describe("CI platform path coverage", () => {
     },
   );
 
-  it("runs offline content and real builder publication tests without authoring checkouts", () => {
+  it("runs offline content validation and tests without authoring checkouts", () => {
     const job = workflow.jobs.platform;
     expect(job.if).toBe("needs.changes.outputs.platform == 'true'");
     expect(workflow.jobs["ci-gate"].needs).toContain("platform");
@@ -440,7 +440,7 @@ describe("CI platform path coverage", () => {
       "python3 -I -B scripts/check-platform-content.py --self-contained --platform platform",
     );
     expect(commands).toContain(
-      "python3 -I -B scripts/test-platform-content.py --self-contained --platform platform --builder scripts/build-platform-release.py",
+      "python3 -I -B scripts/test-platform-content.py --self-contained --platform platform",
     );
     expect(commands).not.toContain("--skills");
     expect(commands).not.toContain("--rules");

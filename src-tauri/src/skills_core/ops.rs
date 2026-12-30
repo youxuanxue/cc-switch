@@ -6,14 +6,14 @@ use sha2::{Digest, Sha256};
 
 use crate::database::Database;
 use crate::error::AppError;
-use crate::services::skill::{skill_state_read_guard, skill_state_write_guard, SkillService};
+use crate::services::skill::{skill_state_write_guard, SkillService};
 
 use super::agent::{parse_agents, remove_dir_symlink, sanitize_skill_name, AgentToken};
-use super::catalog::{load_catalog, CatalogSkill, LoadedCatalog};
+use super::catalog::{load_catalog, LoadedCatalog};
 use super::state::{
-    clear_marker, load_state, marker_path, require_open, save_state, write_marker, CatalogRef,
-    ControlState, DoctorReport, FirstOpenPreview, LibraryEntry, LibrarySkill, NameConflict,
-    Projection, SkillCandidate,
+    clear_marker, load_state, require_open, save_state, write_marker, CatalogRef, ControlState,
+    DoctorReport, FirstOpenPreview, LibraryEntry, LibrarySkill, NameConflict, Projection,
+    SkillCandidate,
 };
 
 pub fn preview_first_open(_db: &Database, agents: &[String]) -> Result<FirstOpenPreview, AppError> {
@@ -113,12 +113,6 @@ pub fn open(db: &Database, agents: &[String], skills: &[String]) -> Result<(), A
                 } else {
                     None
                 },
-                source: if cand.provenance == "catalog-managed" {
-                    installation_source(&cand.name, &catalog)?
-                } else {
-                    None
-                },
-                proof: Some(tree_proof(&library_skill_dir(&cand.name)?)?),
             });
         }
         project_all_with_claimed(
@@ -159,8 +153,6 @@ pub fn install(db: &Database, names: &[String]) -> Result<(), AppError> {
                 snapshot.created.push(name.clone());
             }
             let hash = content_hash(&library_skill_dir(&name)?)?;
-            let proof = tree_proof(&library_skill_dir(&name)?)?;
-            let source = catalog_source(skill, &catalog)?;
             upsert_library(
                 &mut state,
                 LibraryEntry {
@@ -168,8 +160,6 @@ pub fn install(db: &Database, names: &[String]) -> Result<(), AppError> {
                     provenance: "catalog-managed".into(),
                     content_hash: hash,
                     catalog_revision: Some(catalog.revision.clone()),
-                    source: Some(source),
-                    proof: Some(proof),
                 },
             );
         }
@@ -414,8 +404,6 @@ pub fn import_paths(db: &Database, paths: &[PathBuf]) -> Result<(), AppError> {
                     provenance: "local-draft".into(),
                     content_hash: hash,
                     catalog_revision: None,
-                    source: None,
-                    proof: Some(tree_proof(&dest)?),
                 },
             );
         }
@@ -590,10 +578,8 @@ pub fn refresh_bundled_skills(
             ingest_skill(src_dir, name)?;
             let dir = library_skill_dir(name)?;
             let hash = content_hash(&dir)?;
-            let proof = tree_proof(&dir)?;
             if let Some(slot) = state.library.iter_mut().find(|s| s.name == *name) {
                 slot.content_hash = hash;
-                slot.proof = Some(proof);
             }
         }
         project_all_with_prior(&state, &prior)?;
@@ -636,7 +622,6 @@ pub fn save_local_draft(db: &Database, name: &str, body: &str) -> Result<(), App
         let hash = content_hash(&dir)?;
         if let Some(slot) = state.library.iter_mut().find(|s| s.name == name) {
             slot.content_hash = hash;
-            slot.proof = Some(tree_proof(&dir)?);
         }
         project_all_with_prior(&state, &prior)?;
         save_state(db, &state)?;
@@ -720,657 +705,9 @@ pub fn doctor_json(db: &Database) -> Result<String, AppError> {
     serde_json::to_string_pretty(&report).map_err(|e| AppError::JsonSerialize { source: e })
 }
 
-/// Adapt the real skills_core_v1 ledger to portable-profile-v1. This is a
-/// read-only projection: no catalog discovery, directory creation or Git fetch.
-pub fn export_portable_profile(
-    db: &Database,
-    frozen_catalogs: &[crate::platform::profile::FrozenCatalog],
-) -> Result<crate::platform::profile::PortableProfile, AppError> {
-    let _guard = skill_state_read_guard();
-    let state = load_state(db)?;
-    let mut members = Vec::with_capacity(state.library.len());
-    for entry in &state.library {
-        let actual_proof = tree_proof(&library_skill_dir(&entry.name)?)?;
-        if entry
-            .proof
-            .as_deref()
-            .is_some_and(|proof| proof != actual_proof.as_str())
-        {
-            return Err(AppError::Conflict(format!(
-                "库副本已偏离安装时证明: {}",
-                entry.name
-            )));
-        }
-        members.push(crate::platform::profile::SkillsStateMember {
-            name: entry.name.clone(),
-            provenance: entry.provenance.clone(),
-            catalog_revision: entry.catalog_revision.clone(),
-            digest: actual_proof,
-            source: entry.source.clone(),
-        });
-    }
-    let snapshot = crate::platform::profile::SkillsStateSnapshot {
-        catalog: crate::platform::profile::CatalogRef {
-            repo: state.catalog_ref.repo,
-            revision: state.catalog_ref.revision,
-        },
-        follow_catalog: state.follow_catalog,
-        members,
-    };
-    crate::platform::profile::build_profile_with_catalogs(&snapshot, frozen_catalogs)
-        .map_err(|error| AppError::InvalidInput(error.to_string()))
-}
-
-/// Canonical semantic Core state used by the platform prestate proof. Missing
-/// and explicitly closed legacy JSON therefore have the same meaning.
-pub fn portable_state(db: &Database) -> Result<ControlState, AppError> {
-    let _guard = skill_state_read_guard();
-    load_state(db)
-}
-
-/// Check the merged managed target state without consulting the live catalog.
-/// Profile members must match exactly; retained drafts/managed members and their
-/// projections are verified rather than required to disappear.
-pub fn portable_profile_matches(
-    db: &Database,
-    plan: &crate::platform::profile::PortablePlan,
-) -> Result<bool, AppError> {
-    plan.validate()
-        .map_err(|error| AppError::InvalidInput(error.to_string()))?;
-    let _guard = skill_state_read_guard();
-    let state = load_state(db)?;
-    if plan
-        .targets
-        .iter()
-        .any(|target| !state.in_use_agents.contains(&target.agent))
-        || state.follow_catalog != plan.profile.follow_catalog
-        || state.catalog_ref.repo != plan.profile.catalog.repo
-        || state.catalog_ref.revision != plan.profile.catalog.revision
-    {
-        return Ok(false);
-    }
-    let library = library_root()?;
-    for entry in &state.library {
-        let dir = library.join(&entry.name);
-        if !is_real_directory(&dir)
-            || content_hash(&dir)? != entry.content_hash
-            || entry.proof.as_deref() != Some(tree_proof(&dir)?.as_str())
-        {
-            return Ok(false);
-        }
-        for agent in &state.in_use_agents {
-            let token = AgentToken::parse(agent)?;
-            if !projection_matches(token, &token.projection_root()?.join(&entry.name), &dir)? {
-                return Ok(false);
-            }
-        }
-    }
-    for member in &plan.profile.members {
-        let Some(entry) = state.library.iter().find(|entry| entry.name == member.name) else {
-            return Ok(false);
-        };
-        if entry.provenance != "catalog-managed"
-            || entry.catalog_revision.as_deref() != Some(member.catalog_revision.as_str())
-            || entry.source.as_ref() != Some(&member.source)
-            || entry.proof.as_deref() != Some(member.digest.as_str())
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PortableRollbackLayout {
-    pub library_root_existed: bool,
-    pub projection_roots_existed: BTreeMap<String, bool>,
-}
-
-/// Validate a merge without writing. Existing workset members and projections
-/// must be clean and Core-owned. A profile member may already exist only with
-/// the exact catalog provenance, source, revision and proof; this operation is a
-/// restore/merge, never an upgrade or draft adoption.
-pub fn validate_portable_profile_restore(
-    db: &Database,
-    plan: &crate::platform::profile::PortablePlan,
-) -> Result<(), AppError> {
-    plan.validate()
-        .map_err(|error| AppError::InvalidInput(error.to_string()))?;
-    let _guard = skill_state_read_guard();
-    let previous = load_state(db)?;
-    validate_restore_prestate(&previous, plan)
-}
-
-fn validate_restore_prestate(
-    previous: &ControlState,
-    plan: &crate::platform::profile::PortablePlan,
-) -> Result<(), AppError> {
-    let library = library_root()?;
-    if library.is_symlink() {
-        return Err(AppError::Conflict("Skills SSOT 不得是 symlink".into()));
-    }
-    validate_restore_marker(previous)?;
-    for entry in &previous.library {
-        let dir = library.join(&entry.name);
-        if !is_real_directory(&dir) {
-            return Err(AppError::Conflict(format!(
-                "库副本缺失或类型不安全: {}",
-                entry.name
-            )));
-        }
-        if content_hash(&dir)? != entry.content_hash {
-            return Err(AppError::Conflict(format!("库副本已改脏: {}", entry.name)));
-        }
-        let proof = tree_proof(&dir)?;
-        if entry.proof.as_deref() != Some(proof.as_str()) {
-            return Err(AppError::Conflict(format!(
-                "库副本证明缺失或已偏离: {}",
-                entry.name
-            )));
-        }
-    }
-    for agent in &previous.in_use_agents {
-        let token = AgentToken::parse(agent)?;
-        let root = token.projection_root()?;
-        if root.is_symlink() {
-            return Err(AppError::Conflict(format!(
-                "投影根是外来 symlink: {}",
-                root.display()
-            )));
-        }
-        for entry in &previous.library {
-            let dest = root.join(&entry.name);
-            if !projection_matches(token, &dest, &library.join(&entry.name))? {
-                return Err(AppError::Conflict(format!(
-                    "已有投影缺失或非 Core 所有: {agent}/{}",
-                    entry.name
-                )));
-            }
-        }
-    }
-
-    let agents = merged_agents(previous, plan);
-    for member in &plan.profile.members {
-        if let Some(existing) = previous
-            .library
-            .iter()
-            .find(|entry| entry.name == member.name)
-        {
-            if existing.provenance != "catalog-managed"
-                || existing.catalog_revision.as_deref() != Some(member.catalog_revision.as_str())
-                || existing.source.as_ref() != Some(&member.source)
-                || existing.proof.as_deref() != Some(member.digest.as_str())
-            {
-                return Err(AppError::Conflict(format!(
-                    "同名成员的 provenance/source/proof 不同，拒绝覆盖: {}",
-                    member.name
-                )));
-            }
-        } else if library.join(&member.name).symlink_metadata().is_ok() {
-            return Err(AppError::Conflict(format!(
-                "外来库目录已占用: {}",
-                member.name
-            )));
-        }
-    }
-    for agent in &agents {
-        let token = AgentToken::parse(agent)?;
-        let root = token.projection_root()?;
-        if root.is_symlink() {
-            return Err(AppError::Conflict(format!(
-                "投影根是外来 symlink: {}",
-                root.display()
-            )));
-        }
-        let was_selected = previous.in_use_agents.contains(agent);
-        for entry in &previous.library {
-            if !was_selected && root.join(&entry.name).symlink_metadata().is_ok() {
-                return Err(AppError::Conflict(format!(
-                    "新 Agent 投影已占用: {agent}/{}",
-                    entry.name
-                )));
-            }
-        }
-        for member in &plan.profile.members {
-            let existed = previous
-                .library
-                .iter()
-                .any(|entry| entry.name == member.name && previous.in_use_agents.contains(agent));
-            if !existed && root.join(&member.name).symlink_metadata().is_ok() {
-                return Err(AppError::Conflict(format!(
-                    "外来投影已占用: {agent}/{}",
-                    member.name
-                )));
-            }
-        }
-    }
-    for target in &plan.targets {
-        let token = AgentToken::parse(&target.agent)?;
-        if token.projection_root()?.as_path() != Path::new(&target.path) {
-            return Err(AppError::Conflict(format!(
-                "Agent adapter 路径已变化: {}",
-                target.agent
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_restore_marker(previous: &ControlState) -> Result<(), AppError> {
-    let bytes = match fs::read(marker_path()) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(AppError::io(marker_path(), error)),
-    };
-    if !previous.is_open() {
-        return Err(AppError::Conflict(
-            "closed Core 存在 stale marker，拒绝接管".into(),
-        ));
-    }
-    let marker: super::state::MarkerFile = serde_json::from_slice(&bytes)
-        .map_err(|_| AppError::Conflict("Skills marker 损坏".into()))?;
-    if marker.schema != 1
-        || marker.owner != "cc-switch"
-        || marker.catalog_ref.repo != previous.catalog_ref.repo
-        || marker.catalog_ref.revision != previous.catalog_ref.revision
-        || marker.in_use_agents != previous.in_use_agents
-        || marker.follow_catalog != previous.follow_catalog
-    {
-        return Err(AppError::Conflict("Skills marker 与既有账本不一致".into()));
-    }
-    Ok(())
-}
-
-fn merged_agents(
-    previous: &ControlState,
-    plan: &crate::platform::profile::PortablePlan,
-) -> Vec<String> {
-    let mut agents = previous.in_use_agents.clone();
-    for target in &plan.targets {
-        if !agents.contains(&target.agent) {
-            agents.push(target.agent.clone());
-        }
-    }
-    agents.sort();
-    agents.dedup();
-    agents
-}
-
 fn is_real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-}
-
-fn same_library_entry(left: &LibraryEntry, right: &LibraryEntry) -> bool {
-    serde_json::to_value(left).ok() == serde_json::to_value(right).ok()
-}
-
-/// Merge a portable profile through the existing Core library, projection,
-/// ledger and marker writers. Members outside the profile remain untouched;
-/// all newly created members/projections are one all-or-nothing batch.
-pub fn restore_portable_profile(
-    db: &Database,
-    plan: &crate::platform::profile::PortablePlan,
-    packages: &BTreeMap<String, PathBuf>,
-) -> Result<(), AppError> {
-    plan.validate()
-        .map_err(|error| AppError::InvalidInput(error.to_string()))?;
-    let _guard = skill_state_write_guard();
-    let previous = load_state(db)?;
-    validate_restore_prestate(&previous, plan)?;
-    for member in &plan.profile.members {
-        let source = packages.get(&member.name).ok_or_else(|| {
-            AppError::InvalidInput(format!("package_unavailable: {}", member.name))
-        })?;
-        if tree_proof(source)? != member.digest {
-            return Err(AppError::Conflict(format!(
-                "离线包证明不匹配: {}",
-                member.name
-            )));
-        }
-    }
-
-    let mut next = previous.clone();
-    next.in_use_agents = merged_agents(&previous, plan);
-    next.follow_catalog = plan.profile.follow_catalog;
-    next.catalog_ref = CatalogRef {
-        repo: plan.profile.catalog.repo.clone(),
-        revision: plan.profile.catalog.revision.clone(),
-    };
-    let mut created = Vec::new();
-    let result = (|| {
-        for member in &plan.profile.members {
-            if previous
-                .library
-                .iter()
-                .any(|entry| entry.name == member.name)
-            {
-                continue;
-            }
-            let source = packages.get(&member.name).expect("validated package");
-            ingest_skill(source, &member.name)?;
-            created.push(member.name.clone());
-            crate::platform::transaction::test_failpoint("profile_first_publish");
-            if crate::platform::transaction::test_error("profile_after_first_publish") {
-                return Err(AppError::Message(
-                    "injected profile ordinary failure".into(),
-                ));
-            }
-            let dir = library_skill_dir(&member.name)?;
-            next.library.push(LibraryEntry {
-                name: member.name.clone(),
-                provenance: "catalog-managed".into(),
-                content_hash: content_hash(&dir)?,
-                catalog_revision: Some(member.catalog_revision.clone()),
-                source: Some(member.source.clone()),
-                proof: Some(tree_proof(&dir)?),
-            });
-        }
-        project_all(&next)?;
-        save_state(db, &next)?;
-        write_marker(&next)
-    })();
-    if let Err(error) = result {
-        rollback_partial_profile(db, &previous, &next, &created, plan).map_err(|rollback| {
-            AppError::Message(format!("{error}; profile rollback failed: {rollback}"))
-        })?;
-        return Err(error);
-    }
-    Ok(())
-}
-
-/// Roll back only artifacts that this merge could have created. Retained
-/// members, their projections and unrelated foreign files are never removed.
-/// Every step is retry-safe after SIGKILL; foreign replacements fail closed.
-pub fn rollback_portable_profile(
-    db: &Database,
-    plan: &crate::platform::profile::PortablePlan,
-    layout: &PortableRollbackLayout,
-    previous_state: &serde_json::Value,
-) -> Result<(), AppError> {
-    plan.validate()
-        .map_err(|error| AppError::InvalidInput(error.to_string()))?;
-    let _guard = skill_state_write_guard();
-    let previous_state: ControlState = serde_json::from_value(previous_state.clone())
-        .map_err(|_| AppError::Conflict("原 Core 账本备份损坏".into()))?;
-    let previous = &previous_state;
-    let current = load_state(db)?;
-    let agents = merged_agents(previous, plan);
-    if current
-        .in_use_agents
-        .iter()
-        .any(|agent| !agents.contains(agent))
-        || current.library.iter().any(|entry| {
-            !previous.library.iter().any(|old| old.name == entry.name)
-                && !plan
-                    .profile
-                    .members
-                    .iter()
-                    .any(|member| member.name == entry.name)
-        })
-    {
-        return Err(AppError::Conflict(
-            "Core 已偏离 operation-pinned merge，拒绝自动回滚".into(),
-        ));
-    }
-    for entry in &current.library {
-        if let Some(original) = previous
-            .library
-            .iter()
-            .find(|original| original.name == entry.name)
-        {
-            if !same_library_entry(entry, original) {
-                return Err(AppError::Conflict(format!(
-                    "原账本成员已被外部修改: {}",
-                    entry.name
-                )));
-            }
-        } else if let Some(member) = plan
-            .profile
-            .members
-            .iter()
-            .find(|member| member.name == entry.name)
-        {
-            if entry.provenance != "catalog-managed"
-                || entry.catalog_revision.as_deref() != Some(member.catalog_revision.as_str())
-                || entry.source.as_ref() != Some(&member.source)
-                || entry.proof.as_deref() != Some(member.digest.as_str())
-            {
-                return Err(AppError::Conflict(format!(
-                    "新账本成员已偏离批准身份: {}",
-                    entry.name
-                )));
-            }
-        }
-    }
-    let library = library_root()?;
-    for entry in &previous.library {
-        let dir = library.join(&entry.name);
-        if !is_real_directory(&dir)
-            || content_hash(&dir)? != entry.content_hash
-            || entry.proof.as_deref() != Some(tree_proof(&dir)?.as_str())
-        {
-            return Err(AppError::Conflict(format!(
-                "原工作集副本已偏离: {}",
-                entry.name
-            )));
-        }
-    }
-    for member in &plan.profile.members {
-        if previous
-            .library
-            .iter()
-            .any(|entry| entry.name == member.name)
-        {
-            continue;
-        }
-        let dir = library.join(&member.name);
-        if dir.symlink_metadata().is_ok()
-            && (!is_real_directory(&dir) || tree_proof(&dir)? != member.digest)
-        {
-            return Err(AppError::Conflict(format!(
-                "新库副本已偏离批准证明: {}",
-                member.name
-            )));
-        }
-    }
-
-    // Remove only projections absent from the original (agent, member) matrix.
-    for agent in &agents {
-        let token = AgentToken::parse(agent)?;
-        let root = token.projection_root()?;
-        let copy = token.requires_copy_projection();
-        let mut names = previous
-            .library
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect::<Vec<_>>();
-        names.extend(
-            plan.profile
-                .members
-                .iter()
-                .map(|member| member.name.clone()),
-        );
-        names.sort();
-        names.dedup();
-        for name in names {
-            let originally_projected = previous.in_use_agents.contains(agent)
-                && previous.library.iter().any(|entry| entry.name == name);
-            let link = root.join(&name);
-            let dir = library.join(&name);
-            if copy {
-                if originally_projected {
-                    match fs::symlink_metadata(&link) {
-                        Ok(metadata) if is_real_directory(&link) && metadata.is_dir() => {
-                            if content_hash(&link)? != content_hash(&dir)? {
-                                return Err(AppError::Conflict(format!(
-                                    "原投影已被外来目录替换: {}",
-                                    link.display()
-                                )));
-                            }
-                        }
-                        Ok(_) => {
-                            return Err(AppError::Conflict(format!(
-                                "原投影已被外来文件替换: {}",
-                                link.display()
-                            )))
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            copy_dir(&dir, &link)?;
-                        }
-                        Err(error) => return Err(AppError::io(&link, error)),
-                    }
-                } else if link.symlink_metadata().is_ok() {
-                    if !is_real_directory(&link) || content_hash(&link)? != content_hash(&dir)? {
-                        return Err(AppError::Conflict(format!(
-                            "新投影已被外来文件替换: {}",
-                            link.display()
-                        )));
-                    }
-                    fs::remove_dir_all(&link).map_err(|error| AppError::io(&link, error))?;
-                    crate::platform::transaction::test_failpoint("rollback_first_remove");
-                }
-                continue;
-            }
-            if originally_projected {
-                match fs::symlink_metadata(&link) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        if fs::read_link(&link).ok().as_ref() != Some(&dir) {
-                            return Err(AppError::Conflict(format!(
-                                "原投影已被外来链接替换: {}",
-                                link.display()
-                            )));
-                        }
-                    }
-                    Ok(_) => {
-                        return Err(AppError::Conflict(format!(
-                            "原投影已被外来文件替换: {}",
-                            link.display()
-                        )))
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        symlink_dir(&dir, &link)?;
-                    }
-                    Err(error) => return Err(AppError::io(&link, error)),
-                }
-            } else if link.symlink_metadata().is_ok() {
-                if fs::read_link(&link).ok().as_ref() != Some(&dir) {
-                    return Err(AppError::Conflict(format!(
-                        "新投影已被外来文件替换: {}",
-                        link.display()
-                    )));
-                }
-                remove_dir_symlink(&link)?;
-                crate::platform::transaction::test_failpoint("rollback_first_remove");
-            }
-        }
-    }
-    for member in &plan.profile.members {
-        if previous
-            .library
-            .iter()
-            .any(|entry| entry.name == member.name)
-        {
-            continue;
-        }
-        let dir = library.join(&member.name);
-        if dir.symlink_metadata().is_ok() {
-            fs::remove_dir_all(&dir).map_err(|error| AppError::io(&dir, error))?;
-        }
-    }
-    save_state(db, previous)?;
-    if previous.is_open() {
-        write_marker(previous)?;
-    } else {
-        clear_marker()?;
-    }
-    if !layout.library_root_existed
-        && library.is_dir()
-        && fs::read_dir(&library)
-            .map_err(|error| AppError::io(&library, error))?
-            .next()
-            .is_none()
-    {
-        fs::remove_dir(&library).map_err(|error| AppError::io(&library, error))?;
-    }
-    for agent in &agents {
-        if layout.projection_roots_existed.get(agent) == Some(&false) {
-            let root = AgentToken::parse(agent)?.projection_root()?;
-            if root.is_dir()
-                && fs::read_dir(&root)
-                    .map_err(|error| AppError::io(&root, error))?
-                    .next()
-                    .is_none()
-            {
-                fs::remove_dir(&root).map_err(|error| AppError::io(&root, error))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn rollback_partial_profile(
-    db: &Database,
-    previous: &ControlState,
-    attempted: &ControlState,
-    created: &[String],
-    plan: &crate::platform::profile::PortablePlan,
-) -> Result<(), AppError> {
-    let library = library_root()?;
-    let mut names = attempted
-        .library
-        .iter()
-        .map(|entry| entry.name.clone())
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    for agent in &attempted.in_use_agents {
-        let token = AgentToken::parse(agent)?;
-        let root = token.projection_root()?;
-        for name in &names {
-            let was_original = previous.in_use_agents.contains(agent)
-                && previous.library.iter().any(|entry| &entry.name == name);
-            if was_original {
-                continue;
-            }
-            let link = root.join(name);
-            let dir = library.join(name);
-            if token.requires_copy_projection() {
-                if is_real_directory(&link)
-                    && is_real_directory(&dir)
-                    && content_hash(&link)? == content_hash(&dir)?
-                {
-                    fs::remove_dir_all(&link).map_err(|error| AppError::io(&link, error))?;
-                }
-            } else if fs::read_link(&link).ok().as_ref() == Some(&dir) {
-                remove_dir_symlink(&link)?;
-            }
-        }
-    }
-    for name in created {
-        let dir = library.join(name);
-        if dir.symlink_metadata().is_ok() {
-            let approved = plan
-                .profile
-                .members
-                .iter()
-                .find(|member| &member.name == name)
-                .ok_or_else(|| AppError::Conflict(format!("回滚成员不在批准计划中: {name}")))?;
-            if !is_real_directory(&dir) || tree_proof(&dir)? != approved.digest {
-                return Err(AppError::Conflict(format!(
-                    "新建库副本已偏离批准证明，拒绝删除: {}",
-                    dir.display()
-                )));
-            }
-            fs::remove_dir_all(&dir).map_err(|error| AppError::io(&dir, error))?;
-        }
-    }
-    save_state(db, previous)?;
-    if previous.is_open() {
-        write_marker(previous)
-    } else {
-        clear_marker()
-    }
 }
 
 fn build_first_open_preview(
@@ -1768,7 +1105,7 @@ fn project_all_with_claimed(
 
 /// Whether a projection currently holds the exact Core library copy for this
 /// agent: symlink agents compare the link target, copy agents compare content.
-pub(crate) fn projection_matches(
+fn projection_matches(
     token: AgentToken,
     dest: &Path,
     library_dir: &Path,
@@ -1983,13 +1320,9 @@ fn apply_catalog_updates(
         let src = catalog.materialize_source(skill)?;
         ingest_skill(&src, name)?;
         let hash = content_hash(&library_skill_dir(name)?)?;
-        let proof = tree_proof(&library_skill_dir(name)?)?;
-        let source = catalog_source(skill, catalog)?;
         if let Some(slot) = state.library.iter_mut().find(|s| s.name == *name) {
             slot.content_hash = hash;
             slot.catalog_revision = Some(catalog.revision.clone());
-            slot.source = Some(source);
-            slot.proof = Some(proof);
         }
     }
     Ok(())
@@ -2233,54 +1566,6 @@ fn upsert_library(state: &mut ControlState, entry: LibraryEntry) {
     } else {
         state.library.push(entry);
     }
-}
-
-fn installation_source(
-    name: &str,
-    catalog: &LoadedCatalog,
-) -> Result<Option<crate::platform::profile::SkillSource>, AppError> {
-    let Some(skill) = catalog.get(name) else {
-        return Ok(None);
-    };
-    catalog_source(skill, catalog).map(Some)
-}
-
-fn catalog_source(
-    skill: &CatalogSkill,
-    catalog: &LoadedCatalog,
-) -> Result<crate::platform::profile::SkillSource, AppError> {
-    use crate::platform::profile::{SkillSource, SourceKind};
-    match skill.source.kind.as_str() {
-        "self" => Ok(SkillSource {
-            kind: SourceKind::Self_,
-            repo: catalog.repo.clone(),
-            revision: catalog.revision.clone(),
-            path: skill
-                .source
-                .path
-                .clone()
-                .unwrap_or_else(|| skill.name.clone()),
-        }),
-        "git" => Ok(SkillSource {
-            kind: SourceKind::Git,
-            repo: skill.source.repo.clone().ok_or_else(|| {
-                AppError::InvalidInput(format!("Git source 缺 repo: {}", skill.name))
-            })?,
-            revision: skill.source.revision.clone().ok_or_else(|| {
-                AppError::InvalidInput(format!("Git source 缺 revision: {}", skill.name))
-            })?,
-            path: skill.source.path.clone().ok_or_else(|| {
-                AppError::InvalidInput(format!("Git source 缺 path: {}", skill.name))
-            })?,
-        }),
-        other => Err(AppError::InvalidInput(format!("未知 source kind: {other}"))),
-    }
-}
-
-fn tree_proof(dir: &Path) -> Result<String, AppError> {
-    crate::platform::prove_path(dir)
-        .map(|proof| proof.digest)
-        .map_err(|error| AppError::InvalidInput(format!("技能树证明失败: {error}")))
 }
 
 fn content_hash(dir: &Path) -> Result<String, AppError> {

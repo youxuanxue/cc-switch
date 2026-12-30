@@ -1919,8 +1919,6 @@ pub fn run() {
             commands::s3_sync_fetch_remote_info,
             commands::save_file_dialog,
             commands::open_file_dialog,
-            commands::save_portable_profile_dialog,
-            commands::open_portable_profile_dialog,
             commands::open_zip_file_dialog,
             commands::create_db_backup,
             commands::list_db_backups,
@@ -1976,13 +1974,7 @@ pub fn run() {
             commands::skills_core_agents_add,
             commands::skills_core_agents_remove,
             commands::skills_core_save_local_draft,
-            // Production PlatformService adapter
-            commands::platform_export,
-            commands::platform_plan,
-            commands::platform_approve,
-            commands::platform_apply,
-            commands::platform_recover,
-            commands::platform_doctor,
+            // Platform bundled skills & project governance
             commands::platform_bundled_skills,
             commands::platform_install_bundled_skills,
             commands::platform_inspect_project,

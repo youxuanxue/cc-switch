@@ -1,9 +1,7 @@
-//! Project-lock verification for real `platform-governance-v1` content.
+//! Project-lock verification for bundled platform governance.
 //!
-//! The release envelope authenticates the complete governance tree. A sole,
-//! reviewed project lock then binds that tree to version, digest and generator.
-//! Missing/conflicting locks and every identity mismatch fail closed; no
-//! latest-version discovery or package command execution exists here.
+//! A sole project lock binds a consumer repository to a governance version.
+//! Missing/conflicting/symlinked locks and version mismatches fail closed.
 
 use std::fmt;
 use std::fs;
@@ -11,29 +9,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::release::{self, ReleaseError, ReleaseErrorKind};
-
 pub const PROJECT_LOCK_PATH: &str = ".cc-switch/governance.lock.json";
 pub const ALTERNATE_PROJECT_LOCK_PATH: &str = ".cc-switch.governance.lock.json";
-pub use super::release::GENERATOR_CONTRACT as RELEASE_GENERATOR_CONTRACT;
-
-pub const GENERATOR_ID: &str = "platform-generator";
-pub const GENERATOR_VERSION: &str = "1";
-pub const GENERATOR_CONTRACT_DIGEST: &str =
-    "b66d675f7a976fd1e88e0f61ac57f7c15e9c8d716ee6bdc5ce5cfc917648fde0";
-#[cfg(test)]
-const GENERATOR_CONTRACT_TEXT: &str =
-    "platform-generator-v1\nsource=governance\ncommands=none\nlegacy_sync=false\n";
 const MAX_LOCK_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GovernanceErrorKind {
     Format,
     Conflict,
-    Identity,
     Unsafe,
     Unavailable,
-    Drift,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,49 +35,37 @@ impl fmt::Display for GovernanceError {
 
 impl std::error::Error for GovernanceError {}
 
+/// Bundled `platform/governance/governance.json` manifest.
+/// Intentionally omits `deny_unknown_fields` so both minimal `v2` manifests and
+/// legacy `v1` manifests with extra fields parse seamlessly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GeneratorContract {
-    pub id: String,
+pub struct GovernanceManifest {
+    #[serde(default)]
+    pub schema: Option<String>,
     pub version: String,
-    pub contract_digest: String,
 }
 
-pub fn builtin_generator_contract() -> GeneratorContract {
-    GeneratorContract {
-        id: GENERATOR_ID.to_string(),
-        version: GENERATOR_VERSION.to_string(),
-        contract_digest: GENERATOR_CONTRACT_DIGEST.to_string(),
-    }
-}
-
-/// Reviewed project trust root. The envelope uses the compact release generator
-/// token; this lock retains the full contract.
+/// Reviewed consumer project lock at `.cc-switch/governance.lock.json`.
+/// Intentionally omits `deny_unknown_fields` so existing consumer repositories
+/// with legacy `{version, digest, generator_contract}` locks read and upgrade
+/// seamlessly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProjectLock {
     pub version: String,
-    pub digest: String,
-    pub generator_contract: GeneratorContract,
 }
 
 impl ProjectLock {
-    /// The lock that pins a project to the governance shipped in `envelope`.
-    pub fn for_release(envelope: &release::ReleaseEnvelope) -> Self {
+    pub fn for_version(version: impl Into<String>) -> Self {
         Self {
-            version: envelope.governance.version.clone(),
-            digest: envelope.governance.proof.digest.clone(),
-            generator_contract: builtin_generator_contract(),
+            version: version.into(),
         }
     }
 }
 
-/// A governance tree verified through the real release envelope and project lock.
+/// A governance tree verified against the project's sole lock file.
 #[derive(Debug, Clone)]
 pub struct VerifiedGovernance {
     version: String,
-    digest: String,
-    generator_contract: GeneratorContract,
     payload: PathBuf,
 }
 
@@ -101,79 +74,53 @@ impl VerifiedGovernance {
         &self.version
     }
 
-    pub fn digest(&self) -> &str {
-        &self.digest
-    }
-
-    pub fn generator_contract(&self) -> &GeneratorContract {
-        &self.generator_contract
-    }
-
     pub(crate) fn payload(&self) -> &Path {
         &self.payload
     }
 }
 
-/// Verify the sole project lock and the exact real governance package it names.
-/// `package_root` is `<platform>/governance`; its sibling release envelope is
-/// mandatory and is fully verified before any governance identity is returned.
+/// Read and validate `governance.json` from `<platform>/governance`.
+pub fn read_bundled_governance(package_root: &Path) -> Result<GovernanceManifest, GovernanceError> {
+    validate_directory(package_root, "governance_unavailable")?;
+    let bytes = read_regular(
+        &package_root.join("governance.json"),
+        MAX_LOCK_BYTES,
+        "governance_manifest_missing",
+    )?;
+    let manifest: GovernanceManifest = serde_json::from_slice(&bytes)
+        .map_err(|_| error(GovernanceErrorKind::Format, "invalid_governance_manifest"))?;
+    if let Some(schema) = manifest.schema.as_deref() {
+        if !matches!(schema, "platform-governance-v1" | "platform-governance-v2") {
+            return Err(error(
+                GovernanceErrorKind::Format,
+                "unsupported_governance_schema",
+            ));
+        }
+    }
+    validate_version(&manifest.version)?;
+    Ok(manifest)
+}
+
+/// Verify the sole project lock against the bundled governance manifest.
 pub fn verify(
     project_root: &Path,
     package_root: &Path,
 ) -> Result<VerifiedGovernance, GovernanceError> {
     validate_directory(project_root, "project_unavailable")?;
-    validate_directory(package_root, "governance_unavailable")?;
+    let manifest = read_bundled_governance(package_root)?;
     let lock_path = sole_lock(project_root)?;
     let lock_bytes = read_regular(&lock_path, MAX_LOCK_BYTES, "lock_unavailable")?;
     let lock: ProjectLock = serde_json::from_slice(&lock_bytes)
         .map_err(|_| error(GovernanceErrorKind::Format, "invalid_project_lock"))?;
-    validate_lock(&lock)?;
+    validate_version(&lock.version)?;
 
-    let platform_root = package_root
-        .parent()
-        .ok_or_else(|| error(GovernanceErrorKind::Unavailable, "release_envelope_missing"))?;
-    let envelope_path = platform_root.join("catalog/release.json");
-    let envelope =
-        release::verify_envelope(platform_root, &envelope_path).map_err(map_release_error)?;
-    let reference = envelope.governance;
-    if package_root != platform_root.join(&reference.path) {
-        return Err(error(
-            GovernanceErrorKind::Identity,
-            "governance_path_mismatch",
-        ));
-    }
-    if lock.version != reference.version {
+    if lock.version != manifest.version {
         return Err(error(GovernanceErrorKind::Conflict, "version_mismatch"));
-    }
-    if lock.digest != reference.proof.digest {
-        return Err(error(GovernanceErrorKind::Conflict, "digest_mismatch"));
-    }
-    if reference.generator_contract != RELEASE_GENERATOR_CONTRACT {
-        return Err(error(
-            GovernanceErrorKind::Conflict,
-            "generator_contract_mismatch",
-        ));
     }
     Ok(VerifiedGovernance {
         version: lock.version,
-        digest: lock.digest,
-        generator_contract: lock.generator_contract,
         payload: package_root.to_path_buf(),
     })
-}
-
-fn map_release_error(error: ReleaseError) -> GovernanceError {
-    let kind = match error.kind {
-        ReleaseErrorKind::Format => GovernanceErrorKind::Format,
-        ReleaseErrorKind::Identity => GovernanceErrorKind::Identity,
-        ReleaseErrorKind::Unsafe => GovernanceErrorKind::Unsafe,
-        ReleaseErrorKind::Unavailable => GovernanceErrorKind::Unavailable,
-        ReleaseErrorKind::Drift => GovernanceErrorKind::Drift,
-    };
-    GovernanceError {
-        kind,
-        code: error.code,
-    }
 }
 
 fn sole_lock(project_root: &Path) -> Result<PathBuf, GovernanceError> {
@@ -216,24 +163,16 @@ fn lock_exists(path: &Path) -> Result<bool, GovernanceError> {
     }
 }
 
-fn validate_lock(lock: &ProjectLock) -> Result<(), GovernanceError> {
-    if lock.version.is_empty()
-        || lock.version.len() > 128
-        || !lock
-            .version
+pub(crate) fn validate_version(version: &str) -> Result<(), GovernanceError> {
+    if version.is_empty()
+        || version.len() > 128
+        || !version
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
     {
         return Err(error(
             GovernanceErrorKind::Format,
             "invalid_governance_version",
-        ));
-    }
-    validate_hex(&lock.digest, "invalid_governance_digest")?;
-    if lock.generator_contract != builtin_generator_contract() {
-        return Err(error(
-            GovernanceErrorKind::Identity,
-            "generator_contract_mismatch",
         ));
     }
     Ok(())
@@ -260,17 +199,6 @@ fn read_regular(path: &Path, maximum: u64, code: &'static str) -> Result<Vec<u8>
     fs::read(path).map_err(|_| error(GovernanceErrorKind::Unavailable, code))
 }
 
-fn validate_hex(value: &str, code: &'static str) -> Result<(), GovernanceError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(error(GovernanceErrorKind::Format, code));
-    }
-    Ok(())
-}
-
 fn error(kind: GovernanceErrorKind, code: &'static str) -> GovernanceError {
     GovernanceError { kind, code }
 }
@@ -278,27 +206,12 @@ fn error(kind: GovernanceErrorKind, code: &'static str) -> GovernanceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::release::ReleaseEnvelope;
-    use sha2::{Digest, Sha256};
 
     fn real_platform() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .join("platform")
-    }
-
-    fn real_envelope(root: &Path) -> ReleaseEnvelope {
-        serde_json::from_slice(&fs::read(root.join("catalog/release.json")).unwrap()).unwrap()
-    }
-
-    fn lock(root: &Path) -> ProjectLock {
-        let envelope = real_envelope(root);
-        ProjectLock {
-            version: envelope.governance.version,
-            digest: envelope.governance.proof.digest,
-            generator_contract: builtin_generator_contract(),
-        }
     }
 
     fn write(path: &Path, bytes: &[u8]) {
@@ -317,10 +230,11 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("project");
             fs::create_dir(&root).unwrap();
+            let manifest = read_bundled_governance(&platform.join("governance")).unwrap();
             let fixture = Self {
                 _temp: temp,
                 root,
-                lock: lock(platform),
+                lock: ProjectLock::for_version(manifest.version),
             };
             fixture.save_lock(PROJECT_LOCK_PATH);
             fixture
@@ -338,33 +252,60 @@ mod tests {
         }
     }
 
-    fn copy_tree(source: &Path, target: &Path) {
-        let metadata = fs::symlink_metadata(source).unwrap();
-        assert!(!metadata.file_type().is_symlink());
-        if metadata.is_dir() {
-            fs::create_dir(target).unwrap();
-            for child in fs::read_dir(source).unwrap() {
-                let child = child.unwrap();
-                copy_tree(&child.path(), &target.join(child.file_name()));
-            }
-        } else {
-            fs::copy(source, target).unwrap();
-            fs::set_permissions(target, metadata.permissions()).unwrap();
-        }
-    }
-
     #[test]
-    fn verifies_real_governance_with_reviewed_project_lock() {
+    fn verifies_real_and_minimal_v2_governance_with_project_lock() {
         let platform = real_platform();
         let project = ProjectFixture::new(&platform);
         let verified = project.verify(&platform).unwrap();
-        assert_eq!(verified.version(), "2026-12-30-production.11");
-        assert_eq!(verified.digest(), project.lock.digest);
+        assert_eq!(verified.version(), project.lock.version);
         assert_eq!(verified.payload(), platform.join("governance"));
+
+        // Minimal v2 manifest fixture
+        let temp = tempfile::tempdir().unwrap();
+        let gov = temp.path().join("platform/governance");
+        write(
+            &gov.join("governance.json"),
+            br#"{"schema":"platform-governance-v2","version":"2026-12-30"}"#,
+        );
+        let v2_project = temp.path().join("repo");
+        write(
+            &v2_project.join(PROJECT_LOCK_PATH),
+            br#"{"version":"2026-12-30"}"#,
+        );
+        let verified = verify(&v2_project, &gov).unwrap();
+        assert_eq!(verified.version(), "2026-12-30");
     }
 
     #[test]
-    fn missing_and_dual_locks_fail_closed() {
+    fn legacy_locks_with_extra_fields_parse_and_minimal_lock_writes_version_only() {
+        let platform = real_platform();
+        let manifest = read_bundled_governance(&platform.join("governance")).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        write(
+            &project.join(PROJECT_LOCK_PATH),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": manifest.version,
+                "digest": "0".repeat(64),
+                "generator_contract": {
+                    "id": "platform-generator",
+                    "version": "1",
+                    "contract_digest": "a".repeat(64),
+                }
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        let verified = verify(&project, &platform.join("governance")).unwrap();
+        assert_eq!(verified.version(), manifest.version);
+
+        let serialized: serde_json::Value =
+            serde_json::to_value(ProjectLock::for_version("2026-12-30")).unwrap();
+        assert_eq!(serialized, serde_json::json!({ "version": "2026-12-30" }));
+    }
+
+    #[test]
+    fn missing_dual_and_mismatched_locks_fail_closed() {
         let platform = real_platform();
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
@@ -382,19 +323,6 @@ mod tests {
             project.verify(&platform).unwrap_err().code,
             "conflicting_locks"
         );
-    }
-
-    #[test]
-    fn lock_identity_mismatches_fail_closed() {
-        let platform = real_platform();
-
-        let mut project = ProjectFixture::new(&platform);
-        project.lock.digest = "0".repeat(64);
-        project.save_lock(PROJECT_LOCK_PATH);
-        assert_eq!(
-            project.verify(&platform).unwrap_err().code,
-            "digest_mismatch"
-        );
 
         let mut project = ProjectFixture::new(&platform);
         project.lock.version = "2099.01.01".to_string();
@@ -403,77 +331,11 @@ mod tests {
             project.verify(&platform).unwrap_err().code,
             "version_mismatch"
         );
-
-        let mut project = ProjectFixture::new(&platform);
-        project.lock.generator_contract.version = "2".to_string();
-        project.save_lock(PROJECT_LOCK_PATH);
-        assert_eq!(
-            project.verify(&platform).unwrap_err().code,
-            "generator_contract_mismatch"
-        );
-    }
-
-    #[test]
-    fn real_governance_proof_drift_is_not_hidden_by_a_matching_lock() {
-        let temp = tempfile::tempdir().unwrap();
-        let platform = temp.path().join("platform");
-        copy_tree(&real_platform(), &platform);
-        let project = ProjectFixture::new(&platform);
-        let path = platform.join("catalog/release.json");
-        let mut envelope = real_envelope(&platform);
-        envelope.governance.proof.digest = "0".repeat(64);
-        fs::write(&path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
-        assert_eq!(
-            project.verify(&platform).unwrap_err().code,
-            "governance_proof_mismatch"
-        );
-    }
-
-    #[test]
-    fn lock_has_no_machine_paths_and_denies_unknown_fields() {
-        let platform = real_platform();
-        let project = ProjectFixture::new(&platform);
-        let path = project.root.join(PROJECT_LOCK_PATH);
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        value["cache"] = serde_json::json!("/Users/example/.cache");
-        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        assert_eq!(
-            project.verify(&platform).unwrap_err().code,
-            "invalid_project_lock"
-        );
-
-        // The retired dev-rules gitlink field is no longer part of the lock.
-        let project = ProjectFixture::new(&platform);
-        let path = project.root.join(PROJECT_LOCK_PATH);
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        value["legacy_gitlink"] = serde_json::json!({
-            "path": "dev-rules",
-            "revision": "a".repeat(40),
-        });
-        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        assert_eq!(
-            project.verify(&platform).unwrap_err().code,
-            "invalid_project_lock"
-        );
-    }
-
-    #[test]
-    fn generator_contract_digest_is_pinned() {
-        assert_eq!(
-            GENERATOR_CONTRACT_DIGEST,
-            format!("{:x}", Sha256::digest(GENERATOR_CONTRACT_TEXT.as_bytes()))
-        );
-        assert_eq!(
-            format!("{}-v{}", GENERATOR_ID, GENERATOR_VERSION),
-            RELEASE_GENERATOR_CONTRACT
-        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn lock_parent_symlink_fails_closed() {
+    fn lock_parent_and_lock_file_symlinks_fail_closed() {
         let platform = real_platform();
         let project = ProjectFixture::new(&platform);
         fs::rename(
@@ -489,6 +351,15 @@ mod tests {
         assert_eq!(
             project.verify(&platform).unwrap_err().code,
             "unsafe_lock_parent"
+        );
+
+        let project2 = ProjectFixture::new(&platform);
+        let outside = project2.root.join("outside-lock.json");
+        fs::rename(project2.root.join(PROJECT_LOCK_PATH), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, project2.root.join(PROJECT_LOCK_PATH)).unwrap();
+        assert_eq!(
+            project2.verify(&platform).unwrap_err().code,
+            "symlink_lock_not_allowed"
         );
     }
 }

@@ -89,23 +89,6 @@ vi.mock("@/lib/api/skillsCore", async (importOriginal) => {
   };
 });
 
-vi.mock("@/lib/api/platform", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/api/platform")>();
-  return {
-    ...actual,
-    platformApi: {
-      ...actual.platformApi,
-      doctor: vi.fn().mockResolvedValue({
-        schema: 1,
-        pending_operation: null,
-        checks: [],
-        writer_evidence: [],
-        service: {},
-      }),
-    },
-  };
-});
-
 const renderApp = (AppComponent: ComponentType) => {
   const client = new QueryClient();
   return render(

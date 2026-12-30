@@ -58,7 +58,6 @@ jobs:
               - "scripts/check-session-live-ssot.mjs"
               - "scripts/check-skills-core-ssot.mjs"
               - "scripts/preflight.sh"
-              - "scripts/build-platform-release.py"
               - "scripts/check-platform-content.py"
               - "scripts/test-platform-content.py"
               - "platform/**"
@@ -81,15 +80,14 @@ jobs:
               - ".github/workflows/ci.yml"
             platform:
               - "platform/**"
-              - "scripts/build-platform-release.py"
               - "scripts/check-platform-content.py"
               - "scripts/test-platform-content.py"
               - "scripts/preflight.sh"
               - "src-tauri/src/platform/**"
               - "src-tauri/src/lib.rs"
               - "src/lib/api/platform.ts"
-              - "src/components/skills/PlatformPanel.tsx"
-              - "tests/components/PlatformPanel.test.tsx"
+              - "src/components/projects/ProjectsGovernancePage.tsx"
+              - "tests/components/ProjectsGovernancePage.test.tsx"
               - "tests/scripts/preflight.test.ts"
               - "tests/config/ciWorkflow.test.ts"
               - ".github/workflows/ci.yml"
@@ -317,11 +315,11 @@ jobs:
       - name: Run frontend and CI contract tests
         run: pnpm test:unit --project=node-unisolated tests/lib/registeredCommands.test.ts tests/config/ompProviderPresets.test.ts tests/components/usageProviderLabel.test.ts tests/config/ciWorkflow.test.ts
 
-  # Content changes and Rust-only platform Core changes both run the real offline
-  # checker, tamper suite, and builder publication tests. No authoring checkout,
+  # Content changes and Rust-only platform Core changes both run the offline
+  # content hygiene/privacy checker and its self-test suite. No authoring checkout,
   # package install or network.
   platform:
-    name: Platform Content (Self-Contained)
+    name: Platform Content
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.platform == 'true'
@@ -340,7 +338,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOME"
           python3 -I -B scripts/check-platform-content.py --self-contained --platform platform
-          python3 -I -B scripts/test-platform-content.py --self-contained --platform platform --builder scripts/build-platform-release.py
+          python3 -I -B scripts/test-platform-content.py --self-contained --platform platform
 
   # PR/main backend gate is Linux-only. This fork develops and smoke-tests the
   # desktop app on a local Mac; the old multi-OS cargo matrix plus the per-PR
