@@ -229,7 +229,7 @@ fn generate_plugin_files(
     Ok(files)
 }
 
-fn convert_mdc_to_agy_rule(raw: &str) -> String {
+pub(crate) fn convert_mdc_to_agy_rule(raw: &str) -> String {
     let Some((frontmatter, body)) = split_frontmatter(raw) else {
         return format!("---\ntrigger: always_on\n---\n\n{}", raw.trim_start());
     };

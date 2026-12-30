@@ -5695,7 +5695,7 @@
   "projects": {
     "title": "Project Governance",
     "listTitle": "Local Git Projects ({{count}})",
-    "description": "Syncs the bundled governance pack{{version}} to .cc-switch/governance/, .cursor/rules/, and the managed block of AGENTS.md without touching project-owned skills.",
+    "description": "Syncs the bundled governance pack{{version}} to .cc-switch/governance/, .agents/rules/, .cursor/rules/, .agents/skills/, and the managed block of AGENTS.md without touching project-owned skills.",
     "applyAll": "Apply All ({{count}})",
     "refresh": "Refresh",
     "add": "Add Project",
