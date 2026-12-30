@@ -51,7 +51,7 @@
     "size": 429,
     "skill_count": 4
   },
-  "digest": "45a73acd365322aec1a6f0f76db0c30b95257f6f0eddf2555f37c8a9ffdfed06",
+  "digest": "9fb19d128cf3dfa3994e839e51aad7750cc0530a044f490917c14954a349570e",
   "digest_algorithm": "sha256-tree-v1",
   "exclusions": "catalog/exclusions.json",
   "execution_enabled": false,
@@ -60,11 +60,11 @@
     "path": "governance",
     "proof": {
       "algorithm": "sha256-tree-v1",
-      "digest": "9f28cd8ed98852165968a5726f30e8642f2f542932f0782bd4c969adc9ef0e2a",
+      "digest": "4e0ebd142a130850795d9473fb065d33bad5a4e25e7c2df6f7af6d9c2b0b3e72",
       "file_count": 9,
-      "size": 35074
+      "size": 35064
     },
-    "version": "2026-12-29-production.10"
+    "version": "2026-12-30-production.11"
   },
   "infra_source_snapshots": [],
   "proof_file_count": 34,
@@ -74,8 +74,8 @@
     ],
     "root": "platform"
   },
-  "proof_size": 171057,
+  "proof_size": 171047,
   "provenance": "catalog/provenance.json",
   "schema": "platform-release-envelope-v1",
-  "version": "2026-12-29-production.10"
+  "version": "2026-12-30-production.11"
 }

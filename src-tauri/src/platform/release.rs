@@ -1710,10 +1710,10 @@ mod tests {
     fn verifies_committed_real_platform_content() {
         let root = real_platform();
         let report = verify(&root, &envelope_path(&root)).unwrap();
-        assert_eq!(report.version, "2026-12-29-production.10");
+        assert_eq!(report.version, "2026-12-30-production.11");
         assert_eq!(
             report.digest,
-            "45a73acd365322aec1a6f0f76db0c30b95257f6f0eddf2555f37c8a9ffdfed06"
+            "9fb19d128cf3dfa3994e839e51aad7750cc0530a044f490917c14954a349570e"
         );
         assert_eq!(report.self_packages, 4);
         assert_eq!(report.git_packages, 0);
