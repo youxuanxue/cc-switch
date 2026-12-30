@@ -312,9 +312,12 @@ fn is_global_governance_synced(platform_root: &Path, installed_agents: &[String]
     claude_ok && agy_ok
 }
 
-fn sync_global_governance_from(platform_root: &Path) -> Result<(), String> {
+fn sync_global_governance_from(
+    platform_root: &Path,
+    active_agents: &std::collections::HashSet<String>,
+) -> Result<(), String> {
     sync_global_claude_md_from(platform_root)?;
-    let agy_detected = detect_installed_skills_agents(&std::collections::HashSet::new())
+    let agy_detected = detect_installed_skills_agents(active_agents)
         .iter()
         .any(|a| a == "antigravity")
         || crate::agy_config::customizations_dir().exists();
@@ -325,9 +328,24 @@ fn sync_global_governance_from(platform_root: &Path) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn platform_sync_global_claude_md(app: tauri::AppHandle) -> Result<bool, String> {
+pub async fn platform_sync_global_claude_md(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
     let platform_root = resolve_bundled_platform_root(&app)?;
-    sync_global_governance_from(&platform_root)?;
+    let active_set = super::run_db_task::<_, String, _>(&state, move |state| {
+        let active_set = crate::skills_core::doctor(&state.db)
+            .ok()
+            .map(|doc| {
+                doc.in_use_agents
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>()
+            })
+            .unwrap_or_default();
+        Ok(active_set)
+    })
+    .await?;
+    sync_global_governance_from(&platform_root, &active_set)?;
     Ok(true)
 }
 
@@ -375,10 +393,16 @@ pub async fn platform_install_bundled_skills(
                 .map_err(|e| e.to_string())?;
         }
         if current.in_use_agents.iter().any(|a| a == "claude") {
-            let _ = sync_global_claude_md_from(&platform_root);
+            if let Err(err) = sync_global_claude_md_from(&platform_root) {
+                log::warn!("failed to sync global CLAUDE.md after bundled skills install: {err}");
+            }
         }
         if current.in_use_agents.iter().any(|a| a == "antigravity") {
-            let _ = crate::platform::agy_plugin::sync_agy_plugin(&platform_root);
+            if let Err(err) = crate::platform::agy_plugin::sync_agy_plugin(&platform_root) {
+                log::warn!(
+                    "failed to sync Antigravity platform plugin after bundled skills install: {err}"
+                );
+            }
         }
         crate::skills_core::doctor(&state.db).map_err(|e| e.to_string())
     })
@@ -802,7 +826,7 @@ mod tests {
     fn global_governance_sync_writes_claude_md_and_agy_plugin_when_present() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
-        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::create_dir_all(&home).unwrap();
         let _env = EnvVars::new()
             .set("HOME", &home)
             .set("USERPROFILE", &home)
@@ -812,7 +836,8 @@ mod tests {
         let agents = vec!["claude".to_owned(), "antigravity".to_owned()];
         assert!(!is_global_governance_synced(&platform, &agents));
 
-        sync_global_governance_from(&platform).unwrap();
+        let active_set: std::collections::HashSet<String> = agents.iter().cloned().collect();
+        sync_global_governance_from(&platform, &active_set).unwrap();
         assert!(home.join(".claude/CLAUDE.md").is_file());
         assert!(home
             .join(".gemini/config/plugins/cc-switch-platform/plugin.json")

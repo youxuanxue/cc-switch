@@ -309,13 +309,33 @@ fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
     if let Some((fm, body)) = rest.split_once("\r\n---\r\n") {
         return Some((fm, body));
     }
-    rest.strip_suffix("\n---").map(|fm| (fm, ""))
+    rest.strip_suffix("\n---")
+        .or_else(|| rest.strip_suffix("\r\n---"))
+        .map(|fm| (fm, ""))
 }
 
 fn unquote_yaml_scalar(s: &str) -> String {
-    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-    {
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
         s[1..s.len() - 1].to_owned()
     } else {
         s.to_owned()
@@ -585,7 +605,12 @@ def check_push(sub_args: list[str], target_dir: str, allow_no_verify: bool) -> s
         if tok in opts_with_arg:
             i += 2
             continue
-        if tok.startswith("-"):
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            for ch in tok[1:]:
+                if ch == "f":
+                    has_force = True
+                elif ch == "o":
+                    break
             i += 1
             continue
         positionals.append(tok)
@@ -630,7 +655,12 @@ def is_gh_pr_create(args: list[str]) -> bool:
         if tok in opts_with_arg:
             i += 2
             continue
-        if tok.startswith("-"):
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            for ch in tok[1:]:
+                if ch == "f":
+                    has_force = True
+                elif ch == "o":
+                    break
             i += 1
             continue
         pos.append(tok)
@@ -723,12 +753,14 @@ def main() -> int:
             if subcmd == "commit":
                 if not allow_no_verify and commit_has_no_verify(sub_args):
                     return deny("Blocked by cc-switch-platform hook: `--no-verify` / `-n` is disallowed on `git commit` (set ALLOW_NO_VERIFY=1 for emergency rollback).")
-                preflight_dirs.append(target_dir)
+                if not allow_no_verify:
+                    preflight_dirs.append(target_dir)
             elif subcmd == "push":
                 err = check_push(sub_args, target_dir, allow_no_verify)
                 if err:
                     return deny(err)
-                preflight_dirs.append(target_dir)
+                if not allow_no_verify:
+                    preflight_dirs.append(target_dir)
         elif exe == "gh" and is_gh_pr_create(rest[1:]):
             preflight_dirs.append(current_dir)
 
@@ -868,6 +900,15 @@ mod tests {
 
         let manual = "---\n---\nbody";
         assert!(convert_mdc_to_agy_rule(manual).contains("trigger: manual\n"));
+
+        let quoted = "---\ndescription: \"Fix \\\"quoted\\\"\"\nalwaysApply: true\n---\nbody";
+        let out_quoted = convert_mdc_to_agy_rule(quoted);
+        assert!(out_quoted.contains("description: \"Fix \\\"quoted\\\"\"\n"));
+
+        let crlf_no_body = "---\r\ndescription: \"Win\"\r\n---";
+        let out_crlf = convert_mdc_to_agy_rule(crlf_no_body);
+        assert!(out_crlf.contains("trigger: model_decision\n"));
+        assert!(out_crlf.contains("description: \"Win\"\n"));
     }
 
     #[test]
@@ -1034,6 +1075,10 @@ mod tests {
             "deny"
         );
         assert_eq!(
+            run_hook(&git_guard, hook_input("git push -uf origin main"))["decision"],
+            "deny"
+        );
+        assert_eq!(
             run_hook(&git_guard, hook_input("git push origin +HEAD:main"))["decision"],
             "deny"
         );
@@ -1061,6 +1106,13 @@ mod tests {
         assert_eq!(
             run_hook(&git_guard, hook_input("gh pr create --title t --body b"))["decision"],
             "deny"
+        );
+        assert_eq!(
+            run_hook(
+                &git_guard,
+                hook_input("ALLOW_NO_VERIFY=1 git commit --no-verify -m rollback")
+            ),
+            json!({})
         );
 
         // SessionStart drift check
