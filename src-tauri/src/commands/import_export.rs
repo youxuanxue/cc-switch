@@ -103,18 +103,6 @@ pub async fn sync_current_providers_live(state: State<'_, AppState>) -> Result<V
 // ─── File dialogs ────────────────────────────────────────────
 
 const SQL_DIALOG_EXTENSIONS: &[&str] = &["sql"];
-const PORTABLE_PROFILE_DIALOG_EXTENSIONS: &[&str] = &["json"];
-const PORTABLE_PROFILE_DIALOG_FILTER: &str = "Portable Profile (JSON)";
-
-fn resolve_json_dialog_filter(filter_title: Option<&str>) -> &str {
-    match filter_title
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-    {
-        Some(title) => title,
-        None => PORTABLE_PROFILE_DIALOG_FILTER,
-    }
-}
 
 #[tauri::command]
 pub async fn save_file_dialog<R: tauri::Runtime>(
@@ -142,41 +130,6 @@ pub async fn open_file_dialog<R: tauri::Runtime>(
         .blocking_pick_file();
 
     Ok(result.map(|p| p.to_string()))
-}
-
-/// Open a platform JSON artifact (portable profile by default, or an explicit
-/// caller-specified filter title such as frozen catalog); deliberately separate
-/// from the SQL picker.
-#[tauri::command]
-pub async fn open_portable_profile_dialog<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    #[allow(non_snake_case)] filterTitle: Option<String>,
-) -> Result<Option<String>, String> {
-    let filter_name = resolve_json_dialog_filter(filterTitle.as_deref());
-    let result = app
-        .dialog()
-        .file()
-        .add_filter(filter_name, PORTABLE_PROFILE_DIALOG_EXTENSIONS)
-        .blocking_pick_file();
-    Ok(result.map(|path| path.to_string()))
-}
-
-/// Save portable-profile JSON without changing the legacy SQL save dialog.
-#[tauri::command]
-pub async fn save_portable_profile_dialog<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    #[allow(non_snake_case)] defaultName: String,
-) -> Result<Option<String>, String> {
-    let result = app
-        .dialog()
-        .file()
-        .add_filter(
-            "Portable Profile (JSON)",
-            PORTABLE_PROFILE_DIALOG_EXTENSIONS,
-        )
-        .set_file_name(&defaultName)
-        .blocking_save_file();
-    Ok(result.map(|path| path.to_string()))
 }
 
 #[tauri::command]
@@ -310,17 +263,13 @@ pub async fn reveal_backup_location(handle: tauri::AppHandle, id: String) -> Res
 #[cfg(test)]
 mod tests {
     use super::{
-        import_config_from_file_inner, resolve_json_dialog_filter, restore_db_backup_inner,
-        run_with_database_restore_lock, PORTABLE_PROFILE_DIALOG_EXTENSIONS, SQL_DIALOG_EXTENSIONS,
+        import_config_from_file_inner, restore_db_backup_inner, run_with_database_restore_lock,
     };
     use crate::database::Database;
-    use crate::platform::transaction::{
-        CanonicalPrestate, LockRole, OperationStore, ProcessLock, TransactionError,
-    };
+    use crate::platform::lock::{LockError, LockRole, ProcessLock};
     use crate::services::sync_protocol::sync_mutex;
     use crate::store::AppState;
     use crate::test_support::EnvVars;
-    use serde_json::json;
     use serial_test::serial;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
@@ -396,62 +345,6 @@ mod tests {
         );
     }
 
-    fn create_pending_operation(config_dir: &Path) {
-        let operation_id = uuid::Uuid::new_v4().to_string();
-        let operation_root = config_dir
-            .join("platform/device/operations")
-            .join(&operation_id);
-        std::fs::create_dir_all(&operation_root).expect("create pending operation root");
-        let prestate = CanonicalPrestate::new(Vec::new()).expect("empty canonical prestate");
-        let journal = json!({
-            "schema": 1,
-            "operation_id": operation_id,
-            "binding": {
-                "device_id": "restore-test-device",
-                "action": "platform.apply",
-                "prestate_digest": prestate.digest.clone(),
-                "params_digest": "0".repeat(64),
-                "implementation_digest": "0".repeat(64)
-            },
-            "grant_nonce": uuid::Uuid::new_v4(),
-            "prestate": prestate,
-            "phase": "intent_persisted",
-            "staging": null,
-            "backups": null,
-            "commit_point": null,
-            "committed_state": null,
-            "blocked_reason": null,
-            "blocked_from": null
-        });
-        std::fs::write(
-            operation_root.join("journal.json"),
-            serde_json::to_vec(&journal).expect("serialize pending journal"),
-        )
-        .expect("write pending journal");
-        assert!(matches!(
-            OperationStore::open(&config_dir.join("platform/device")).ensure_no_pending(),
-            Err(TransactionError::PendingOperation)
-        ));
-    }
-
-    #[test]
-    fn portable_profile_picker_filter_is_json_and_does_not_change_sql() {
-        assert_eq!(PORTABLE_PROFILE_DIALOG_EXTENSIONS, &["json"]);
-        assert_eq!(SQL_DIALOG_EXTENSIONS, &["sql"]);
-        assert!(PORTABLE_PROFILE_DIALOG_EXTENSIONS
-            .iter()
-            .all(|extension| !SQL_DIALOG_EXTENSIONS.contains(extension)));
-        assert_eq!(resolve_json_dialog_filter(None), "Portable Profile (JSON)");
-        assert_eq!(
-            resolve_json_dialog_filter(Some("   ")),
-            "Portable Profile (JSON)"
-        );
-        assert_eq!(
-            resolve_json_dialog_filter(Some("Frozen Catalog (JSON)")),
-            "Frozen Catalog (JSON)"
-        );
-    }
-
     #[tokio::test]
     #[serial]
     async fn manual_restore_starts_blocking_work_after_global_lock_acquisition() {
@@ -481,30 +374,6 @@ mod tests {
             .expect("restore gate should open")
             .expect("blocking restore task should complete");
         assert!(entered.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn pending_platform_operation_blocks_both_restores_without_changing_database() {
-        let home = TestHome::new();
-        let source = restore_source(&home.config_dir());
-        let state = target_state();
-        create_pending_operation(&home.config_dir());
-
-        let import_error = import_config_from_file_inner(
-            source.sql_path.to_string_lossy().into_owned(),
-            state.clone(),
-        )
-        .await
-        .expect_err("pending operation must block SQL import");
-        assert!(import_error.contains("another operation is pending"));
-        assert_marker(&state, "original");
-
-        let restore_error = restore_db_backup_inner(state.clone(), source.backup_filename.clone())
-            .await
-            .expect_err("pending operation must block backup restore");
-        assert!(restore_error.contains("another operation is pending"));
-        assert_marker(&state, "original");
     }
 
     #[tokio::test]
@@ -652,7 +521,7 @@ mod tests {
         );
         assert!(matches!(
             ProcessLock::new(lock_path.clone(), LockRole::CloudSync).try_acquire(),
-            Err(TransactionError::LockBusy)
+            Err(LockError::LockBusy)
         ));
 
         drop(platform_apply);

@@ -583,12 +583,10 @@ mod tests {
     async fn cloud_sync_waits_for_the_platform_cross_process_lock() {
         use_test_home::<WebDavBackend>("platform-lock");
         let path = crate::config::get_app_config_dir().join("platform/device/locks/platform.lock");
-        let platform = crate::platform::transaction::ProcessLock::new(
-            path,
-            crate::platform::transaction::LockRole::Desktop,
-        )
-        .acquire()
-        .expect("hold Platform lock");
+        let platform =
+            crate::platform::lock::ProcessLock::new(path, crate::platform::lock::LockRole::Desktop)
+                .acquire()
+                .expect("hold Platform lock");
         let cloud_entered = AtomicBool::new(false);
         let cloud = run_with_sync_lock(async {
             cloud_entered.store(true, Ordering::SeqCst);
@@ -607,28 +605,6 @@ mod tests {
             .expect("cloud should start after Platform unlock")
             .expect("cloud operation should succeed");
         assert!(cloud_entered.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn abandoned_platform_operation_blocks_cloud_after_lock_release() {
-        use_test_home::<WebDavBackend>("pending-operation");
-        let pending = crate::config::get_app_config_dir()
-            .join("platform/device/operations")
-            .join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&pending).expect("create abandoned operation fixture");
-        let entered = AtomicBool::new(false);
-        let result = run_with_sync_lock(async {
-            entered.store(true, Ordering::SeqCst);
-            Ok::<(), AppError>(())
-        })
-        .await;
-        assert!(matches!(result, Err(AppError::Conflict(_))));
-        assert!(!entered.load(Ordering::SeqCst));
-        std::fs::remove_dir_all(&pending).unwrap();
-        run_with_sync_lock(async { Ok::<(), AppError>(()) })
-            .await
-            .expect("verified cleanup permits later cloud operations");
     }
 
     #[tokio::test]
