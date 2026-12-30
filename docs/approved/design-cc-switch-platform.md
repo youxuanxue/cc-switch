@@ -46,7 +46,7 @@ cargo build --offline --locked --manifest-path src-tauri/Cargo.toml --bin cc-swi
 python3 -I scripts/rehearse-platform.py --skills /path/to/agent-skills --rules /path/to/dev-rules
 ```
 
-验收脚本只从本地 Git 固定对象取输入，不扫描工作区或调用外源下载。只使用自己编译的可信二进制。两个临时 HOME 使用真实 `skills open/install/sync/doctor`；第一台选 Cursor，第二台选 Codex。只转移所选成员意图，显式选定设备，不复制数据库。核对真实链接目标和内容摘要、重复同步、升级拒绝覆盖脏副本、治理摘要漂移拒绝和高风险 push 停线。任一断言失败非零退出。
+验收脚本只从本地 Git 固定对象取输入，不扫描工作区或调用外源下载。只使用自己编译的可信二进制。两个临时 HOME 使用真实 `skills open/install/sync/doctor`；第一台选 Cursor，第二台选 Codex。只转移所选成员意图，显式选定设备，不复制数据库。核对真实链接目标和内容摘要、重复同步、升级拒绝覆盖脏副本、治理摘要漂移拒绝和高风险 push 停线（注：高风险 push 机械停线已于 #88 改为人工批准）。任一断言失败非零退出。
 
 范围限制：演练不等于 WebDAV/S3 恢复，不执行任意项目脚本或主机操作。既有 Core 在无待升级版本时可以跳过脏副本检查，legacy doctor 同名计数也不能证明归属；生产切换前必须独立验证每个包和目标。验收得到的 `production_cutover: false` 不可用作接管授权。
 
