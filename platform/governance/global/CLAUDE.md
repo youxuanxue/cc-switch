@@ -17,7 +17,7 @@
 
 - 反复靠自觉遗漏的约束必须加入 preflight / 机械检查。
 - 全仓 SSOT：代码、文档/决策、多入口（CLI/Web/API/UI）与默认配置只保留一份真相；改边界/契约或新路径替代旧路径时，同 PR 同步关联处并清理退役路径，不留双轨。
-- 平台技能与治理规则统一在 `cc-switch/platform/` 维护并分发；项目自有技能留在项目内。
+- 平台技能与治理规则统一在 `cc-switch/platform/` 维护并分发；项目自有规则统一写进 `AGENTS.md`（或 `.agents/rules/*.md`），项目自有技能统一放 `.agents/skills/<name>/SKILL.md`（跨工具默认生效，不再新增 `.cursor/skills/`）。
 
 ## 4. Memory 纪律（精品柜，非日志）
 

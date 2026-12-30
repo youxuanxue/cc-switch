@@ -5695,7 +5695,7 @@
   "projects": {
     "title": "项目治理",
     "listTitle": "本地 Git 项目（{{count}}）",
-    "description": "将内置治理包{{version}}同步到项目仓库的 .cc-switch/governance/、.cursor/rules/ 与 AGENTS.md 托管段，不触碰项目自有技能。",
+    "description": "将内置治理包{{version}}同步到项目仓库的 .cc-switch/governance/、.agents/rules/、.cursor/rules/、.agents/skills/ 与 AGENTS.md 托管段，不触碰项目自有技能。",
     "applyAll": "一键应用全部（{{count}}）",
     "refresh": "刷新",
     "add": "添加项目",

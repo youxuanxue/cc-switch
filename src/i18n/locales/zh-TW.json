@@ -5695,7 +5695,7 @@
   "projects": {
     "title": "專案治理",
     "listTitle": "本機 Git 專案（{{count}}）",
-    "description": "將內建治理包{{version}}同步到專案倉庫的 .cc-switch/governance/、.cursor/rules/ 與 AGENTS.md 託管段，不觸碰專案自有技能。",
+    "description": "將內建治理包{{version}}同步到專案倉庫的 .cc-switch/governance/、.agents/rules/、.cursor/rules/、.agents/skills/ 與 AGENTS.md 託管段，不觸碰專案自有技能。",
     "applyAll": "一鍵套用全部（{{count}}）",
     "refresh": "重新整理",
     "add": "新增專案",

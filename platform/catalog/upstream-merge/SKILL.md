@@ -96,7 +96,7 @@ git merge --no-ff --no-commit "$UPSTREAM_TARGET"
 
 ## 4. 宿主项目接入契约
 
-读取项目已有的 `AGENTS.md` / `CLAUDE.md`、sentinel / contract 检查与专属 merge skill。项目有较多专属约束时，可在 `.cursor/skills/<project>-upstream-merge/SKILL.md` 集中声明并引用现有 owner：
+读取项目已有的 `AGENTS.md` / `CLAUDE.md`、sentinel / contract 检查与专属 merge skill。项目有较多专属约束时，可在 `.agents/skills/<project>-upstream-merge/SKILL.md` 集中声明并引用现有 owner：
 1. **项目核心不变量（Invariants）**：如业务架构控制面、会话活体 SSOT、定制接口等。
 2. **质量门禁矩阵（Validation）**：该项目的前后端构建、单元测试、类型检查与 Lint 命令。
 3. **冲突裁决**：哪些已删除模块由哪些新 owner 承接，哪些配置不能简单取并集。

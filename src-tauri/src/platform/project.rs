@@ -20,7 +20,9 @@ const GIT_EXCLUDE_START: &str = "# cc-switch-platform:managed:start";
 const GIT_EXCLUDE_END: &str = "# cc-switch-platform:managed:end";
 
 const RULES_OUTPUT: &str = ".cursor/rules";
-const SKILLS_OUTPUT: &str = ".cursor/skills";
+const AGY_RULES_OUTPUT: &str = ".agents/rules";
+const SKILLS_OUTPUT: &str = ".agents/skills";
+const LEGACY_SKILLS_OUTPUT: &str = ".cursor/skills";
 const GOVERNANCE_OUTPUT: &str = ".cc-switch/governance";
 const AGENTS_SOURCE: &str = "global/CLAUDE.md";
 const SUPPORT_DIRECTORIES: [&str; 2] = ["scripts", "templates"];
@@ -87,9 +89,17 @@ pub struct ProjectReport {
 struct ProjectState {
     version: String,
     rules: Vec<ManagedRule>,
+    #[serde(default)]
+    agy_rules: Vec<ManagedRule>,
     support: Vec<ManagedRule>,
     agents_block_sha256: String,
     skills: Vec<ManagedSkill>,
+    #[serde(default)]
+    skills_dir: Option<String>,
+}
+
+fn effective_skills_dir(state: &ProjectState) -> &str {
+    state.skills_dir.as_deref().unwrap_or(LEGACY_SKILLS_OUTPUT)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +223,10 @@ pub(crate) fn adopt_existing_governance_if_untracked(
         &project_root,
         &project_root.join(RULES_OUTPUT).join("rule.mdc"),
     )?;
+    validate_output_parent(
+        &project_root,
+        &project_root.join(AGY_RULES_OUTPUT).join("rule.md"),
+    )?;
 
     let lock_bytes = match read_regular(&lock_path, MAX_RULE_BYTES, "governance_lock_missing") {
         Ok(bytes) => bytes,
@@ -247,23 +261,10 @@ pub(crate) fn adopt_existing_governance_if_untracked(
     };
 
     let desired_rules = collect_rules(&package_root)?;
-    let mut rules = Vec::new();
-    for rule in &desired_rules {
-        let path = project_root.join(RULES_OUTPUT).join(&rule.managed.path);
-        match read_regular(&path, MAX_RULE_BYTES, "managed_rule_missing") {
-            Ok(bytes) => {
-                let metadata = fs::symlink_metadata(&path)
-                    .map_err(|_| error(ProjectErrorKind::Unavailable, "managed_rule_missing"))?;
-                rules.push(ManagedRule {
-                    path: rule.managed.path.clone(),
-                    sha256: sha256(&bytes),
-                    executable: is_executable(&metadata),
-                });
-            }
-            Err(err) if err.kind == ProjectErrorKind::Unavailable => {}
-            Err(err) => return Err(err),
-        }
-    }
+    let desired_agy_rules = collect_agy_rules(&desired_rules)?;
+    let rules = collect_existing_managed_rules(&project_root, RULES_OUTPUT, &desired_rules)?;
+    let agy_rules =
+        collect_existing_managed_rules(&project_root, AGY_RULES_OUTPUT, &desired_agy_rules)?;
 
     let mut support_paths = Vec::new();
     collect_regular_files(&gov_dir, 0, &mut support_paths)?;
@@ -290,9 +291,11 @@ pub(crate) fn adopt_existing_governance_if_untracked(
     let state = ProjectState {
         version: existing_lock.version,
         rules,
+        agy_rules,
         support,
         agents_block_sha256,
         skills: Vec::new(),
+        skills_dir: None,
     };
     validate_state(&state)?;
     write_device_state(device_root, &project_root, &state)?;
@@ -404,6 +407,7 @@ fn plan_canonical(
         .parent()
         .ok_or_else(|| error(ProjectErrorKind::Format, "invalid_governance_contract"))?;
     let desired_rules = collect_rules(verified.payload())?;
+    let desired_agy_rules = collect_agy_rules(&desired_rules)?;
     let desired_support = collect_support(verified.payload())?;
     let desired_skills = collect_skills(platform_root)?;
     let agents_body = read_agents_body(verified.payload())?;
@@ -415,6 +419,12 @@ fn plan_canonical(
         validate_output_parent(
             project_root,
             &project_root.join(RULES_OUTPUT).join(&rule.managed.path),
+        )?;
+    }
+    for rule in &desired_agy_rules {
+        validate_output_parent(
+            project_root,
+            &project_root.join(AGY_RULES_OUTPUT).join(&rule.managed.path),
         )?;
     }
     for file in &desired_support {
@@ -438,16 +448,23 @@ fn plan_canonical(
                 &project_root.join(RULES_OUTPUT).join(&rule.path),
             )?;
         }
+        for rule in &state.agy_rules {
+            validate_output_parent(
+                project_root,
+                &project_root.join(AGY_RULES_OUTPUT).join(&rule.path),
+            )?;
+        }
         for file in &state.support {
             validate_output_parent(
                 project_root,
                 &project_root.join(GOVERNANCE_OUTPUT).join(&file.path),
             )?;
         }
+        let prev_skills_dir = effective_skills_dir(state);
         for skill in &state.skills {
             validate_output_parent(
                 project_root,
-                &project_root.join(SKILLS_OUTPUT).join(&skill.name),
+                &project_root.join(prev_skills_dir).join(&skill.name),
             )?;
         }
         audit_previous(project_root, state)?;
@@ -468,6 +485,10 @@ fn plan_canonical(
             .iter()
             .map(|rule| rule.managed.clone())
             .collect(),
+        agy_rules: desired_agy_rules
+            .iter()
+            .map(|rule| rule.managed.clone())
+            .collect(),
         support: desired_support
             .iter()
             .map(|file| file.managed.clone())
@@ -477,6 +498,7 @@ fn plan_canonical(
             .iter()
             .map(|skill| skill.managed.clone())
             .collect(),
+        skills_dir: Some(SKILLS_OUTPUT.to_string()),
     };
     let report = ProjectReport {
         version: expected_state.version.clone(),
@@ -485,10 +507,6 @@ fn plan_canonical(
         changed: false,
     };
 
-    let previous_rules: HashMap<&str, &ManagedRule> = previous
-        .as_ref()
-        .map(|state| state.rules.iter().map(|r| (r.path.as_str(), r)).collect())
-        .unwrap_or_default();
     let previous_support: HashMap<&str, &ManagedRule> = previous
         .as_ref()
         .map(|state| state.support.iter().map(|f| (f.path.as_str(), f)).collect())
@@ -497,10 +515,6 @@ fn plan_canonical(
         .as_ref()
         .map(|state| state.skills.iter().map(|s| (s.name.as_str(), s)).collect())
         .unwrap_or_default();
-    let desired_rule_names: HashSet<&str> = desired_rules
-        .iter()
-        .map(|r| r.managed.path.as_str())
-        .collect();
     let desired_support_names: HashSet<&str> = desired_support
         .iter()
         .map(|f| f.managed.path.as_str())
@@ -511,31 +525,20 @@ fn plan_canonical(
         .collect();
 
     let mut operations = Vec::new();
-    for rule in &desired_rules {
-        let output = project_root.join(RULES_OUTPUT).join(&rule.managed.path);
-        let matches_desired = file_matches(&output, &rule.bytes, rule.managed.executable)?;
-        if !previous_rules.contains_key(rule.managed.path.as_str())
-            && matches_desired == Some(false)
-        {
-            return Err(error(ProjectErrorKind::Conflict, "foreign_rule_output"));
-        }
-        if matches_desired != Some(true) {
-            operations.push(Operation::Write {
-                path: output,
-                bytes: rule.bytes.clone(),
-                executable: rule.managed.executable,
-            });
-        }
-    }
-    if let Some(state) = &previous {
-        for rule in &state.rules {
-            if !desired_rule_names.contains(rule.path.as_str()) {
-                operations.push(Operation::Remove {
-                    path: project_root.join(RULES_OUTPUT).join(&rule.path),
-                });
-            }
-        }
-    }
+    reconcile_rules(
+        project_root,
+        RULES_OUTPUT,
+        &desired_rules,
+        previous.as_ref().map(|s| s.rules.as_slice()),
+        &mut operations,
+    )?;
+    reconcile_rules(
+        project_root,
+        AGY_RULES_OUTPUT,
+        &desired_agy_rules,
+        previous.as_ref().map(|s| s.agy_rules.as_slice()),
+        &mut operations,
+    )?;
 
     for file in &desired_support {
         let output = project_root
@@ -568,11 +571,14 @@ fn plan_canonical(
         }
     }
 
+    let previous_skills_dir = previous.as_ref().map(effective_skills_dir);
+    let migrating_skills = previous_skills_dir.is_some_and(|dir| dir != SKILLS_OUTPUT);
+
     for skill in &desired_skills {
         let output = project_root.join(SKILLS_OUTPUT).join(&skill.managed.name);
         let desired_target = PathBuf::from(&skill.managed.target);
         let current_target = read_link_target(&output)?;
-        if !previous_skills.contains_key(skill.managed.name.as_str()) {
+        if migrating_skills || !previous_skills.contains_key(skill.managed.name.as_str()) {
             match &current_target {
                 Some(target) if target == &desired_target => {}
                 Some(_) => return Err(error(ProjectErrorKind::Conflict, "foreign_skill_output")),
@@ -588,10 +594,11 @@ fn plan_canonical(
         }
     }
     if let Some(state) = &previous {
+        let prev_dir = effective_skills_dir(state);
         for skill in &state.skills {
-            if !desired_skill_names.contains(skill.name.as_str()) {
+            if migrating_skills || !desired_skill_names.contains(skill.name.as_str()) {
                 operations.push(Operation::Remove {
-                    path: project_root.join(SKILLS_OUTPUT).join(&skill.name),
+                    path: project_root.join(prev_dir).join(&skill.name),
                 });
             }
         }
@@ -682,6 +689,98 @@ fn collect_rules(payload: &Path) -> Result<Vec<DesiredRule>, ProjectError> {
         });
     }
     Ok(output)
+}
+
+fn collect_agy_rules(desired_rules: &[DesiredRule]) -> Result<Vec<DesiredRule>, ProjectError> {
+    let mut seen = HashSet::new();
+    let mut output = Vec::with_capacity(desired_rules.len());
+    for rule in desired_rules {
+        let raw = std::str::from_utf8(&rule.bytes)
+            .map_err(|_| error(ProjectErrorKind::Format, "agy_rule_not_utf8"))?;
+        let (path, bytes) = if let Some(stem) = rule.managed.path.strip_suffix(".mdc") {
+            let converted = super::agy_plugin::convert_mdc_to_agy_rule(raw);
+            (format!("{stem}.md"), converted.into_bytes())
+        } else {
+            (rule.managed.path.clone(), rule.bytes.clone())
+        };
+        validate_managed_relative(&path)?;
+        if !seen.insert(path.clone()) {
+            return Err(error(ProjectErrorKind::Format, "duplicate_agy_rule"));
+        }
+        output.push(DesiredRule {
+            managed: ManagedRule {
+                path,
+                sha256: sha256(&bytes),
+                executable: false,
+            },
+            bytes,
+        });
+    }
+    Ok(output)
+}
+
+fn collect_existing_managed_rules(
+    project_root: &Path,
+    output_dir: &str,
+    desired_rules: &[DesiredRule],
+) -> Result<Vec<ManagedRule>, ProjectError> {
+    let mut rules = Vec::new();
+    for rule in desired_rules {
+        let path = project_root.join(output_dir).join(&rule.managed.path);
+        match read_regular(&path, MAX_RULE_BYTES, "managed_rule_missing") {
+            Ok(bytes) => {
+                let metadata = fs::symlink_metadata(&path)
+                    .map_err(|_| error(ProjectErrorKind::Unavailable, "managed_rule_missing"))?;
+                rules.push(ManagedRule {
+                    path: rule.managed.path.clone(),
+                    sha256: sha256(&bytes),
+                    executable: is_executable(&metadata),
+                });
+            }
+            Err(err) if err.kind == ProjectErrorKind::Unavailable => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(rules)
+}
+
+fn reconcile_rules(
+    project_root: &Path,
+    output_dir: &str,
+    desired: &[DesiredRule],
+    previous: Option<&[ManagedRule]>,
+    operations: &mut Vec<Operation>,
+) -> Result<(), ProjectError> {
+    let previous_map: HashMap<&str, &ManagedRule> = previous
+        .map(|rules| rules.iter().map(|r| (r.path.as_str(), r)).collect())
+        .unwrap_or_default();
+    let desired_names: HashSet<&str> = desired.iter().map(|r| r.managed.path.as_str()).collect();
+
+    for rule in desired {
+        let output = project_root.join(output_dir).join(&rule.managed.path);
+        let matches_desired = file_matches(&output, &rule.bytes, rule.managed.executable)?;
+        if !previous_map.contains_key(rule.managed.path.as_str()) && matches_desired == Some(false)
+        {
+            return Err(error(ProjectErrorKind::Conflict, "foreign_rule_output"));
+        }
+        if matches_desired != Some(true) {
+            operations.push(Operation::Write {
+                path: output,
+                bytes: rule.bytes.clone(),
+                executable: rule.managed.executable,
+            });
+        }
+    }
+    if let Some(prev_rules) = previous {
+        for rule in prev_rules {
+            if !desired_names.contains(rule.path.as_str()) {
+                operations.push(Operation::Remove {
+                    path: project_root.join(output_dir).join(&rule.path),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn collect_regular_files(
@@ -987,7 +1086,7 @@ fn resolve_git_common_dir(project_root: &Path) -> Option<PathBuf> {
     Some(git_dir)
 }
 
-/// Keep machine-local `.cursor/skills/<name>` symlinks out of `git status`
+/// Keep machine-local `.agents/skills/<name>` symlinks out of `git status`
 /// without mutating the project's committed `.gitignore`.
 fn sync_git_local_exclude(
     project_root: &Path,
@@ -1134,6 +1233,13 @@ fn validate_state(state: &ProjectState) -> Result<(), ProjectError> {
             return Err(error(ProjectErrorKind::Format, "invalid_state_rules"));
         }
     }
+    let mut agy_rules = HashSet::new();
+    for rule in &state.agy_rules {
+        validate_managed_relative(&rule.path)?;
+        if !valid_hex(&rule.sha256) || !agy_rules.insert(&rule.path) {
+            return Err(error(ProjectErrorKind::Format, "invalid_state_agy_rules"));
+        }
+    }
     let mut support = HashSet::new();
     for file in &state.support {
         validate_managed_relative(&file.path)?;
@@ -1148,42 +1254,65 @@ fn validate_state(state: &ProjectState) -> Result<(), ProjectError> {
             return Err(error(ProjectErrorKind::Format, "invalid_state_skills"));
         }
     }
+    if let Some(dir) = &state.skills_dir {
+        if dir != SKILLS_OUTPUT && dir != LEGACY_SKILLS_OUTPUT {
+            return Err(error(ProjectErrorKind::Format, "invalid_state_skills_dir"));
+        }
+    }
+    Ok(())
+}
+
+fn audit_managed_rules(
+    project_root: &Path,
+    output_dir: &str,
+    rules: &[ManagedRule],
+    missing_code: &'static str,
+    modified_code: &'static str,
+    mode_code: &'static str,
+) -> Result<(), ProjectError> {
+    for rule in rules {
+        let path = project_root.join(output_dir).join(&rule.path);
+        let bytes = read_regular(&path, MAX_RULE_BYTES, missing_code)?;
+        if sha256(&bytes) != rule.sha256 {
+            return Err(error(ProjectErrorKind::Drift, modified_code));
+        }
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|_| error(ProjectErrorKind::Unavailable, missing_code))?;
+        if is_executable(&metadata) != rule.executable {
+            return Err(error(ProjectErrorKind::Drift, mode_code));
+        }
+    }
     Ok(())
 }
 
 fn audit_previous(project_root: &Path, state: &ProjectState) -> Result<(), ProjectError> {
-    for rule in &state.rules {
-        let path = project_root.join(RULES_OUTPUT).join(&rule.path);
-        let bytes = read_regular(&path, MAX_RULE_BYTES, "managed_rule_missing")?;
-        if sha256(&bytes) != rule.sha256 {
-            return Err(error(ProjectErrorKind::Drift, "managed_rule_modified"));
-        }
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|_| error(ProjectErrorKind::Unavailable, "managed_rule_missing"))?;
-        if is_executable(&metadata) != rule.executable {
-            return Err(error(ProjectErrorKind::Drift, "managed_rule_mode_modified"));
-        }
-    }
-    for file in &state.support {
-        let path = project_root.join(GOVERNANCE_OUTPUT).join(&file.path);
-        let bytes = read_regular(&path, MAX_RULE_BYTES, "managed_governance_missing")?;
-        if sha256(&bytes) != file.sha256 {
-            return Err(error(
-                ProjectErrorKind::Drift,
-                "managed_governance_modified",
-            ));
-        }
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|_| error(ProjectErrorKind::Unavailable, "managed_governance_missing"))?;
-        if is_executable(&metadata) != file.executable {
-            return Err(error(
-                ProjectErrorKind::Drift,
-                "managed_governance_mode_modified",
-            ));
-        }
-    }
+    audit_managed_rules(
+        project_root,
+        RULES_OUTPUT,
+        &state.rules,
+        "managed_rule_missing",
+        "managed_rule_modified",
+        "managed_rule_mode_modified",
+    )?;
+    audit_managed_rules(
+        project_root,
+        AGY_RULES_OUTPUT,
+        &state.agy_rules,
+        "managed_rule_missing",
+        "managed_rule_modified",
+        "managed_rule_mode_modified",
+    )?;
+    audit_managed_rules(
+        project_root,
+        GOVERNANCE_OUTPUT,
+        &state.support,
+        "managed_governance_missing",
+        "managed_governance_modified",
+        "managed_governance_mode_modified",
+    )?;
+    let skills_dir = effective_skills_dir(state);
     for skill in &state.skills {
-        let path = project_root.join(SKILLS_OUTPUT).join(&skill.name);
+        let path = project_root.join(skills_dir).join(&skill.name);
         if read_link_target(&path)? != Some(PathBuf::from(&skill.target)) {
             return Err(error(ProjectErrorKind::Drift, "managed_skill_modified"));
         }
@@ -2033,6 +2162,10 @@ mod tests {
             .project
             .join(".cursor/rules/product-dev.mdc")
             .exists());
+        assert!(!fixture
+            .project
+            .join(".agents/rules/product-dev.md")
+            .exists());
 
         let first = apply(&fixture.project, &fixture.package).unwrap();
         assert!(first.changed);
@@ -2041,6 +2174,22 @@ mod tests {
         assert_eq!(
             fs::read(fixture.project.join(".cursor/rules/product-dev.mdc")).unwrap(),
             fs::read(fixture.package.join("rules/product-dev.mdc")).unwrap()
+        );
+        let agy_product_dev =
+            fs::read_to_string(fixture.project.join(".agents/rules/product-dev.md")).unwrap();
+        assert!(agy_product_dev.contains("trigger: always_on"));
+        assert!(agy_product_dev.contains("# 产品研发工作流"));
+        assert_eq!(
+            agy_product_dev,
+            super::super::agy_plugin::convert_mdc_to_agy_rule(
+                &fs::read_to_string(fixture.package.join("rules/product-dev.mdc")).unwrap()
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.project.join(".agents/rules/test-philosophy.md")).unwrap(),
+            super::super::agy_plugin::convert_mdc_to_agy_rule(
+                &fs::read_to_string(fixture.package.join("rules/test-philosophy.mdc")).unwrap()
+            )
         );
         for path in [
             "templates/preflight.sh",
@@ -2074,7 +2223,7 @@ mod tests {
             "xj-review",
         ] {
             assert_eq!(
-                fs::read_link(fixture.project.join(".cursor/skills").join(name)).unwrap(),
+                fs::read_link(fixture.project.join(".agents/skills").join(name)).unwrap(),
                 fs::canonicalize(fixture.package.parent().unwrap().join("catalog").join(name))
                     .unwrap()
             );
@@ -2120,6 +2269,20 @@ mod tests {
         apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
         write(
             &fixture.project.join(".cursor/rules/product-dev.mdc"),
+            b"externally changed\n",
+        );
+        assert_eq!(
+            apply_with_device(&fixture.project, &fixture.package, Some(&device))
+                .unwrap_err()
+                .code,
+            "managed_rule_modified"
+        );
+
+        let fixture = Fixture::new();
+        let device = fixture._temp.path().join("device");
+        apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
+        write(
+            &fixture.project.join(".agents/rules/product-dev.md"),
             b"externally changed\n",
         );
         assert_eq!(
@@ -2187,7 +2350,7 @@ mod tests {
         write(
             &fixture
                 .project
-                .join(".cursor/skills/git-worktree-submodule/SKILL.md"),
+                .join(".agents/skills/git-worktree-submodule/SKILL.md"),
             b"foreign",
         );
         assert_eq!(
@@ -2250,12 +2413,12 @@ mod tests {
         let fixture = Fixture::new();
         let foreign = fixture.project.join("foreign-skill");
         write(&foreign.join("SKILL.md"), b"foreign");
-        fs::create_dir_all(fixture.project.join(".cursor/skills")).unwrap();
+        fs::create_dir_all(fixture.project.join(".agents/skills")).unwrap();
         create_symlink(
             &foreign,
             &fixture
                 .project
-                .join(".cursor/skills/git-worktree-submodule"),
+                .join(".agents/skills/git-worktree-submodule"),
         )
         .unwrap();
         assert_eq!(
@@ -2305,7 +2468,7 @@ mod tests {
         assert!(!fixture.project.join(LEGACY_PROJECT_STATE_PATH).exists());
         let exclude = fs::read_to_string(git_dir.join("info/exclude")).unwrap();
         assert!(exclude.contains("# existing user rule\n*.tmp\n"));
-        assert!(exclude.contains("/.cursor/skills/spec-pack\n"));
+        assert!(exclude.contains("/.agents/skills/spec-pack\n"));
 
         // Fresh git clone with only committable outputs passes check_project.
         let worktree = temp.path().join("worktree");
@@ -2318,6 +2481,11 @@ mod tests {
         copy_tree(
             &fixture.project.join(".cursor/rules"),
             &worktree.join(".cursor/rules"),
+        );
+        fs::create_dir_all(worktree.join(".agents")).unwrap();
+        copy_tree(
+            &fixture.project.join(".agents/rules"),
+            &worktree.join(".agents/rules"),
         );
         fs::copy(
             fixture.project.join("AGENTS.md"),
@@ -2335,8 +2503,139 @@ mod tests {
         let updated =
             apply_with_device(&fixture.project, &relocated_package, Some(&device_a)).unwrap();
         assert!(updated.changed);
-        let target = fs::read_link(fixture.project.join(".cursor/skills/spec-pack")).unwrap();
+        let target = fs::read_link(fixture.project.join(".agents/skills/spec-pack")).unwrap();
         assert!(target.starts_with(fs::canonicalize(&relocated_platform).unwrap()));
         check_with_device(&fixture.project, &relocated_package, Some(&device_a)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrates_legacy_cursor_skills_to_agents_dir_preserving_user_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new();
+        let device = temp.path().join("device");
+        let git_dir = fixture.project.join(".git");
+        fs::create_dir_all(git_dir.join("info")).unwrap();
+        fs::write(
+            git_dir.join("info/exclude"),
+            format!("{GIT_EXCLUDE_START}\n/.cursor/skills/spec-pack\n{GIT_EXCLUDE_END}\n"),
+        )
+        .unwrap();
+
+        // Populate current outputs first, then rewrite on-disk & device state to simulate
+        // a legacy projection (before `.agents/rules` and `.agents/skills` existed).
+        let desired_rules = collect_rules(&fixture.package).unwrap();
+        let desired_support = collect_support(&fixture.package).unwrap();
+        let desired_skills = collect_skills(fixture.package.parent().unwrap()).unwrap();
+        let agents_body = read_agents_body(&fixture.package).unwrap();
+        let block = managed_block(&agents_body).unwrap();
+        let existing_agents = read_current_agents(&fixture.project).unwrap();
+        let converged_agents = replace_managed_block(&existing_agents, &block, None).unwrap();
+        write(
+            &fixture.project.join("AGENTS.md"),
+            converged_agents.as_bytes(),
+        );
+        for rule in &desired_rules {
+            write(
+                &fixture.project.join(RULES_OUTPUT).join(&rule.managed.path),
+                &rule.bytes,
+            );
+        }
+        for file in &desired_support {
+            let path = fixture
+                .project
+                .join(GOVERNANCE_OUTPUT)
+                .join(&file.managed.path);
+            write(&path, &file.bytes);
+            if file.managed.executable {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        fs::create_dir_all(fixture.project.join(LEGACY_SKILLS_OUTPUT)).unwrap();
+        for skill in &desired_skills {
+            create_symlink(
+                Path::new(&skill.managed.target),
+                &fixture
+                    .project
+                    .join(LEGACY_SKILLS_OUTPUT)
+                    .join(&skill.managed.name),
+            )
+            .unwrap();
+        }
+        // User-owned skill inside `.cursor/skills/` that must NOT be removed.
+        write(
+            &fixture
+                .project
+                .join(LEGACY_SKILLS_OUTPUT)
+                .join("custom-skill/SKILL.md"),
+            b"user owned\n",
+        );
+
+        let manifest = governance::read_bundled_governance(&fixture.package).unwrap();
+        let legacy_state = serde_json::json!({
+            "version": manifest.version,
+            "rules": desired_rules.iter().map(|r| &r.managed).collect::<Vec<_>>(),
+            "support": desired_support.iter().map(|f| &f.managed).collect::<Vec<_>>(),
+            "agents_block_sha256": sha256(block.as_bytes()),
+            "skills": desired_skills.iter().map(|s| &s.managed).collect::<Vec<_>>(),
+        });
+        let canonical_project = fs::canonicalize(&fixture.project).unwrap();
+        let state_path = device_state_path(&device, &canonical_project);
+        write(
+            &state_path,
+            serde_json::to_vec_pretty(&legacy_state).unwrap().as_slice(),
+        );
+
+        // Migrate via apply_with_device.
+        let report = apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
+        assert!(report.changed);
+
+        // (a) `.agents/rules/*.md` and `.agents/skills/<name>` are created.
+        assert!(fixture
+            .project
+            .join(".agents/rules/product-dev.md")
+            .is_file());
+        assert!(fixture
+            .project
+            .join(".agents/rules/test-philosophy.md")
+            .is_file());
+        for skill in &desired_skills {
+            assert_eq!(
+                fs::read_link(
+                    fixture
+                        .project
+                        .join(".agents/skills")
+                        .join(&skill.managed.name)
+                )
+                .unwrap(),
+                PathBuf::from(&skill.managed.target)
+            );
+            // (b) Old managed `.cursor/skills/<name>` symlinks are removed.
+            assert!(fs::symlink_metadata(
+                fixture
+                    .project
+                    .join(LEGACY_SKILLS_OUTPUT)
+                    .join(&skill.managed.name)
+            )
+            .is_err());
+        }
+
+        // (c) User-owned `.cursor/skills/custom-skill/SKILL.md` is untouched.
+        assert_eq!(
+            fs::read_to_string(fixture.project.join(".cursor/skills/custom-skill/SKILL.md"))
+                .unwrap(),
+            "user owned\n"
+        );
+
+        // (d) `.git/info/exclude` is updated to `/.agents/skills/...`.
+        let exclude = fs::read_to_string(git_dir.join("info/exclude")).unwrap();
+        assert!(exclude.contains("/.agents/skills/spec-pack\n"));
+        assert!(!exclude.contains("/.cursor/skills/spec-pack\n"));
+
+        // (e) Second `apply_with_device` is idempotent and `check_with_device` passes.
+        let second = apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
+        assert!(!second.changed);
+        check_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
     }
 }
