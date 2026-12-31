@@ -1,7 +1,7 @@
 ---
 name: xj-review
 description: >-
-  Run xj-review code review to merge-ready state. Use for review/代码审查/PR review/diff review/merge-ready checks; runs mechanical gates first and never merges without user authorization.
+  Run xj-review code review to merge-ready state. Use for review/代码审查/PR review/diff review/merge-ready checks; runs mechanical gates first, auto-fixes clear defects and pushes PR updates, and never merges without user authorization.
 ---
 
 # xj-review — 代码审查
@@ -25,15 +25,16 @@ description: >-
 - **静默吞错**：逐个判断 `|| true`、空 catch 是否掩盖真实失败。
 - diff 很大或跨多个子系统时，可按维度（正确性 / 安全 / SSOT / 测试）并行分给子代理审查后汇总。
 
-## 3. Finding 与闭环
+## 3. Finding 与自动修复闭环
 
 每条 finding：严重度（`critical`/`high`/`medium`/`low`）、`file:line`、问题与影响、建议修法。
 
-- 有阻塞项：先用大白话向用户说明；获准后集中修复、重跑门禁与复审，单轮上限 3 轮。
-- 零阻塞 + 本地 preflight 全绿 + 远程 CI 全绿：宣告 `merge-ready`。
+- **清晰可修的缺陷（默认直接修，不打扰人类）**：凡阻塞项（`critical`/`high`）或确定无疑的真实缺陷，且修复方案清晰、不涉及业务/架构取舍或不可逆外部副作用，**禁止中途停下请示“是否修复 / 是否推送”**。在当前未合并分支内直接集中修复、补齐回归测试、重跑完整本地门禁（`preflight`）、提交、更新 PR 正文并常规推送到当前 PR 分支；随后复审并等待新 `HEAD` 的远程 CI，自动闭环直到零阻塞（上限 3 轮）。
+- **仅在需要人工裁决时才暂停**：① 修复涉及业务/产品/架构取舍、新增公共契约变更或意图不明确；② 触及不可逆外部副作用（生产部署、数据迁移、已 apply 的 DB schema 等）；③ 连续 3 轮修复后仍有阻塞项未清零；④ 用户明确指定仅做只读审查（read-only review）。此时用大白话说明现状、分歧点与建议方案，等待人类决策。
+- **零阻塞 + 本地 preflight 全绿 + 远程 CI 全绿**：宣告 `merge-ready`，在对话内一次精简汇报已自动修复的问题清单、最新 commit、验证证据与剩余说明，交由人类决定合并。
 
 ## 4. 硬红线
 
 - **绝不代替用户执行 `gh pr merge`**，除非当次明确授权。
-- 高风险改动推送前须用户明确批准；禁止 `--no-verify`、禁止 `--force` 推主分支。
+- 禁止 `--no-verify`、禁止 `--force` 推主分支（在未合并 PR 分支上追加修复提交并常规 `git push` 更新 PR 属于可逆操作，无需二次审批）。
 - 默认在对话内精简输出；仅高风险或用户要求时发 PR comment。
