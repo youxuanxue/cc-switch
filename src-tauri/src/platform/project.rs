@@ -49,11 +49,24 @@ pub enum ProjectErrorKind {
 pub struct ProjectError {
     pub kind: ProjectErrorKind,
     pub code: &'static str,
+    pub detail: Option<String>,
+}
+
+impl ProjectError {
+    pub(crate) fn wire_message(&self) -> String {
+        match &self.detail {
+            Some(detail) => format!("{}:{detail}", self.code),
+            None => self.code.to_owned(),
+        }
+    }
 }
 
 impl fmt::Display for ProjectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}: {}", self.kind, self.code)
+        match &self.detail {
+            Some(detail) => write!(f, "{:?}: {} ({detail})", self.kind, self.code),
+            None => write!(f, "{:?}: {}", self.kind, self.code),
+        }
     }
 }
 
@@ -70,6 +83,7 @@ impl From<GovernanceError> for ProjectError {
         Self {
             kind,
             code: error.code,
+            detail: None,
         }
     }
 }
@@ -170,7 +184,7 @@ pub(crate) fn check_with_device(
     device_root: Option<&Path>,
 ) -> Result<ProjectReport, ProjectError> {
     let (project_root, package_root) = canonical_roots(project_root, package_root)?;
-    let plan = plan_canonical(&project_root, &package_root, device_root, true)?;
+    let plan = plan_canonical(&project_root, &package_root, device_root, true, false)?;
     if !plan.operations.is_empty() {
         return Err(error(ProjectErrorKind::Drift, "projection_differs"));
     }
@@ -179,13 +193,23 @@ pub(crate) fn check_with_device(
 
 /// Apply the bundled governance projection to `project_root`, recording managed
 /// outputs in device-local state and updating `.git/info/exclude`.
+#[cfg(test)]
 pub(crate) fn apply_with_device(
     project_root: &Path,
     package_root: &Path,
     device_root: Option<&Path>,
 ) -> Result<ProjectReport, ProjectError> {
+    apply_with_device_options(project_root, package_root, device_root, false)
+}
+
+pub(crate) fn apply_with_device_options(
+    project_root: &Path,
+    package_root: &Path,
+    device_root: Option<&Path>,
+    force: bool,
+) -> Result<ProjectReport, ProjectError> {
     let (project_root, package_root) = canonical_roots(project_root, package_root)?;
-    let plan = plan_canonical(&project_root, &package_root, device_root, false)?;
+    let plan = plan_canonical(&project_root, &package_root, device_root, false, force)?;
     if !plan.operations.is_empty() {
         apply_operations(&project_root, &plan.operations)?;
     }
@@ -196,6 +220,122 @@ pub(crate) fn apply_with_device(
     }
     sync_git_local_exclude(&project_root, &plan.expected_state.skills)?;
     Ok(plan.report)
+}
+
+pub(crate) struct DeviceStateRollback {
+    device_root: PathBuf,
+    canonical_project: PathBuf,
+    previous_raw: Option<Vec<u8>>,
+    active: bool,
+}
+
+impl DeviceStateRollback {
+    pub(crate) fn restore(self) {
+        if !self.active {
+            return;
+        }
+        match self.previous_raw {
+            Some(bytes) => {
+                let path = device_state_path(&self.device_root, &self.canonical_project);
+                if let Some(parent) = path.parent() {
+                    let _ = create_private_dir_all(parent);
+                }
+                let _ = write_private_atomic(&path, &bytes);
+            }
+            None => {
+                let _ = remove_device_state(&self.device_root, &self.canonical_project);
+            }
+        }
+    }
+}
+
+/// Ensures device-local state is aligned with the repository's on-disk
+/// `governance.lock.json` before applying. If the repo was reverted or switched
+/// to another branch with a different governance lock version, the stale device
+/// snapshot is re-adopted from disk so normal upgrades are not blocked as drift.
+pub(crate) fn prepare_device_state_for_apply(
+    device_root: &Path,
+    project_root: &Path,
+    package_root: &Path,
+) -> Result<DeviceStateRollback, ProjectError> {
+    let (canonical_project, canonical_package) = canonical_roots(project_root, package_root)?;
+    let state_path = device_state_path(device_root, &canonical_project);
+    let previous_raw = match fs::symlink_metadata(&state_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(error(ProjectErrorKind::Unsafe, "unsafe_project_state"));
+            }
+            if meta.len() > MAX_AGENTS_BYTES {
+                return Err(error(ProjectErrorKind::Format, "state_too_large"));
+            }
+            Some(
+                fs::read(&state_path)
+                    .map_err(|_| error(ProjectErrorKind::Unavailable, "state_unavailable"))?,
+            )
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(error(ProjectErrorKind::Unavailable, "state_unavailable")),
+    };
+
+    if let Some(raw) = &previous_raw {
+        let state: ProjectState = serde_json::from_slice(raw)
+            .map_err(|_| error(ProjectErrorKind::Format, "invalid_project_state"))?;
+        validate_state(&state)?;
+
+        let lock_path = canonical_project.join(governance::PROJECT_LOCK_PATH);
+        let on_disk_version = match fs::symlink_metadata(&lock_path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                read_regular(&lock_path, MAX_RULE_BYTES, "governance_lock_missing")
+                    .ok()
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<governance::ProjectLock>(&bytes).ok()
+                    })
+                    .map(|lock| lock.version)
+            }
+            _ => None,
+        };
+
+        if let Some(disk_ver) = on_disk_version {
+            if disk_ver != state.version {
+                remove_device_state(device_root, &canonical_project)?;
+                let adopted = adopt_existing_governance_if_untracked(
+                    device_root,
+                    &canonical_project,
+                    &canonical_package,
+                )?;
+                if !adopted {
+                    // Restore previous raw state if adoption did not apply (e.g. missing markers),
+                    // or keep removed if no governance.json existed.
+                    let _ = adopted;
+                }
+                return Ok(DeviceStateRollback {
+                    device_root: device_root.to_path_buf(),
+                    canonical_project,
+                    previous_raw,
+                    active: true,
+                });
+            }
+        }
+
+        return Ok(DeviceStateRollback {
+            device_root: device_root.to_path_buf(),
+            canonical_project,
+            previous_raw: None,
+            active: false,
+        });
+    }
+
+    let adopted = adopt_existing_governance_if_untracked(
+        device_root,
+        &canonical_project,
+        &canonical_package,
+    )?;
+    Ok(DeviceStateRollback {
+        device_root: device_root.to_path_buf(),
+        canonical_project,
+        previous_raw: None,
+        active: adopted,
+    })
 }
 
 /// Adopts an existing untracked governance installation (e.g. from an older
@@ -302,14 +442,6 @@ pub(crate) fn adopt_existing_governance_if_untracked(
     Ok(true)
 }
 
-pub(crate) fn remove_device_state_for_project(
-    device_root: &Path,
-    project_root: &Path,
-) -> Result<(), ProjectError> {
-    let project_root = canonical_existing_root(project_root, "project_unavailable")?;
-    remove_device_state(device_root, &project_root)
-}
-
 pub(crate) fn write_project_lock_safely(
     project_root: &Path,
     lock_bytes: &[u8],
@@ -399,6 +531,7 @@ fn plan_canonical(
     package_root: &Path,
     device_root: Option<&Path>,
     check_only: bool,
+    force: bool,
 ) -> Result<Plan, ProjectError> {
     let verified = governance::verify(project_root, package_root)?;
     validate_project_root(project_root)?;
@@ -467,7 +600,9 @@ fn plan_canonical(
                 &project_root.join(prev_skills_dir).join(&skill.name),
             )?;
         }
-        audit_previous(project_root, state)?;
+        if !force {
+            audit_previous(project_root, state)?;
+        }
     }
 
     let current_agents = read_current_agents(project_root)?;
@@ -477,6 +612,7 @@ fn plan_canonical(
         previous
             .as_ref()
             .map(|state| state.agents_block_sha256.as_str()),
+        force,
     )?;
 
     let expected_state = ProjectState {
@@ -530,6 +666,7 @@ fn plan_canonical(
         RULES_OUTPUT,
         &desired_rules,
         previous.as_ref().map(|s| s.rules.as_slice()),
+        force,
         &mut operations,
     )?;
     reconcile_rules(
@@ -537,6 +674,7 @@ fn plan_canonical(
         AGY_RULES_OUTPUT,
         &desired_agy_rules,
         previous.as_ref().map(|s| s.agy_rules.as_slice()),
+        force,
         &mut operations,
     )?;
 
@@ -545,12 +683,14 @@ fn plan_canonical(
             .join(GOVERNANCE_OUTPUT)
             .join(&file.managed.path);
         let matches_desired = file_matches(&output, &file.bytes, file.managed.executable)?;
-        if !previous_support.contains_key(file.managed.path.as_str())
+        if !force
+            && !previous_support.contains_key(file.managed.path.as_str())
             && matches_desired == Some(false)
         {
-            return Err(error(
+            return Err(error_with_detail(
                 ProjectErrorKind::Conflict,
                 "foreign_governance_output",
+                format!("{GOVERNANCE_OUTPUT}/{}", file.managed.path),
             ));
         }
         if matches_desired != Some(true) {
@@ -577,14 +717,29 @@ fn plan_canonical(
     for skill in &desired_skills {
         let output = project_root.join(SKILLS_OUTPUT).join(&skill.managed.name);
         let desired_target = PathBuf::from(&skill.managed.target);
-        let current_target = read_link_target(&output)?;
-        if migrating_skills || !previous_skills.contains_key(skill.managed.name.as_str()) {
+        let current_target = read_link_target(&output).map_err(|mut err| {
+            if err.code == "foreign_skill_output" && err.detail.is_none() {
+                err.detail = Some(format!("{SKILLS_OUTPUT}/{}", skill.managed.name));
+            }
+            err
+        })?;
+        if !force
+            && (migrating_skills || !previous_skills.contains_key(skill.managed.name.as_str()))
+        {
             match &current_target {
                 Some(target) if target == &desired_target => {}
-                Some(_) => return Err(error(ProjectErrorKind::Conflict, "foreign_skill_output")),
+                Some(_) => {
+                    return Err(error_with_detail(
+                        ProjectErrorKind::Conflict,
+                        "foreign_skill_output",
+                        format!("{SKILLS_OUTPUT}/{}", skill.managed.name),
+                    ))
+                }
                 None if check_only && previous.is_none() => continue,
                 None => {}
             }
+        } else if check_only && previous.is_none() && current_target.is_none() {
+            continue;
         }
         if current_target != Some(desired_target.clone()) {
             operations.push(Operation::Link {
@@ -749,6 +904,7 @@ fn reconcile_rules(
     output_dir: &str,
     desired: &[DesiredRule],
     previous: Option<&[ManagedRule]>,
+    force: bool,
     operations: &mut Vec<Operation>,
 ) -> Result<(), ProjectError> {
     let previous_map: HashMap<&str, &ManagedRule> = previous
@@ -759,9 +915,15 @@ fn reconcile_rules(
     for rule in desired {
         let output = project_root.join(output_dir).join(&rule.managed.path);
         let matches_desired = file_matches(&output, &rule.bytes, rule.managed.executable)?;
-        if !previous_map.contains_key(rule.managed.path.as_str()) && matches_desired == Some(false)
+        if !force
+            && !previous_map.contains_key(rule.managed.path.as_str())
+            && matches_desired == Some(false)
         {
-            return Err(error(ProjectErrorKind::Conflict, "foreign_rule_output"));
+            return Err(error_with_detail(
+                ProjectErrorKind::Conflict,
+                "foreign_rule_output",
+                format!("{output_dir}/{}", rule.managed.path),
+            ));
         }
         if matches_desired != Some(true) {
             operations.push(Operation::Write {
@@ -974,6 +1136,7 @@ fn replace_managed_block(
     current: &str,
     block: &str,
     previous_hash: Option<&str>,
+    force: bool,
 ) -> Result<String, ProjectError> {
     let starts: Vec<_> = current.match_indices(MANAGED_START).collect();
     let ends: Vec<_> = current.match_indices(MANAGED_END).collect();
@@ -998,6 +1161,20 @@ fn replace_managed_block(
             result.push_str(block);
             Ok(result)
         }
+        (None, None, Some(_)) if force => {
+            if current.is_empty() {
+                return Ok(block.to_string());
+            }
+            let mut result = current.to_string();
+            if !result.ends_with('\n') {
+                result.push('\n');
+            }
+            if !result.ends_with("\n\n") {
+                result.push('\n');
+            }
+            result.push_str(block);
+            Ok(result)
+        }
         (Some(start), Some(end), Some(expected_hash)) if start.0 < end.0 => {
             let block_end = end.0 + MANAGED_END.len();
             let block_end = if current[block_end..].starts_with("\r\n") {
@@ -1008,10 +1185,11 @@ fn replace_managed_block(
                 block_end
             };
             let old_block = &current[start.0..block_end];
-            if sha256(old_block.as_bytes()) != expected_hash {
-                return Err(error(
+            if !force && sha256(old_block.as_bytes()) != expected_hash {
+                return Err(error_with_detail(
                     ProjectErrorKind::Drift,
                     "agents_managed_block_modified",
+                    "AGENTS.md",
                 ));
             }
             let mut result = String::with_capacity(current.len() + block.len());
@@ -1023,9 +1201,10 @@ fn replace_managed_block(
         (Some(_), None, _) | (None, Some(_), _) => {
             Err(error(ProjectErrorKind::Conflict, "missing_agents_marker"))
         }
-        (None, None, Some(_)) => Err(error(
+        (None, None, Some(_)) => Err(error_with_detail(
             ProjectErrorKind::Drift,
             "agents_managed_block_missing",
+            "AGENTS.md",
         )),
         (Some(start), Some(end), None) if start.0 < end.0 => {
             let block_end = end.0 + MANAGED_END.len();
@@ -1271,15 +1450,26 @@ fn audit_managed_rules(
     mode_code: &'static str,
 ) -> Result<(), ProjectError> {
     for rule in rules {
+        let rel = format!("{output_dir}/{}", rule.path);
         let path = project_root.join(output_dir).join(&rule.path);
-        let bytes = read_regular(&path, MAX_RULE_BYTES, missing_code)?;
+        let bytes = read_regular(&path, MAX_RULE_BYTES, missing_code).map_err(|mut err| {
+            if err.detail.is_none() {
+                err.detail = Some(rel.clone());
+            }
+            err
+        })?;
         if sha256(&bytes) != rule.sha256 {
-            return Err(error(ProjectErrorKind::Drift, modified_code));
+            return Err(error_with_detail(
+                ProjectErrorKind::Drift,
+                modified_code,
+                rel,
+            ));
         }
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|_| error(ProjectErrorKind::Unavailable, missing_code))?;
+        let metadata = fs::symlink_metadata(&path).map_err(|_| {
+            error_with_detail(ProjectErrorKind::Unavailable, missing_code, rel.as_str())
+        })?;
         if is_executable(&metadata) != rule.executable {
-            return Err(error(ProjectErrorKind::Drift, mode_code));
+            return Err(error_with_detail(ProjectErrorKind::Drift, mode_code, rel));
         }
     }
     Ok(())
@@ -1314,7 +1504,11 @@ fn audit_previous(project_root: &Path, state: &ProjectState) -> Result<(), Proje
     for skill in &state.skills {
         let path = project_root.join(skills_dir).join(&skill.name);
         if read_link_target(&path)? != Some(PathBuf::from(&skill.target)) {
-            return Err(error(ProjectErrorKind::Drift, "managed_skill_modified"));
+            return Err(error_with_detail(
+                ProjectErrorKind::Drift,
+                "managed_skill_modified",
+                format!("{skills_dir}/{}", skill.name),
+            ));
         }
     }
     Ok(())
@@ -2053,7 +2247,23 @@ fn apply_operations(_root: &Path, _operations: &[Operation]) -> Result<(), Proje
 }
 
 fn error(kind: ProjectErrorKind, code: &'static str) -> ProjectError {
-    ProjectError { kind, code }
+    ProjectError {
+        kind,
+        code,
+        detail: None,
+    }
+}
+
+fn error_with_detail(
+    kind: ProjectErrorKind,
+    code: &'static str,
+    detail: impl Into<String>,
+) -> ProjectError {
+    ProjectError {
+        kind,
+        code,
+        detail: Some(detail.into()),
+    }
 }
 
 #[cfg(test)]
@@ -2530,7 +2740,8 @@ mod tests {
         let agents_body = read_agents_body(&fixture.package).unwrap();
         let block = managed_block(&agents_body).unwrap();
         let existing_agents = read_current_agents(&fixture.project).unwrap();
-        let converged_agents = replace_managed_block(&existing_agents, &block, None).unwrap();
+        let converged_agents =
+            replace_managed_block(&existing_agents, &block, None, false).unwrap();
         write(
             &fixture.project.join("AGENTS.md"),
             converged_agents.as_bytes(),
@@ -2637,5 +2848,25 @@ mod tests {
         let second = apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
         assert!(!second.changed);
         check_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_apply_still_rejects_symlink_escape() {
+        let fixture = Fixture::new();
+        let device = fixture._temp.path().join("device");
+        let outside = fixture._temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let rules_dir = fixture.project.join(".cursor/rules");
+        if rules_dir.exists() {
+            fs::remove_dir_all(&rules_dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, &rules_dir).unwrap();
+
+        let err =
+            apply_with_device_options(&fixture.project, &fixture.package, Some(&device), true)
+                .unwrap_err();
+        assert_eq!(err.kind, ProjectErrorKind::Unsafe);
+        assert_eq!(err.code, "unsafe_output_parent");
     }
 }
