@@ -2,16 +2,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn verify_no_python_bytecode(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let entries = fs::read_dir(dir).unwrap_or_else(|err| {
+        panic!("failed to read platform directory {}: {err}", dir.display());
+    });
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| {
+            panic!(
+                "failed to read entry in platform directory {}: {err}",
+                dir.display()
+            );
+        });
         let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
+        let meta = fs::symlink_metadata(&path).unwrap_or_else(|err| {
+            panic!("failed to stat platform entry {}: {err}", path.display());
+        });
         if meta.file_type().is_symlink() {
-            continue;
+            panic!(
+                "platform/ contains forbidden symlink {}; remove it before building",
+                path.display()
+            );
         }
         if meta.is_dir() {
             if path.file_name().is_some_and(|name| name == "__pycache__") {

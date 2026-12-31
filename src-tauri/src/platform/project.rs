@@ -705,10 +705,14 @@ fn plan_canonical(
         for file in &state.support {
             if !desired_support_names.contains(file.path.as_str()) {
                 let path = project_root.join(GOVERNANCE_OUTPUT).join(&file.path);
-                if is_python_bytecode_artifact(Path::new(&file.path))
-                    && fs::symlink_metadata(&path).is_err()
-                {
-                    continue;
+                if is_python_bytecode_artifact(Path::new(&file.path)) {
+                    match fs::symlink_metadata(&path) {
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(_) => {
+                            return Err(error(ProjectErrorKind::Unavailable, "output_unavailable"));
+                        }
+                    }
                 }
                 operations.push(Operation::Remove { path });
             }
@@ -949,14 +953,18 @@ fn reconcile_rules(
     Ok(())
 }
 
-fn is_python_bytecode_artifact(path: &Path) -> bool {
-    if path.components().any(|c| c.as_os_str() == "__pycache__") {
-        return true;
-    }
+fn is_python_bytecode_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|ext| ext.to_str()),
         Some("pyc" | "pyo")
     )
+}
+
+fn is_python_bytecode_artifact(relative: &Path) -> bool {
+    relative
+        .components()
+        .any(|c| c.as_os_str() == "__pycache__")
+        || is_python_bytecode_file(relative)
 }
 
 fn collect_regular_files(
@@ -984,7 +992,7 @@ fn collect_regular_files(
             }
             collect_regular_files(&path, depth + 1, output)?;
         } else if metadata.is_file() {
-            if is_python_bytecode_artifact(&path) {
+            if is_python_bytecode_file(&path) {
                 continue;
             }
             output.push(path);
@@ -3019,5 +3027,26 @@ mod tests {
             .support
             .iter()
             .all(|f| !is_python_bytecode_artifact(Path::new(&f.path))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_pycache_still_fails_closed() {
+        let bundle_temp = tempfile::tempdir().unwrap();
+        let copied_platform = bundle_temp.path().join("platform");
+        copy_tree(&real_platform(), &copied_platform);
+        let outside = bundle_temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(
+            &outside,
+            copied_platform.join("governance/scripts/__pycache__"),
+        )
+        .unwrap();
+
+        let fixture = Fixture::with_platform(copied_platform);
+        let device = fixture._temp.path().join("device");
+        let err = apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap_err();
+        assert_eq!(err.kind, ProjectErrorKind::Unsafe);
+        assert_eq!(err.code, "rule_symlink");
     }
 }
