@@ -704,9 +704,17 @@ fn plan_canonical(
     if let Some(state) = &previous {
         for file in &state.support {
             if !desired_support_names.contains(file.path.as_str()) {
-                operations.push(Operation::Remove {
-                    path: project_root.join(GOVERNANCE_OUTPUT).join(&file.path),
-                });
+                let path = project_root.join(GOVERNANCE_OUTPUT).join(&file.path);
+                if is_python_bytecode_artifact(Path::new(&file.path)) {
+                    match fs::symlink_metadata(&path) {
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(_) => {
+                            return Err(error(ProjectErrorKind::Unavailable, "output_unavailable"));
+                        }
+                    }
+                }
+                operations.push(Operation::Remove { path });
             }
         }
     }
@@ -945,6 +953,20 @@ fn reconcile_rules(
     Ok(())
 }
 
+fn is_python_bytecode_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("pyc" | "pyo")
+    )
+}
+
+fn is_python_bytecode_artifact(relative: &Path) -> bool {
+    relative
+        .components()
+        .any(|c| c.as_os_str() == "__pycache__")
+        || is_python_bytecode_file(relative)
+}
+
 fn collect_regular_files(
     directory: &Path,
     depth: usize,
@@ -965,8 +987,14 @@ fn collect_regular_files(
             return Err(error(ProjectErrorKind::Unsafe, "rule_symlink"));
         }
         if metadata.is_dir() {
+            if path.file_name().is_some_and(|name| name == "__pycache__") {
+                continue;
+            }
             collect_regular_files(&path, depth + 1, output)?;
         } else if metadata.is_file() {
+            if is_python_bytecode_file(&path) {
+                continue;
+            }
             output.push(path);
         } else {
             return Err(error(ProjectErrorKind::Unsafe, "special_rule_file"));
@@ -1492,10 +1520,16 @@ fn audit_previous(project_root: &Path, state: &ProjectState) -> Result<(), Proje
         "managed_rule_modified",
         "managed_rule_mode_modified",
     )?;
+    let audited_support: Vec<ManagedRule> = state
+        .support
+        .iter()
+        .filter(|rule| !is_python_bytecode_artifact(Path::new(&rule.path)))
+        .cloned()
+        .collect();
     audit_managed_rules(
         project_root,
         GOVERNANCE_OUTPUT,
-        &state.support,
+        &audited_support,
         "managed_governance_missing",
         "managed_governance_modified",
         "managed_governance_mode_modified",
@@ -2868,5 +2902,151 @@ mod tests {
                 .unwrap_err();
         assert_eq!(err.kind, ProjectErrorKind::Unsafe);
         assert_eq!(err.code, "unsafe_output_parent");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignores_python_bytecode_artifacts_in_bundle_and_project() {
+        let bundle_temp = tempfile::tempdir().unwrap();
+        let copied_platform = bundle_temp.path().join("platform");
+        copy_tree(&real_platform(), &copied_platform);
+        let fixture = Fixture::with_platform(copied_platform);
+        let device = fixture._temp.path().join("device");
+
+        // Pollute both the bundled governance package and the target project with
+        // conflicting Python bytecode artifacts.
+        write(
+            &fixture
+                .package
+                .join("scripts/__pycache__/preflight_common.cpython-312.pyc"),
+            b"bundle-pyc-bytes",
+        );
+        write(
+            &fixture.package.join("scripts/preflight_common.pyo"),
+            b"bundle-pyo-bytes",
+        );
+        write(
+            &fixture
+                .project
+                .join(".cc-switch/governance/scripts/__pycache__/preflight_common.cpython-312.pyc"),
+            b"project-pyc-bytes",
+        );
+
+        let report = apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
+        assert!(report.changed);
+
+        let canonical_project = fs::canonicalize(&fixture.project).unwrap();
+        let state = read_device_state(Some(&device), &canonical_project)
+            .unwrap()
+            .expect("device state saved");
+        assert!(
+            state
+                .support
+                .iter()
+                .all(|f| !is_python_bytecode_artifact(Path::new(&f.path))),
+            "device state must not track Python bytecode artifacts: {:?}",
+            state.support
+        );
+
+        // Applying the same dirty bundle to a fresh project must not copy __pycache__/.pyc.
+        let clean_project = fixture._temp.path().join("clean-project");
+        fs::create_dir_all(&clean_project).unwrap();
+        let manifest = governance::read_bundled_governance(&fixture.package).unwrap();
+        write(
+            &clean_project.join(PROJECT_LOCK_PATH),
+            serde_json::to_vec(&ProjectLock::for_version(&manifest.version))
+                .unwrap()
+                .as_slice(),
+        );
+        apply_with_device(&clean_project, &fixture.package, Some(&device)).unwrap();
+        assert!(!clean_project
+            .join(".cc-switch/governance/scripts/__pycache__")
+            .exists());
+        assert!(!clean_project
+            .join(".cc-switch/governance/scripts/preflight_common.pyo")
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovers_from_previously_tracked_python_bytecode_in_state() {
+        let fixture = Fixture::new();
+        let device = fixture._temp.path().join("device");
+
+        apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
+        let canonical_project = fs::canonicalize(&fixture.project).unwrap();
+
+        let pyc_rel = "scripts/__pycache__/preflight_common.cpython-312.pyc";
+        let pyc_disk = fixture.project.join(GOVERNANCE_OUTPUT).join(pyc_rel);
+
+        // Subcase 1: state recorded a .pyc and disk has modified bytes -> must not fail
+        // with managed_governance_modified, must remove the .pyc and drop it from state.
+        let mut state = read_device_state(Some(&device), &canonical_project)
+            .unwrap()
+            .unwrap();
+        state.support.push(ManagedRule {
+            path: pyc_rel.to_string(),
+            sha256: sha256(b"old-bundled-pyc"),
+            executable: false,
+        });
+        write_device_state(&device, &canonical_project, &state).unwrap();
+        write(&pyc_disk, b"regenerated-local-pyc");
+
+        apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
+        assert!(!pyc_disk.exists());
+        let cleaned = read_device_state(Some(&device), &canonical_project)
+            .unwrap()
+            .unwrap();
+        assert!(cleaned
+            .support
+            .iter()
+            .all(|f| !is_python_bytecode_artifact(Path::new(&f.path))));
+
+        // Subcase 2: state recorded a .pyc but __pycache__/ does not exist on disk ->
+        // must not fail with managed_governance_missing and must not recreate __pycache__/.
+        let pycache_dir = fixture
+            .project
+            .join(".cc-switch/governance/scripts/__pycache__");
+        if pycache_dir.exists() {
+            fs::remove_dir_all(&pycache_dir).unwrap();
+        }
+        let mut state2 = cleaned;
+        state2.support.push(ManagedRule {
+            path: pyc_rel.to_string(),
+            sha256: sha256(b"old-bundled-pyc"),
+            executable: false,
+        });
+        write_device_state(&device, &canonical_project, &state2).unwrap();
+
+        apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap();
+        assert!(!pycache_dir.exists());
+        let cleaned2 = read_device_state(Some(&device), &canonical_project)
+            .unwrap()
+            .unwrap();
+        assert!(cleaned2
+            .support
+            .iter()
+            .all(|f| !is_python_bytecode_artifact(Path::new(&f.path))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_pycache_still_fails_closed() {
+        let bundle_temp = tempfile::tempdir().unwrap();
+        let copied_platform = bundle_temp.path().join("platform");
+        copy_tree(&real_platform(), &copied_platform);
+        let outside = bundle_temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(
+            &outside,
+            copied_platform.join("governance/scripts/__pycache__"),
+        )
+        .unwrap();
+
+        let fixture = Fixture::with_platform(copied_platform);
+        let device = fixture._temp.path().join("device");
+        let err = apply_with_device(&fixture.project, &fixture.package, Some(&device)).unwrap_err();
+        assert_eq!(err.kind, ProjectErrorKind::Unsafe);
+        assert_eq!(err.code, "rule_symlink");
     }
 }

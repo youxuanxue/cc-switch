@@ -1,4 +1,61 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn verify_no_python_bytecode(dir: &Path) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let entries = fs::read_dir(dir).unwrap_or_else(|err| {
+        panic!("failed to read platform directory {}: {err}", dir.display());
+    });
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| {
+            panic!(
+                "failed to read entry in platform directory {}: {err}",
+                dir.display()
+            );
+        });
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).unwrap_or_else(|err| {
+            panic!("failed to stat platform entry {}: {err}", path.display());
+        });
+        if meta.file_type().is_symlink() {
+            panic!(
+                "platform/ contains forbidden symlink {}; remove it before building",
+                path.display()
+            );
+        }
+        if meta.is_dir() {
+            if path.file_name().is_some_and(|name| name == "__pycache__") {
+                panic!(
+                    "platform/ contains Python bytecode directory {}; remove __pycache__ before building",
+                    path.display()
+                );
+            }
+            verify_no_python_bytecode(&path);
+        } else if meta.is_file()
+            && matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("pyc" | "pyo")
+            )
+        {
+            panic!(
+                "platform/ contains Python bytecode artifact {}; remove it before building",
+                path.display()
+            );
+        }
+    }
+}
+
+fn verify_platform_has_no_python_bytecode() {
+    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        let platform_dir = PathBuf::from(manifest_dir).join("../platform");
+        if platform_dir.is_dir() {
+            verify_no_python_bytecode(&platform_dir);
+        }
+    }
+}
+
 fn main() {
+    verify_platform_has_no_python_bytecode();
     tauri_build::build();
 
     // Windows: Embed Common Controls v6 manifest for test binaries
