@@ -5755,7 +5755,8 @@
       "reapply": "重新套用",
       "update": "更新規則",
       "apply": "套用規則",
-      "remove": "移除專案"
+      "remove": "移除專案",
+      "forceApply": "強制覆寫"
     },
     "toast": {
       "notGit": "所選目錄不是 Git 倉庫，請選擇包含 .git 的專案根目錄",
@@ -5763,6 +5764,26 @@
       "added": "已新增專案：{{name}}",
       "applied": "已套用治理規則：{{name}}",
       "appliedAll": "已完成 {{count}} 個專案的治理規則同步"
+    },
+    "drift": {
+      "confirmTitle": "強制覆寫專案治理檔案？",
+      "confirmMessage": "專案「{{name}}」中的受管檔案（{{file}}）與本機記錄不一致。繼續強制覆寫將以內建治理包取代已修改或衝突的受管規則與 AGENTS.md 託管區段，且不會觸碰專案自有規則與技能。",
+      "confirmAction": "確認強制覆寫"
+    },
+    "errors": {
+      "managed_rule_modified": "受管規則檔案已被修改或版本已回退：{{file}}",
+      "managed_rule_missing": "受管規則檔案缺失：{{file}}",
+      "managed_rule_mode_modified": "受管規則檔案權限已被修改：{{file}}",
+      "managed_governance_modified": "受管治理檔案已被修改：{{file}}",
+      "managed_governance_missing": "受管治理檔案缺失：{{file}}",
+      "managed_governance_mode_modified": "受管治理檔案權限已被修改：{{file}}",
+      "managed_skill_modified": "受管技能連結已被修改：{{file}}",
+      "agents_managed_block_modified": "AGENTS.md 中的託管區段已被手動修改",
+      "agents_managed_block_missing": "AGENTS.md 中的託管區段標記已遺失",
+      "foreign_rule_output": "目標規則檔案已存在且不受目前版本託管：{{file}}",
+      "foreign_governance_output": "目標治理檔案已存在且不受目前版本託管：{{file}}",
+      "foreign_skill_output": "目標技能路徑已存在且不受目前版本託管：{{file}}",
+      "operation_lock_busy": "另一個治理同步任務正在執行，請稍後重試"
     }
   },
   "stepcode": {

@@ -5755,7 +5755,8 @@
       "reapply": "重新应用",
       "update": "更新规则",
       "apply": "应用规则",
-      "remove": "移除项目"
+      "remove": "移除项目",
+      "forceApply": "强制覆盖"
     },
     "toast": {
       "notGit": "所选目录不是 Git 仓库，请选择包含 .git 的项目根目录",
@@ -5763,6 +5764,26 @@
       "added": "已添加项目：{{name}}",
       "applied": "已应用治理规则：{{name}}",
       "appliedAll": "已完成 {{count}} 个项目的治理规则同步"
+    },
+    "drift": {
+      "confirmTitle": "强制覆盖项目治理文件？",
+      "confirmMessage": "项目「{{name}}」中的受管文件（{{file}}）与本地记录不一致。继续强制覆盖将用内置治理包替换已修改或冲突的受管规则与 AGENTS.md 托管段，且不会触碰项目自有规则与技能。",
+      "confirmAction": "确认强制覆盖"
+    },
+    "errors": {
+      "managed_rule_modified": "受管规则文件已被修改或版本已回退：{{file}}",
+      "managed_rule_missing": "受管规则文件缺失：{{file}}",
+      "managed_rule_mode_modified": "受管规则文件权限已被修改：{{file}}",
+      "managed_governance_modified": "受管治理文件已被修改：{{file}}",
+      "managed_governance_missing": "受管治理文件缺失：{{file}}",
+      "managed_governance_mode_modified": "受管治理文件权限已被修改：{{file}}",
+      "managed_skill_modified": "受管技能链接已被修改：{{file}}",
+      "agents_managed_block_modified": "AGENTS.md 中的托管段已被手工修改",
+      "agents_managed_block_missing": "AGENTS.md 中的托管段标记已丢失",
+      "foreign_rule_output": "目标规则文件已存在且不受当前版本托管：{{file}}",
+      "foreign_governance_output": "目标治理文件已存在且不受当前版本托管：{{file}}",
+      "foreign_skill_output": "目标技能路径已存在且不受当前版本托管：{{file}}",
+      "operation_lock_busy": "另一个治理同步任务正在执行，请稍后重试"
     }
   },
   "stepcode": {

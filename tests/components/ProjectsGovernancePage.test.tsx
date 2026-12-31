@@ -154,4 +154,67 @@ describe("ProjectsGovernancePage", () => {
       2,
     );
   });
+
+  it("shows readable drift error and allows confirmed force overwrite", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(["/work/alpha"]));
+    vi.mocked(platformApi.inspectProject).mockResolvedValue({
+      path: "/work/alpha",
+      name: "alpha",
+      is_git: true,
+      branch: "main",
+      status: "outdated",
+      installed_version: "2026-12-25-production.7",
+      bundled_version: "2026-12-30.1",
+    });
+    vi.mocked(platformApi.applyProject)
+      .mockRejectedValueOnce(
+        "managed_rule_modified:.cursor/rules/product-dev.mdc",
+      )
+      .mockResolvedValueOnce({
+        path: "/work/alpha",
+        name: "alpha",
+        is_git: true,
+        branch: "main",
+        status: "up_to_date",
+        installed_version: "2026-12-30.1",
+        bundled_version: "2026-12-30.1",
+      });
+
+    render(<ProjectsGovernancePage />);
+
+    const updateBtn = await screen.findByRole("button", {
+      name: "projects.actions.update",
+    });
+    await user.click(updateBtn);
+
+    expect(
+      await screen.findByText("projects.errors.managed_rule_modified"),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "projects.actions.forceApply" }),
+    );
+    expect(
+      await screen.findByText("projects.drift.confirmTitle"),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "projects.drift.confirmAction" }),
+    );
+
+    await waitFor(() => {
+      expect(platformApi.applyProject).toHaveBeenNthCalledWith(
+        2,
+        "/work/alpha",
+        { force: true },
+      );
+    });
+    expect(
+      await screen.findByText("projects.status.upToDate"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("projects.errors.managed_rule_modified"),
+    ).not.toBeInTheDocument();
+  });
 });

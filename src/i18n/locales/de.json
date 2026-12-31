@@ -5755,7 +5755,8 @@
       "reapply": "Reapply",
       "update": "Update Rules",
       "apply": "Apply Rules",
-      "remove": "Remove project"
+      "remove": "Remove project",
+      "forceApply": "Force Overwrite"
     },
     "toast": {
       "notGit": "Selected folder is not a Git repository. Please choose a project root containing .git.",
@@ -5763,6 +5764,26 @@
       "added": "Added project: {{name}}",
       "applied": "Applied governance rules: {{name}}",
       "appliedAll": "Synced governance rules for {{count}} projects"
+    },
+    "drift": {
+      "confirmTitle": "Force overwrite project governance files?",
+      "confirmMessage": "Managed file ({{file}}) in \"{{name}}\" differs from the recorded state. Continuing will overwrite modified or conflicting managed rules and the AGENTS.md managed block with the bundled pack, without touching project-owned rules or skills.",
+      "confirmAction": "Force Overwrite"
+    },
+    "errors": {
+      "managed_rule_modified": "Managed rule file was modified or reverted: {{file}}",
+      "managed_rule_missing": "Managed rule file is missing: {{file}}",
+      "managed_rule_mode_modified": "Managed rule file permissions changed: {{file}}",
+      "managed_governance_modified": "Managed governance file was modified: {{file}}",
+      "managed_governance_missing": "Managed governance file is missing: {{file}}",
+      "managed_governance_mode_modified": "Managed governance file permissions changed: {{file}}",
+      "managed_skill_modified": "Managed skill symlink was modified: {{file}}",
+      "agents_managed_block_modified": "Managed block in AGENTS.md was modified",
+      "agents_managed_block_missing": "Managed block markers in AGENTS.md are missing",
+      "foreign_rule_output": "Existing unmanaged rule file conflicts at: {{file}}",
+      "foreign_governance_output": "Existing unmanaged governance file conflicts at: {{file}}",
+      "foreign_skill_output": "Existing unmanaged skill path conflicts at: {{file}}",
+      "operation_lock_busy": "Another governance sync operation is in progress"
     }
   },
   "stepcode": {

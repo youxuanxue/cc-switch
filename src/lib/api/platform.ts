@@ -37,8 +37,14 @@ export const platformApi = {
   inspectProject(path: string): Promise<ProjectGovernanceStatus> {
     return invoke("platform_inspect_project", { path });
   },
-  applyProject(path: string): Promise<ProjectGovernanceStatus> {
-    return invoke("platform_apply_project", { path });
+  applyProject(
+    path: string,
+    options?: { force?: boolean },
+  ): Promise<ProjectGovernanceStatus> {
+    return invoke(
+      "platform_apply_project",
+      options?.force ? { path, force: true } : { path },
+    );
   },
   syncGlobalClaudeMd(): Promise<boolean> {
     return invoke("platform_sync_global_claude_md");

@@ -499,12 +499,14 @@ fn inspect_project_sync(
     })
 }
 
-/// One-click project governance apply. Acquires the cross-process lock, adopts
-/// untracked existing governance installations if present, writes the minimal
-/// version lock safely, and runs the rollback-capable dirfd projection.
+/// One-click project governance apply. Acquires the cross-process lock,
+/// aligns/adopts device-local state with the repository's on-disk lock
+/// version, writes the minimal version lock safely, and runs the
+/// rollback-capable dirfd projection.
 fn apply_project_with_bundle(
     platform_root: &Path,
     project_root: &Path,
+    force: bool,
 ) -> Result<ProjectGovernanceStatus, String> {
     if !project_root.join(".git").exists() {
         return Err("所选目录不是 Git 仓库".to_owned());
@@ -519,35 +521,35 @@ fn apply_project_with_bundle(
 
     let cc_switch_existed = project_root.join(".cc-switch").exists();
 
-    let adopted = project::adopt_existing_governance_if_untracked(
-        &device_root,
-        project_root,
-        &governance_root,
-    )
-    .map_err(|e| e.code.to_owned())?;
+    let state_rollback =
+        project::prepare_device_state_for_apply(&device_root, project_root, &governance_root)
+            .map_err(|e| e.wire_message())?;
 
     let lock = governance::ProjectLock::for_version(&manifest.version);
     let mut lock_bytes =
         serde_json::to_vec_pretty(&lock).map_err(|_| "project_lock_encoding_failed")?;
     lock_bytes.push(b'\n');
-    let prev_lock = project::write_project_lock_safely(project_root, &lock_bytes).map_err(|e| {
-        if adopted {
-            let _ = project::remove_device_state_for_project(&device_root, project_root);
+    let prev_lock = match project::write_project_lock_safely(project_root, &lock_bytes) {
+        Ok(prev) => prev,
+        Err(err) => {
+            state_rollback.restore();
+            return Err(err.wire_message());
         }
-        e.code.to_owned()
-    })?;
+    };
 
-    if let Err(err) = project::apply_with_device(project_root, &governance_root, Some(&device_root))
-    {
+    if let Err(err) = project::apply_with_device_options(
+        project_root,
+        &governance_root,
+        Some(&device_root),
+        force,
+    ) {
         project::restore_project_lock_safely(
             project_root,
             prev_lock.as_deref(),
             !cc_switch_existed,
         );
-        if adopted {
-            let _ = project::remove_device_state_for_project(&device_root, project_root);
-        }
-        return Err(err.code.to_owned());
+        state_rollback.restore();
+        return Err(err.wire_message());
     }
 
     inspect_project_sync(platform_root, project_root)
@@ -568,11 +570,13 @@ pub async fn platform_apply_project(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     path: String,
+    force: Option<bool>,
 ) -> Result<ProjectGovernanceStatus, String> {
     let platform_root = resolve_bundled_platform_root(&app)?;
     let project_root = PathBuf::from(&path);
+    let force = force.unwrap_or(false);
     super::run_db_task::<_, String, _>(&state, move |_state| {
-        apply_project_with_bundle(&platform_root, &project_root)
+        apply_project_with_bundle(&platform_root, &project_root, force)
     })
     .await
 }
@@ -610,7 +614,7 @@ mod tests {
         let before = inspect_project_sync(&platform, &project).unwrap();
         assert_eq!(before.status, "not_applied");
 
-        let applied = apply_project_with_bundle(&platform, &project).unwrap();
+        let applied = apply_project_with_bundle(&platform, &project, false).unwrap();
         assert_eq!(applied.status, "up_to_date");
         assert_eq!(
             applied.installed_version.as_deref(),
@@ -637,7 +641,7 @@ mod tests {
             .is_file());
 
         // Re-applying is a no-op and stays converged.
-        let again = apply_project_with_bundle(&platform, &project).unwrap();
+        let again = apply_project_with_bundle(&platform, &project, false).unwrap();
         assert_eq!(again.status, "up_to_date");
 
         // Drift in a managed output is reported as outdated and refuses to overwrite silently.
@@ -648,8 +652,8 @@ mod tests {
         );
         let lock_before = fs::read(project.join(PROJECT_LOCK_PATH)).unwrap();
         assert_eq!(
-            apply_project_with_bundle(&platform, &project).unwrap_err(),
-            "managed_rule_modified"
+            apply_project_with_bundle(&platform, &project, false).unwrap_err(),
+            "managed_rule_modified:.cursor/rules/product-dev.mdc"
         );
         assert_eq!(
             fs::read(project.join(PROJECT_LOCK_PATH)).unwrap(),
@@ -722,7 +726,7 @@ mod tests {
             Some("2026-12-01-old.1")
         );
 
-        let upgraded = apply_project_with_bundle(&platform, &project).unwrap();
+        let upgraded = apply_project_with_bundle(&platform, &project, false).unwrap();
         assert_eq!(upgraded.status, "up_to_date");
         assert_eq!(
             upgraded.installed_version.as_deref(),
@@ -765,8 +769,8 @@ mod tests {
         )
         .unwrap();
 
-        let err = apply_project_with_bundle(&bundled_platform_root(), &project).unwrap_err();
-        assert_eq!(err, "foreign_rule_output");
+        let err = apply_project_with_bundle(&bundled_platform_root(), &project, false).unwrap_err();
+        assert_eq!(err, "foreign_rule_output:.cursor/rules/product-dev.mdc");
         assert_eq!(
             fs::read_to_string(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
             "foreign rule\n"
@@ -793,7 +797,7 @@ mod tests {
         fs::create_dir_all(&outside_dir).unwrap();
         std::os::unix::fs::symlink(&outside_dir, project1.join(".cc-switch")).unwrap();
         assert_eq!(
-            apply_project_with_bundle(&platform, &project1).unwrap_err(),
+            apply_project_with_bundle(&platform, &project1, false).unwrap_err(),
             "unsafe_output_parent"
         );
         assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
@@ -806,7 +810,7 @@ mod tests {
         fs::write(&outside_file, b"untouched").unwrap();
         std::os::unix::fs::symlink(&outside_file, project2.join(PROJECT_LOCK_PATH)).unwrap();
         assert_eq!(
-            apply_project_with_bundle(&platform, &project2).unwrap_err(),
+            apply_project_with_bundle(&platform, &project2, false).unwrap_err(),
             "expected_regular_file"
         );
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
@@ -816,9 +820,98 @@ mod tests {
     fn one_click_project_apply_rejects_non_git_directory() {
         let temp = tempfile::tempdir().unwrap();
         assert_eq!(
-            apply_project_with_bundle(&bundled_platform_root(), temp.path()).unwrap_err(),
+            apply_project_with_bundle(&bundled_platform_root(), temp.path(), false).unwrap_err(),
             "所选目录不是 Git 仓库"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn one_click_project_apply_recovers_when_repo_reverted_to_older_lock_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let _env = EnvVars::new()
+            .set("HOME", &home)
+            .set("USERPROFILE", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+        let project = temp.path().join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(project.join("AGENTS.md"), b"User notes.\n").unwrap();
+        let platform = bundled_platform_root();
+
+        let applied = apply_project_with_bundle(&platform, &project, false).unwrap();
+        assert_eq!(applied.status, "up_to_date");
+
+        // Simulate git checkout / revert back to an older committed governance snapshot.
+        let old_lock = json!({ "version": "2026-12-25-production.7" });
+        fs::write(
+            project.join(PROJECT_LOCK_PATH),
+            serde_json::to_vec_pretty(&old_lock).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            project.join(".cursor/rules/product-dev.mdc"),
+            b"older committed rule\n",
+        )
+        .unwrap();
+        fs::remove_dir_all(project.join(".agents/rules")).unwrap();
+
+        let recovered = apply_project_with_bundle(&platform, &project, false).unwrap();
+        assert_eq!(recovered.status, "up_to_date");
+        assert_eq!(
+            fs::read(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
+            fs::read(platform.join("governance/rules/product-dev.mdc")).unwrap()
+        );
+        assert!(project.join(".agents/rules/product-dev.md").is_file());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn one_click_project_apply_force_overwrites_drifted_rule_and_agents_block() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let _env = EnvVars::new()
+            .set("HOME", &home)
+            .set("USERPROFILE", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+        let project = temp.path().join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(project.join("AGENTS.md"), b"User notes.\n").unwrap();
+        let platform = bundled_platform_root();
+
+        let applied = apply_project_with_bundle(&platform, &project, false).unwrap();
+        assert_eq!(applied.status, "up_to_date");
+
+        // Hand-edit managed rule and managed AGENTS.md block while keeping lock version unchanged.
+        fs::write(
+            project.join(".cursor/rules/product-dev.mdc"),
+            b"manual edit\n",
+        )
+        .unwrap();
+        let agents = fs::read_to_string(project.join("AGENTS.md")).unwrap();
+        fs::write(
+            project.join("AGENTS.md"),
+            agents.replace(
+                project::MANAGED_END,
+                "extra line\n<!-- cc-switch-platform:managed:end -->",
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            apply_project_with_bundle(&platform, &project, false).unwrap_err(),
+            "managed_rule_modified:.cursor/rules/product-dev.mdc"
+        );
+
+        let forced = apply_project_with_bundle(&platform, &project, true).unwrap();
+        assert_eq!(forced.status, "up_to_date");
+        assert_eq!(
+            fs::read(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
+            fs::read(platform.join("governance/rules/product-dev.mdc")).unwrap()
+        );
+        let restored_agents = fs::read_to_string(project.join("AGENTS.md")).unwrap();
+        assert!(!restored_agents.contains("extra line"));
+        assert!(restored_agents.contains("User notes."));
     }
 
     #[test]
