@@ -2043,15 +2043,20 @@ pub(crate) fn collect_protected_desktop_worktree_dirs(
     app_dir: &Path,
     daemons: &mut DesktopDaemonCache,
 ) -> Result<HashSet<PathBuf>, String> {
-    let daemon_protected: HashMap<String, agy_daemon::ProtectedConversation> =
-        match daemons.get_or_discover(app_dir)? {
-            Some(daemon) => daemon
+    let (daemon_online, daemon_protected): (
+        bool,
+        HashMap<String, agy_daemon::ProtectedConversation>,
+    ) = match daemons.get_or_discover(app_dir)? {
+        Some(daemon) => (
+            true,
+            daemon
                 .list_protected_conversations()?
                 .into_iter()
                 .map(|conv| (conv.id.clone(), conv))
                 .collect(),
-            None => HashMap::new(),
-        };
+        ),
+        None => (false, HashMap::new()),
+    };
 
     let db_path = app_dir.join("conversation_summaries.db");
     if !db_path.exists() {
@@ -2184,6 +2189,48 @@ pub(crate) fn collect_protected_desktop_worktree_dirs(
             }
             source_b_count += env_dirs.len();
             protected_dirs.extend(env_dirs);
+        } else if !daemon_online {
+            // When Antigravity Desktop daemon is offline, we cannot read per-conversation
+            // `metadata.environmentId`. Conservatively protect all worktree environments declared
+            // on the conversation's project (and fall back to `projectResources` if DB URIs are
+            // empty), failing closed if the project config is missing or unreadable.
+            if let Some(project_id) =
+                effective_project_id.filter(|&pid| pid != OUTSIDE_OF_PROJECT_ID)
+            {
+                let config = load_project_config(
+                    projects_dir.as_deref(),
+                    project_id,
+                    &mut project_configs,
+                    &id,
+                )?;
+                if let Some(env_list) = config.environments.as_ref() {
+                    for env in &env_list.environments {
+                        let resources = env
+                            .resources
+                            .as_ref()
+                            .map(|r| r.resources.as_slice())
+                            .unwrap_or(&[]);
+                        let ctx = format!(
+                            "Antigravity environment {} in project {project_id} (offline daemon, conversation {id})",
+                            env.id
+                        );
+                        let env_dirs = extract_resource_file_dirs(resources, &ctx)?;
+                        source_b_count += env_dirs.len();
+                        protected_dirs.extend(env_dirs);
+                    }
+                }
+                if source_a_count == 0 {
+                    let resources = config
+                        .project_resources
+                        .as_ref()
+                        .map(|r| r.resources.as_slice())
+                        .unwrap_or(&[]);
+                    let ctx = format!("Antigravity project {project_id} (conversation {id})");
+                    let proj_dirs = extract_resource_file_dirs(resources, &ctx)?;
+                    source_b_count += proj_dirs.len();
+                    protected_dirs.extend(proj_dirs);
+                }
+            }
         } else if source_a_count == 0 {
             // Rule B2 (project-level fallback)
             if let Some(project_id) =
@@ -5499,5 +5546,175 @@ mod tests {
         let mut cache = DesktopDaemonCache::default();
         let err = collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).unwrap_err();
         assert!(err.contains("Invalid project_id"));
+    }
+
+    #[test]
+    fn collect_protected_worktree_dirs_protects_project_environments_when_daemon_offline() {
+        // Case 1: main-repo workspace_uris in DB + offline daemon still protects all worktree
+        // environments declared in projects/<projectId>.json.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let gemini_root = dir.path().join(".gemini");
+            let app_dir = gemini_root.join("antigravity");
+            let projects_dir = gemini_root.join("config").join("projects");
+            let main_repo = dir.path().join("Codes").join("cc-switch");
+            let wt_dir = app_dir
+                .join("worktrees")
+                .join("cc-switch")
+                .join("offline-wt");
+            fs::create_dir_all(&projects_dir).unwrap();
+            fs::create_dir_all(&main_repo).unwrap();
+            fs::create_dir_all(&wt_dir).unwrap();
+
+            let main_uri = url::Url::from_file_path(&main_repo).unwrap().to_string();
+            let wt_uri = url::Url::from_file_path(&wt_dir).unwrap().to_string();
+            fs::write(
+                projects_dir.join("proj-offline.json"),
+                json!({
+                    "id": "proj-offline",
+                    "projectResources": {
+                        "resources": [{ "gitFolder": { "folderUri": main_uri } }]
+                    },
+                    "environments": {
+                        "environments": [{
+                            "id": "env-offline",
+                            "resources": { "resources": [{ "folderUri": wt_uri }] }
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(
+                    conversation_id TEXT,
+                    workspace_uris TEXT,
+                    project_id TEXT
+                );",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    "conv-offline-main",
+                    json!([main_uri]).to_string(),
+                    "proj-offline"
+                ],
+            )
+            .unwrap();
+            drop(db);
+
+            let mut cache = DesktopDaemonCache::default();
+            let dirs = collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).unwrap();
+            assert!(
+                dirs.contains(&super::super::utils::canonicalize_existing_ancestor(
+                    &main_repo
+                ))
+            );
+            assert!(
+                dirs.contains(&super::super::utils::canonicalize_existing_ancestor(
+                    &wt_dir
+                ))
+            );
+        }
+
+        // Case 2: empty workspace_uris in DB + offline daemon protects both environments and
+        // projectResources.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let gemini_root = dir.path().join(".gemini");
+            let app_dir = gemini_root.join("antigravity");
+            let projects_dir = gemini_root.join("config").join("projects");
+            let main_repo = dir.path().join("Codes").join("cc-switch");
+            let wt_dir = app_dir
+                .join("worktrees")
+                .join("cc-switch")
+                .join("offline-empty");
+            fs::create_dir_all(&projects_dir).unwrap();
+            fs::create_dir_all(&main_repo).unwrap();
+            fs::create_dir_all(&wt_dir).unwrap();
+
+            let main_uri = url::Url::from_file_path(&main_repo).unwrap().to_string();
+            let wt_uri = url::Url::from_file_path(&wt_dir).unwrap().to_string();
+            fs::write(
+                projects_dir.join("proj-offline-empty.json"),
+                json!({
+                    "id": "proj-offline-empty",
+                    "projectResources": {
+                        "resources": [{ "gitFolder": { "folderUri": main_uri } }]
+                    },
+                    "environments": {
+                        "environments": [{
+                            "id": "env-offline-empty",
+                            "resources": { "resources": [{ "folderUri": wt_uri }] }
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(
+                    conversation_id TEXT,
+                    workspace_uris TEXT,
+                    project_id TEXT
+                );
+                INSERT INTO conversation_summaries VALUES ('conv-offline-empty', '', 'proj-offline-empty');",
+            )
+            .unwrap();
+            drop(db);
+
+            let mut cache = DesktopDaemonCache::default();
+            let dirs = collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).unwrap();
+            assert!(
+                dirs.contains(&super::super::utils::canonicalize_existing_ancestor(
+                    &main_repo
+                ))
+            );
+            assert!(
+                dirs.contains(&super::super::utils::canonicalize_existing_ancestor(
+                    &wt_dir
+                ))
+            );
+        }
+
+        // Case 3: missing or corrupt project JSON + offline daemon fails closed even when
+        // workspace_uris has the main repo.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let gemini_root = dir.path().join(".gemini");
+            let app_dir = gemini_root.join("antigravity");
+            let main_repo = dir.path().join("Codes").join("cc-switch");
+            fs::create_dir_all(&app_dir).unwrap();
+            fs::create_dir_all(&main_repo).unwrap();
+
+            let main_uri = url::Url::from_file_path(&main_repo).unwrap().to_string();
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(
+                    conversation_id TEXT,
+                    workspace_uris TEXT,
+                    project_id TEXT
+                );",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    "conv-offline-missing",
+                    json!([main_uri]).to_string(),
+                    "proj-missing"
+                ],
+            )
+            .unwrap();
+            drop(db);
+
+            let mut cache = DesktopDaemonCache::default();
+            assert!(collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).is_err());
+        }
     }
 }
