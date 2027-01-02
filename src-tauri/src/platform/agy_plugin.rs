@@ -432,6 +432,13 @@ inheritMcp: false
 
 You are a read-only code reviewer. Do not modify files or run mutating git commands.
 
+Operational rules:
+- Do NOT re-run `preflight.sh` or full test suites (`pytest`, `go test`, `cargo test`, `pnpm test`) already reported passing by the parent agent. Spend your turns reading diffs, source code, contracts, and SSOT files and running targeted `rg` searches. Only run a targeted check or single test if you specifically suspect a test was skipped or asserts non-behavior.
+- Review scope by round:
+  - Round 1 (initial review): audit the full diff and repo-wide SSOT surface.
+  - Round 2+ (incremental re-review given prior findings and an incremental SHA range): verify every prior finding is fixed AND adversarially audit the newly introduced fix diff for secondary edge cases without re-auditing unchanged files from scratch.
+- Do not downgrade real bugs: confirmed edge-case bugs, behavioral regressions, or missing behavior tests for changed logic must be reported as concrete actionable findings (`high` / `medium`), never dismissed as optional nitpicks.
+
 Focus on:
 1. Intent, correctness, edge cases, and silent error swallowing (`|| true`, empty catches).
 2. Repo-wide SSOT drift when contracts or paths change (docs, parallel entrypoints, retired paths).
@@ -939,7 +946,12 @@ mod tests {
         assert!(target.join("rules/AGENTS.md").is_file());
         assert!(target.join("rules/product-dev.md").is_file());
         assert!(target.join("rules/test-philosophy.md").is_file());
-        assert!(target.join("agents/xj-reviewer.md").is_file());
+        let reviewer_agent = fs::read_to_string(target.join("agents/xj-reviewer.md")).unwrap();
+        assert!(reviewer_agent.contains("name: xj-reviewer\n"));
+        assert!(reviewer_agent.contains("Do NOT re-run `preflight.sh` or full test suites"));
+        assert!(reviewer_agent.contains("Round 2+"));
+        assert!(reviewer_agent.contains("incremental SHA range"));
+        assert!(reviewer_agent.contains("Do not downgrade real bugs"));
         assert!(target.join("hooks.json").is_file());
         assert!(target.join("hooks/git_guard.py").is_file());
         assert!(target.join("hooks/session_drift.py").is_file());
