@@ -3,17 +3,21 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use crate::session_manager::codeg::{self, CodegSidebarSnapshot};
 use crate::session_manager::resume::LiveProcessView;
 use crate::session_manager::{SessionMeta, SessionProtectionContext};
 mod cleanup;
-#[cfg(test)]
-use cleanup::remove_stale_registered_wts_worktrees_in;
-#[cfg(test)]
-use cleanup::remove_stale_registered_wts_worktrees_with_roots;
-use cleanup::{assess_registered_wts_worktree, ActivePaths, WorktreeAssessContext};
+use cleanup::{
+    assess_registered_wts_worktree, ActivePaths, WorktreeAssessContext, WORKTREE_COOLDOWN,
+};
 pub use cleanup::{remove_stale_registered_wts_worktrees, CleanupTarget};
+#[cfg(test)]
+use cleanup::{
+    remove_stale_registered_wts_worktrees_at, remove_stale_registered_wts_worktrees_in_at,
+    remove_stale_registered_wts_worktrees_with_roots_at,
+};
 
 const WORKTREE_MARKERS: [&str; 3] = ["-wt-", "-main-", "-task-"];
 
@@ -354,14 +358,32 @@ pub fn classify_stale_registered_wts_worktrees(
 }
 
 #[cfg(test)]
-fn classify_stale_registered_wts_worktrees_in(
+fn classify_stale_registered_wts_worktrees_in_at(
     codes_dir: &Path,
     sessions: &[SessionMeta],
+    now: SystemTime,
 ) -> Result<ClassifyStaleRegisteredWtsResult, String> {
-    classify_stale_registered_wts_worktrees_with_sidebar(
+    classify_stale_registered_wts_worktrees_with_sidebar_at(
         codes_dir,
         sessions,
         &CodegSidebarSnapshot::default(),
+        now,
+    )
+}
+
+#[cfg(test)]
+fn classify_stale_registered_wts_worktrees_with_sidebar_at(
+    codes_dir: &Path,
+    sessions: &[SessionMeta],
+    sidebar: &CodegSidebarSnapshot,
+    now: SystemTime,
+) -> Result<ClassifyStaleRegisteredWtsResult, String> {
+    classify_stale_registered_wts_worktrees_with_sidebar_and_roots_at(
+        codes_dir,
+        sessions,
+        sidebar,
+        &ManagedWorktreeRoots::default_from_env(),
+        now,
     )
 }
 
@@ -384,6 +406,22 @@ pub(super) fn classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
     sidebar: &CodegSidebarSnapshot,
     roots: &ManagedWorktreeRoots,
 ) -> Result<ClassifyStaleRegisteredWtsResult, String> {
+    classify_stale_registered_wts_worktrees_with_sidebar_and_roots_at(
+        codes_dir,
+        sessions,
+        sidebar,
+        roots,
+        SystemTime::now(),
+    )
+}
+
+pub(super) fn classify_stale_registered_wts_worktrees_with_sidebar_and_roots_at(
+    codes_dir: &Path,
+    sessions: &[SessionMeta],
+    sidebar: &CodegSidebarSnapshot,
+    roots: &ManagedWorktreeRoots,
+    now: SystemTime,
+) -> Result<ClassifyStaleRegisteredWtsResult, String> {
     let active = ActivePaths::scan();
     let mut protection = SessionProtectionContext::new(&LiveProcessView);
     let mut native_guard = cleanup::NativeWorktreeProtectionCache::default();
@@ -394,6 +432,8 @@ pub(super) fn classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
         roots,
         protection: &mut protection,
         native_guard: &mut native_guard,
+        now,
+        min_age: WORKTREE_COOLDOWN,
     };
     let mut result = ClassifyStaleRegisteredWtsResult {
         removable: Vec::new(),
@@ -455,7 +495,12 @@ mod tests {
     use crate::session_manager::SessionMeta;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
     use tempfile::tempdir;
+
+    fn past_cooldown_now() -> SystemTime {
+        SystemTime::now() + super::WORKTREE_COOLDOWN + Duration::from_secs(60)
+    }
 
     #[test]
     fn accepts_safe_slugs_and_rejects_paths() {
@@ -608,7 +653,12 @@ mod tests {
             &repo.join("dev-rules"),
             &["worktree", "add", "--detach", sub.to_str().unwrap()],
         );
-        let plan = super::classify_stale_registered_wts_worktrees_in(root.path(), &[]).unwrap();
+        let plan = super::classify_stale_registered_wts_worktrees_in_at(
+            root.path(),
+            &[],
+            past_cooldown_now(),
+        )
+        .unwrap();
         let module_head = super::run_git(&sub, &["rev-parse", "HEAD"]).unwrap().stdout;
         let modules = [(
             repo.join("dev-rules"),
@@ -630,18 +680,25 @@ mod tests {
             path: item.path.clone(),
             repo_path: item.repo_path.clone(),
             head: item.head.clone(),
-            branch: item.branch.clone().unwrap(),
+            branch: item.branch.clone(),
         };
         git(&path, &["commit", "--allow-empty", "-m", "new work"]);
-        let stale =
-            super::remove_stale_registered_wts_worktrees(root.path(), &[target], &[], true, |_| {});
+        let stale = super::remove_stale_registered_wts_worktrees_at(
+            root.path(),
+            &[target],
+            &[],
+            true,
+            past_cooldown_now(),
+            |_| {},
+        );
         assert_eq!(stale.failed.len(), 1);
         assert!(sub.join("README.md").exists());
         git(&repo, &["merge", "--ff-only", "task/20"]);
-        let result = super::remove_stale_registered_wts_worktrees_in(
+        let result = super::remove_stale_registered_wts_worktrees_in_at(
             root.path(),
             std::slice::from_ref(&item.path),
             &[],
+            past_cooldown_now(),
         )
         .unwrap();
         assert!(result.failed.is_empty(), "{result:?}");
@@ -679,8 +736,12 @@ mod tests {
             .status()
             .expect("git worktree add");
 
-        let result =
-            super::classify_stale_registered_wts_worktrees_in(root.path(), &[]).expect("classify");
+        let result = super::classify_stale_registered_wts_worktrees_in_at(
+            root.path(),
+            &[],
+            past_cooldown_now(),
+        )
+        .expect("classify");
         assert_eq!(result.removable.len(), 1);
         assert_eq!(
             Path::new(&result.removable[0].path),
@@ -693,10 +754,16 @@ mod tests {
             path: item.path.clone(),
             repo_path: item.repo_path.clone(),
             head: item.head.clone(),
-            branch: item.branch.clone().unwrap(),
+            branch: item.branch.clone(),
         };
-        let result =
-            super::remove_stale_registered_wts_worktrees(root.path(), &[target], &[], true, |_| {});
+        let result = super::remove_stale_registered_wts_worktrees_at(
+            root.path(),
+            &[target],
+            &[],
+            true,
+            past_cooldown_now(),
+            |_| {},
+        );
         assert_eq!(result.removed, 0);
         assert_eq!(result.failed[0].error, "dirty");
         assert_eq!(fs::read_to_string(stale.join(".env")).unwrap(), "keep");
@@ -752,8 +819,12 @@ mod tests {
             archived: None,
         }];
 
-        let result = super::classify_stale_registered_wts_worktrees_in(root.path(), &sessions)
-            .expect("classify");
+        let result = super::classify_stale_registered_wts_worktrees_in_at(
+            root.path(),
+            &sessions,
+            past_cooldown_now(),
+        )
+        .expect("classify");
         assert!(result.removable.is_empty());
         assert_eq!(result.skipped.len(), 1);
         assert_eq!(result.skipped[0].skip_reason.as_deref(), Some("unmerged"));
@@ -856,10 +927,11 @@ mod tests {
             .open_folder_paths
             .insert(open_wt.canonicalize().expect("canon open"));
 
-        let result = super::classify_stale_registered_wts_worktrees_with_sidebar(
+        let result = super::classify_stale_registered_wts_worktrees_with_sidebar_at(
             root.path(),
             &sessions,
             &sidebar,
+            past_cooldown_now(),
         )
         .expect("classify with sidebar");
 
@@ -936,10 +1008,11 @@ mod tests {
             .to_string_lossy()
             .replace('\\', "/");
 
-        let result = super::remove_stale_registered_wts_worktrees_in(
+        let result = super::remove_stale_registered_wts_worktrees_in_at(
             root.path(),
             std::slice::from_ref(&path),
             &sessions,
+            past_cooldown_now(),
         )
         .expect("remove");
         assert_eq!(result.removed, 0);
@@ -983,10 +1056,11 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let result = super::remove_stale_registered_wts_worktrees_in(
+        let result = super::remove_stale_registered_wts_worktrees_in_at(
             root.path(),
             std::slice::from_ref(&path),
             &[],
+            past_cooldown_now(),
         )
         .expect("remove");
         assert_eq!(result.removed, 0);
@@ -1042,8 +1116,13 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let result = super::remove_stale_registered_wts_worktrees_in(root.path(), &[path], &[])
-            .expect("remove");
+        let result = super::remove_stale_registered_wts_worktrees_in_at(
+            root.path(),
+            &[path],
+            &[],
+            past_cooldown_now(),
+        )
+        .expect("remove");
         assert_eq!(result.removed, 1);
         assert_eq!(result.branches_removed, 1);
         assert!(
@@ -1124,11 +1203,12 @@ mod tests {
         }];
 
         let roots = super::ManagedWorktreeRoots::from_home(home.path());
-        let plan = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+        let plan = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots_at(
             &codes,
             &sessions,
             &CodegSidebarSnapshot::default(),
             &roots,
+            past_cooldown_now(),
         )
         .expect("classify");
 
@@ -1161,15 +1241,16 @@ mod tests {
                 path: item.path,
                 repo_path: item.repo_path,
                 head: item.head,
-                branch: item.branch.unwrap(),
+                branch: item.branch,
             })
             .collect();
-        let removed = super::remove_stale_registered_wts_worktrees_with_roots(
+        let removed = super::remove_stale_registered_wts_worktrees_with_roots_at(
             &codes,
             &targets,
             &sessions,
             true,
             &roots,
+            past_cooldown_now(),
             |_| {},
         );
         assert!(removed.failed.is_empty(), "{:?}", removed.failed);
@@ -1271,11 +1352,12 @@ mod tests {
         drop(wb_conn);
 
         let roots = super::ManagedWorktreeRoots::from_home(home.path());
-        let plan = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+        let plan = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots_at(
             &codes,
             &[],
             &CodegSidebarSnapshot::default(),
             &roots,
+            past_cooldown_now(),
         )
         .expect("classify");
         assert!(plan.removable.is_empty(), "{:?}", plan.removable);
@@ -1292,13 +1374,15 @@ mod tests {
             "title:\"Done\"  archived:true",
         )
         .unwrap();
-        let after_archive = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
-            &codes,
-            &[],
-            &CodegSidebarSnapshot::default(),
-            &roots,
-        )
-        .expect("classify after archive");
+        let after_archive =
+            super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots_at(
+                &codes,
+                &[],
+                &CodegSidebarSnapshot::default(),
+                &roots,
+                past_cooldown_now(),
+            )
+            .expect("classify after archive");
         assert_eq!(after_archive.removable.len(), 1);
         assert_eq!(
             PathBuf::from(&after_archive.removable[0].path),
@@ -1307,11 +1391,12 @@ mod tests {
 
         // Corrupt/unreadable workbuddy.db fails closed across all managed worktrees.
         fs::write(wb_dir.join("workbuddy.db"), b"not-a-sqlite-db").unwrap();
-        let corrupt = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+        let corrupt = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots_at(
             &codes,
             &[],
             &CodegSidebarSnapshot::default(),
             &roots,
+            past_cooldown_now(),
         )
         .expect("classify corrupt");
         assert!(corrupt.removable.is_empty(), "{:?}", corrupt.removable);
@@ -1428,11 +1513,12 @@ mod tests {
         drop(wb_conn);
 
         let roots = super::ManagedWorktreeRoots::from_home(home.path());
-        let plan = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+        let plan = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots_at(
             &codes,
             &[],
             &CodegSidebarSnapshot::default(),
             &roots,
+            past_cooldown_now(),
         )
         .expect("classify");
 
@@ -1462,14 +1548,15 @@ mod tests {
             path: plan.removable[0].path.clone(),
             repo_path: plan.removable[0].repo_path.clone(),
             head: plan.removable[0].head.clone(),
-            branch: plan.removable[0].branch.clone().unwrap(),
+            branch: plan.removable[0].branch.clone(),
         };
-        let removed = super::remove_stale_registered_wts_worktrees_with_roots(
+        let removed = super::remove_stale_registered_wts_worktrees_with_roots_at(
             &codes,
             &[target],
             &[],
             true,
             &roots,
+            past_cooldown_now(),
             |_| {},
         );
         assert_eq!(removed.removed, 0);
@@ -1481,11 +1568,12 @@ mod tests {
 
         // Corrupt Antigravity conversation_summaries.db fails closed across all worktrees.
         fs::write(agy_dir.join("conversation_summaries.db"), b"corrupt-db").unwrap();
-        let corrupt_agy = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+        let corrupt_agy = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots_at(
             &codes,
             &[],
             &CodegSidebarSnapshot::default(),
             &roots,
+            past_cooldown_now(),
         )
         .expect("classify corrupt agy");
         assert!(corrupt_agy.removable.is_empty());
@@ -1494,5 +1582,332 @@ mod tests {
             .skipped
             .iter()
             .all(|item| item.skip_reason.as_deref() == Some("active")));
+    }
+
+    #[test]
+    fn cooldown_skips_brand_new_worktree_and_allows_after_25h() {
+        if !git_available() {
+            return;
+        }
+
+        let root = tempdir().expect("tempdir");
+        let repo = root.path().join("sub2api");
+        seed_main_repo(&repo);
+
+        let fresh = root.path().join("sub2api-wt-fresh");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                fresh.to_str().expect("path"),
+                "-b",
+                "feature/fresh",
+            ])
+            .status()
+            .expect("git worktree add");
+        assert!(status.success());
+
+        // Real SystemTime::now() + WORKTREE_COOLDOWN skips the newly created 0-commit worktree.
+        let now_plan = super::classify_stale_registered_wts_worktrees_with_sidebar(
+            root.path(),
+            &[],
+            &CodegSidebarSnapshot::default(),
+        )
+        .expect("classify now");
+        assert!(now_plan.removable.is_empty(), "{:?}", now_plan.removable);
+        assert_eq!(now_plan.skipped.len(), 1);
+        assert_eq!(now_plan.skipped[0].skip_reason.as_deref(), Some("recent"));
+
+        // Direct removal with real SystemTime::now() is also rejected by remove_one as "recent".
+        let target = super::CleanupTarget {
+            path: now_plan.skipped[0].path.clone(),
+            repo_path: now_plan.skipped[0].repo_path.clone(),
+            head: now_plan.skipped[0].head.clone(),
+            branch: now_plan.skipped[0].branch.clone(),
+        };
+        let rejected =
+            super::remove_stale_registered_wts_worktrees(root.path(), &[target], &[], true, |_| {});
+        assert_eq!(rejected.removed, 0);
+        assert_eq!(rejected.failed.len(), 1);
+        assert_eq!(rejected.failed[0].error, "recent");
+        assert!(fresh.is_dir());
+
+        // Same worktree at now + 25h is classified as removable.
+        let after_25h = SystemTime::now() + Duration::from_secs(25 * 60 * 60);
+        let later_plan =
+            super::classify_stale_registered_wts_worktrees_in_at(root.path(), &[], after_25h)
+                .expect("classify after 25h");
+        assert_eq!(later_plan.removable.len(), 1);
+        assert!(later_plan.skipped.is_empty(), "{:?}", later_plan.skipped);
+        assert_eq!(
+            Path::new(&later_plan.removable[0].path),
+            fresh.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn detached_head_clean_merged_worktree_is_removable_without_deleting_branches() {
+        if !git_available() {
+            return;
+        }
+
+        let root = tempdir().expect("tempdir");
+        let repo = root.path().join("sub2api");
+        seed_main_repo(&repo);
+
+        let detached = root.path().join("sub2api-wt-detached");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                detached.to_str().expect("path"),
+                "HEAD",
+            ])
+            .status()
+            .expect("git worktree add --detach");
+        assert!(status.success());
+
+        let now = past_cooldown_now();
+        let plan = super::classify_stale_registered_wts_worktrees_in_at(root.path(), &[], now)
+            .expect("classify");
+        assert_eq!(plan.removable.len(), 1);
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        assert_eq!(plan.removable[0].branch, None);
+
+        let target = super::CleanupTarget {
+            path: plan.removable[0].path.clone(),
+            repo_path: plan.removable[0].repo_path.clone(),
+            head: plan.removable[0].head.clone(),
+            branch: plan.removable[0].branch.clone(),
+        };
+        let removed = super::remove_stale_registered_wts_worktrees_at(
+            root.path(),
+            &[target],
+            &[],
+            true,
+            now,
+            |_| {},
+        );
+        assert_eq!(removed.removed, 1);
+        assert_eq!(removed.branches_removed, 0);
+        assert!(removed.failed.is_empty(), "{:?}", removed.failed);
+        assert!(!detached.exists());
+    }
+
+    #[test]
+    fn detached_head_worktree_with_rebase_or_cherry_pick_head_is_git_busy() {
+        if !git_available() {
+            return;
+        }
+
+        let root = tempdir().expect("tempdir");
+        let repo = root.path().join("sub2api");
+        seed_main_repo(&repo);
+
+        let rebase_wt = root.path().join("sub2api-wt-rebase");
+        let cherry_wt = root.path().join("sub2api-wt-cherry");
+        for (wt, marker) in [
+            (&rebase_wt, "REBASE_HEAD"),
+            (&cherry_wt, "CHERRY_PICK_HEAD"),
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "worktree",
+                    "add",
+                    "--detach",
+                    wt.to_str().expect("path"),
+                    "HEAD",
+                ])
+                .status()
+                .expect("git worktree add --detach");
+            assert!(status.success());
+
+            let git_dir_out = super::run_git(wt, &["rev-parse", "--absolute-git-dir"]).unwrap();
+            assert!(git_dir_out.status.success());
+            let git_dir = PathBuf::from(String::from_utf8_lossy(&git_dir_out.stdout).trim());
+            fs::write(
+                git_dir.join(marker),
+                "0000000000000000000000000000000000000000\n",
+            )
+            .unwrap();
+        }
+
+        let plan = super::classify_stale_registered_wts_worktrees_in_at(
+            root.path(),
+            &[],
+            past_cooldown_now(),
+        )
+        .expect("classify");
+        assert!(plan.removable.is_empty(), "{:?}", plan.removable);
+        assert_eq!(plan.skipped.len(), 2);
+        assert!(plan
+            .skipped
+            .iter()
+            .all(|item| item.branch.is_none() && item.skip_reason.as_deref() == Some("git_busy")));
+    }
+
+    #[test]
+    fn detached_head_worktree_with_unmerged_commit_is_skipped_as_unmerged() {
+        if !git_available() {
+            return;
+        }
+
+        let root = tempdir().expect("tempdir");
+        let repo = root.path().join("sub2api");
+        seed_main_repo(&repo);
+
+        let detached = root.path().join("sub2api-wt-detached-unmerged");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                detached.to_str().expect("path"),
+                "HEAD",
+            ])
+            .status()
+            .expect("git worktree add --detach");
+        assert!(status.success());
+
+        fs::write(detached.join("work.txt"), "unmerged").unwrap();
+        assert!(super::run_git(&detached, &["add", "work.txt"])
+            .unwrap()
+            .status
+            .success());
+        assert!(
+            super::run_git(&detached, &["commit", "-m", "detached work"])
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let plan = super::classify_stale_registered_wts_worktrees_in_at(
+            root.path(),
+            &[],
+            past_cooldown_now(),
+        )
+        .expect("classify");
+        assert!(plan.removable.is_empty(), "{:?}", plan.removable);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].branch, None);
+        assert_eq!(plan.skipped[0].skip_reason.as_deref(), Some("unmerged"));
+    }
+
+    #[test]
+    fn toctou_transition_between_detached_head_and_branch_is_rejected() {
+        if !git_available() {
+            return;
+        }
+
+        let root = tempdir().expect("tempdir");
+        let repo = root.path().join("sub2api");
+        seed_main_repo(&repo);
+
+        // Case 1: Previewed as detached HEAD, then switched to a branch before remove.
+        let wt_detached_to_branch = root.path().join("sub2api-wt-d2b");
+        assert!(super::run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt_detached_to_branch.to_str().unwrap(),
+                "HEAD",
+            ],
+        )
+        .unwrap()
+        .status
+        .success());
+
+        // Case 2: Previewed on a branch, then detached before remove.
+        let wt_branch_to_detached = root.path().join("sub2api-wt-b2d");
+        assert!(super::run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                wt_branch_to_detached.to_str().unwrap(),
+                "-b",
+                "feature/b2d",
+            ],
+        )
+        .unwrap()
+        .status
+        .success());
+
+        let now = past_cooldown_now();
+        let plan = super::classify_stale_registered_wts_worktrees_in_at(root.path(), &[], now)
+            .expect("classify");
+        assert_eq!(plan.removable.len(), 2);
+
+        // Transition both worktrees after preview while keeping the exact same HEAD commit.
+        assert!(
+            super::run_git(&wt_detached_to_branch, &["checkout", "-b", "feature/d2b"])
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            super::run_git(&wt_branch_to_detached, &["checkout", "--detach", "HEAD"])
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let targets: Vec<super::CleanupTarget> = plan
+            .removable
+            .into_iter()
+            .map(|item| super::CleanupTarget {
+                path: item.path,
+                repo_path: item.repo_path,
+                head: item.head,
+                branch: item.branch,
+            })
+            .collect();
+        let result = super::remove_stale_registered_wts_worktrees_at(
+            root.path(),
+            &targets,
+            &[],
+            true,
+            now,
+            |_| {},
+        );
+        assert_eq!(result.removed, 0);
+        assert_eq!(result.failed.len(), 2);
+        assert!(result
+            .failed
+            .iter()
+            .all(|f| f.error == "Checkout changed since preview"));
+        assert!(wt_detached_to_branch.is_dir());
+        assert!(wt_branch_to_detached.is_dir());
+    }
+
+    #[test]
+    fn cleanup_target_deserializes_null_and_omitted_branch() {
+        let with_null: super::CleanupTarget = serde_json::from_value(serde_json::json!({
+            "path": "/tmp/wt",
+            "repoPath": "/tmp/repo",
+            "head": "deadbeef",
+            "branch": null
+        }))
+        .expect("deserialize null branch");
+        assert_eq!(with_null.branch, None);
+
+        let omitted: super::CleanupTarget = serde_json::from_value(serde_json::json!({
+            "path": "/tmp/wt",
+            "repoPath": "/tmp/repo",
+            "head": "deadbeef"
+        }))
+        .expect("deserialize omitted branch");
+        assert_eq!(omitted.branch, None);
     }
 }
