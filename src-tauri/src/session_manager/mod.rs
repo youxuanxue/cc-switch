@@ -19,7 +19,7 @@ use crate::sync_utils::MutexExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // 其余模型类型从 `session_manager::model` 引用
@@ -49,6 +49,8 @@ pub struct SessionMeta {
     pub source_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +78,36 @@ pub struct SessionLiveState {
     pub is_live: bool,
 }
 
+struct CachedProcessesView<'a> {
+    inner: &'a dyn ProcessView,
+    processes: OnceLock<Result<Vec<resume::ProcessInfo>, String>>,
+}
+
+impl<'a> CachedProcessesView<'a> {
+    fn new(inner: &'a dyn ProcessView) -> Self {
+        Self {
+            inner,
+            processes: OnceLock::new(),
+        }
+    }
+}
+
+impl ProcessView for CachedProcessesView<'_> {
+    fn lock_holder_pids(&self, path: &Path) -> Result<Vec<u32>, String> {
+        self.inner.lock_holder_pids(path)
+    }
+
+    fn process_info(&self, pid: u32) -> Option<resume::ProcessInfo> {
+        self.inner.process_info(pid)
+    }
+
+    fn processes(&self) -> Result<Vec<resume::ProcessInfo>, String> {
+        self.processes
+            .get_or_init(|| self.inner.processes())
+            .clone()
+    }
+}
+
 pub fn classify_session_live_states(
     probes: &[SessionLiveProbe],
     view: &dyn ProcessView,
@@ -89,15 +121,18 @@ pub fn classify_session_live_states_with_codeg(
     view: &dyn ProcessView,
     codeg_sidebar: &codeg::CodegSidebarSnapshot,
 ) -> Result<Vec<SessionLiveState>, String> {
+    let agy_live = agy::AgyLiveSnapshot::load_for_probes(probes)?;
+    let cached_view = CachedProcessesView::new(view);
     probes
         .iter()
         .map(|probe| {
-            let is_live = session_is_protected(
+            let is_live = session_is_protected_with_agy(
                 &probe.provider_id,
                 &probe.session_id,
                 probe.source_path.as_deref(),
-                view,
+                &cached_view,
                 codeg_sidebar,
+                &agy_live,
             )?;
             Ok(SessionLiveState {
                 provider_id: probe.provider_id.clone(),
@@ -108,6 +143,26 @@ pub fn classify_session_live_states_with_codeg(
         .collect()
 }
 
+fn session_is_protected_with_agy(
+    provider_id: &str,
+    session_id: &str,
+    source_path: Option<&str>,
+    view: &dyn ProcessView,
+    codeg_sidebar: &codeg::CodegSidebarSnapshot,
+    agy_live: &agy::AgyLiveSnapshot,
+) -> Result<bool, String> {
+    if codeg_sidebar.is_session_protected(session_id) {
+        return Ok(true);
+    }
+    if provider_id == "agy" && agy_live.is_session_live(session_id, source_path)? {
+        return Ok(true);
+    }
+    let lock_dir = (provider_id == "codex").then(get_codex_config_dir);
+    let probe_path =
+        source_path.and_then(|source| session_live_probe_source_path(provider_id, source));
+    is_session_live(session_id, probe_path.as_deref(), lock_dir.as_deref(), view)
+}
+
 fn session_is_protected(
     provider_id: &str,
     session_id: &str,
@@ -115,7 +170,31 @@ fn session_is_protected(
     view: &dyn ProcessView,
     codeg_sidebar: &codeg::CodegSidebarSnapshot,
 ) -> Result<bool, String> {
+    let mut agy_ctx = agy::AgyDeleteContext::default();
+    session_is_protected_single(
+        provider_id,
+        session_id,
+        source_path,
+        view,
+        codeg_sidebar,
+        &mut agy_ctx,
+    )
+}
+
+fn session_is_protected_single(
+    provider_id: &str,
+    session_id: &str,
+    source_path: Option<&str>,
+    view: &dyn ProcessView,
+    codeg_sidebar: &codeg::CodegSidebarSnapshot,
+    agy_ctx: &mut agy::AgyDeleteContext,
+) -> Result<bool, String> {
     if codeg_sidebar.is_session_protected(session_id) {
+        return Ok(true);
+    }
+    if provider_id == "agy"
+        && agy::is_session_live_single(session_id, source_path, &mut agy_ctx.daemons)?
+    {
         return Ok(true);
     }
     let lock_dir = (provider_id == "codex").then(get_codex_config_dir);
@@ -129,6 +208,9 @@ pub fn session_live_probe_source_path(provider_id: &str, source_path: &str) -> O
     match provider_id {
         // Shared databases have no per-conversation file holder. Still check process IDs.
         "opencode" | "hermes" if source_path.starts_with("sqlite:") => None,
+        // Managed Antigravity CLI/Desktop sessions are probed via presence.lock + ConversationService
+        // and process command lines, avoiding redundant lsof spawns on transcript_full.jsonl.
+        "agy" if agy::managed_app_dir_from_path(path).is_some() => None,
         "codex" => Some(content::codex_source_or_sibling(provider_id, path).into_owned()),
         "cursor" => {
             if path.file_name().and_then(|name| name.to_str()) == Some("store.db") {
@@ -141,6 +223,7 @@ pub fn session_live_probe_source_path(provider_id: &str, source_path: &str) -> O
     }
 }
 
+#[cfg(test)]
 pub fn reject_if_session_live(
     provider_id: &str,
     session_id: &str,
@@ -148,12 +231,32 @@ pub fn reject_if_session_live(
     view: &dyn ProcessView,
 ) -> Result<(), String> {
     let codeg_sidebar = codeg::load_default_codeg_sidebar_snapshot()?;
-    if session_is_protected(
+    let mut agy_ctx = agy::AgyDeleteContext::default();
+    reject_if_session_live_with_context(
+        provider_id,
+        session_id,
+        source_path,
+        view,
+        &codeg_sidebar,
+        &mut agy_ctx,
+    )
+}
+
+fn reject_if_session_live_with_context(
+    provider_id: &str,
+    session_id: &str,
+    source_path: &str,
+    view: &dyn ProcessView,
+    codeg_sidebar: &codeg::CodegSidebarSnapshot,
+    agy_ctx: &mut agy::AgyDeleteContext,
+) -> Result<(), String> {
+    if session_is_protected_single(
         provider_id,
         session_id,
         Some(source_path),
         view,
-        &codeg_sidebar,
+        codeg_sidebar,
+        agy_ctx,
     )? {
         return Err(format!(
             "Session {session_id} is still active and cannot be deleted"
@@ -342,8 +445,36 @@ pub fn delete_session(
     session_id: &str,
     source_path: &str,
 ) -> Result<bool, String> {
-    reject_if_session_live(provider_id, session_id, source_path, &LiveProcessView)?;
-    let deleted = delete_session_source(provider_id, session_id, source_path)?;
+    let codeg_sidebar = codeg::load_default_codeg_sidebar_snapshot()?;
+    let mut agy_ctx = agy::AgyDeleteContext::default();
+    delete_session_with_context(
+        provider_id,
+        session_id,
+        source_path,
+        &LiveProcessView,
+        &codeg_sidebar,
+        &mut agy_ctx,
+    )
+}
+
+fn delete_session_with_context(
+    provider_id: &str,
+    session_id: &str,
+    source_path: &str,
+    view: &dyn ProcessView,
+    codeg_sidebar: &codeg::CodegSidebarSnapshot,
+    agy_ctx: &mut agy::AgyDeleteContext,
+) -> Result<bool, String> {
+    reject_if_session_live_with_context(
+        provider_id,
+        session_id,
+        source_path,
+        view,
+        codeg_sidebar,
+        agy_ctx,
+    )?;
+    let deleted =
+        delete_session_source_with_context(provider_id, session_id, source_path, agy_ctx)?;
     if deleted {
         forget_deleted_source(provider_id, source_path);
     }
@@ -369,10 +500,11 @@ fn forget_deleted_source(provider_id: &str, source_path: &str) {
     }
 }
 
-fn delete_session_source(
+fn delete_session_source_with_context(
     provider_id: &str,
     session_id: &str,
     source_path: &str,
+    agy_ctx: &mut agy::AgyDeleteContext,
 ) -> Result<bool, String> {
     if provider_id == "dsh" {
         return Err(
@@ -430,28 +562,54 @@ fn delete_session_source(
 
     let roots = provider_roots(provider_id)?;
     // The provider owns local sidecar cleanup. Global pruning requires all-project scope.
-    delete_session_with_roots(provider_id, session_id, Path::new(source_path), &roots)
+    delete_session_with_roots_and_context(
+        provider_id,
+        session_id,
+        Path::new(source_path),
+        &roots,
+        agy_ctx,
+    )
 }
 
 pub fn delete_sessions(requests: &[DeleteSessionRequest]) -> Vec<DeleteSessionOutcome> {
+    let codeg_sidebar = codeg::load_default_codeg_sidebar_snapshot();
+    let cached_view = CachedProcessesView::new(&LiveProcessView);
+    let mut agy_ctx = agy::AgyDeleteContext::default();
     collect_delete_session_outcomes(requests, |request| {
-        // Only an explicit individual action may remove a validated CLI conversation.
-        if request.provider_id == "agy" {
-            return Err("Antigravity sessions cannot be deleted in bulk".into());
-        }
-        delete_session(
+        let sidebar = codeg_sidebar.as_ref().map_err(Clone::clone)?;
+        delete_session_with_context(
             &request.provider_id,
             &request.session_id,
             &request.source_path,
+            &cached_view,
+            sidebar,
+            &mut agy_ctx,
         )
     })
 }
 
+#[cfg(test)]
 fn delete_session_with_roots(
     provider_id: &str,
     session_id: &str,
     source_path: &Path,
     roots: &[PathBuf],
+) -> Result<bool, String> {
+    delete_session_with_roots_and_context(
+        provider_id,
+        session_id,
+        source_path,
+        roots,
+        &mut agy::AgyDeleteContext::default(),
+    )
+}
+
+fn delete_session_with_roots_and_context(
+    provider_id: &str,
+    session_id: &str,
+    source_path: &Path,
+    roots: &[PathBuf],
+    agy_ctx: &mut agy::AgyDeleteContext,
 ) -> Result<bool, String> {
     let source_path = content::codex_source_or_sibling(provider_id, source_path);
     let (validated_root, validated_source) =
@@ -469,7 +627,12 @@ fn delete_session_with_roots(
         "omp" => omp::delete_session(&validated_root, &validated_source, session_id),
         "stepcode" => stepcode::delete_session(&validated_root, &validated_source, session_id),
         "kimi" => kimi::delete_session(&validated_root, &validated_source, session_id),
-        "agy" => agy::delete_session(&validated_root, &validated_source, session_id),
+        "agy" => agy::delete_session_with_context(
+            &validated_root,
+            &validated_source,
+            session_id,
+            agy_ctx,
+        ),
         _ => Err(format!("Unsupported provider: {provider_id}")),
     }
 }
@@ -659,35 +822,353 @@ mod tests {
         assert_eq!(error, "Unsupported Cursor transcript source");
     }
 
+    struct EmptyProcessView;
+
+    impl ProcessView for EmptyProcessView {
+        fn lock_holder_pids(&self, _path: &Path) -> Result<Vec<u32>, String> {
+            Ok(Vec::new())
+        }
+
+        fn process_info(&self, _pid: u32) -> Option<resume::ProcessInfo> {
+            None
+        }
+
+        fn processes(&self) -> Result<Vec<resume::ProcessInfo>, String> {
+            Ok(Vec::new())
+        }
+    }
+
     #[test]
-    fn batch_delete_rejects_even_one_agy_cli_conversation() {
+    fn batch_delete_supports_agy_cli_and_archived_desktop_while_rejecting_unarchived_ide_and_live()
+    {
         let root = tempdir().unwrap();
-        let source = root
+        let cli_source = root
             .path()
-            .join("antigravity-cli/brain/abc/.system_generated/logs/transcript_full.jsonl");
-        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-        std::fs::write(&source, "{}\n").unwrap();
-        let outcomes = delete_sessions(&[DeleteSessionRequest {
-            provider_id: "agy".into(),
-            session_id: "abc".into(),
-            source_path: source.to_string_lossy().into_owned(),
-        }]);
-        assert!(!outcomes[0].success);
+            .join("antigravity-cli/brain/cli-1/.system_generated/logs/transcript_full.jsonl");
+        let desktop_dir = root.path().join("antigravity");
+        let desktop_idle =
+            desktop_dir.join("brain/desk-idle/.system_generated/logs/transcript_full.jsonl");
+        let desktop_unarchived =
+            desktop_dir.join("brain/desk-unarchived/.system_generated/logs/transcript_full.jsonl");
+        let desktop_run =
+            desktop_dir.join("brain/desk-run/.system_generated/logs/transcript_full.jsonl");
+        let ide_source = root
+            .path()
+            .join("antigravity-ide/brain/ide-1/.system_generated/logs/transcript_full.jsonl");
+        for path in [
+            &cli_source,
+            &desktop_idle,
+            &desktop_unarchived,
+            &desktop_run,
+            &ide_source,
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}\n").unwrap();
+        }
+        std::fs::create_dir_all(desktop_dir.join("annotations")).unwrap();
+        std::fs::write(
+            desktop_dir.join("annotations/desk-idle.pbtxt"),
+            "title:\"Archived Idle\"  archived:true",
+        )
+        .unwrap();
+        std::fs::write(
+            desktop_dir.join("annotations/desk-unarchived.pbtxt"),
+            "title:\"Sidebar Active\"",
+        )
+        .unwrap();
+        std::fs::write(
+            desktop_dir.join("annotations/desk-run.pbtxt"),
+            "title:\"Archived Running\"  archived:true",
+        )
+        .unwrap();
+
+        let idle_brain = desktop_dir.join("brain/desk-idle");
+        let idle_brain_for_server = idle_brain.clone();
+        let server =
+            providers::agy_daemon::test_support::MockDaemonServer::start("batch-tok", move |req| {
+                match req.path.as_str() {
+                    "/product.v1.ConversationService/ListConversations" => {
+                        (200, serde_json::json!({ "conversations": [] }).to_string())
+                    }
+                    "/product.v1.ConversationService/GetConversation" => {
+                        match req
+                            .body
+                            .get("conversationId")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            Some("desk-run") => (
+                                200,
+                                serde_json::json!({
+                                    "id": "desk-run",
+                                    "annotations": { "archived": true },
+                                    "state": { "runState": "RUN_STATE_RUNNING" }
+                                })
+                                .to_string(),
+                            ),
+                            Some("desk-unarchived") => (
+                                200,
+                                serde_json::json!({
+                                    "id": "desk-unarchived",
+                                    "annotations": { "archived": false },
+                                    "state": { "runState": "RUN_STATE_IDLE" }
+                                })
+                                .to_string(),
+                            ),
+                            _ => (
+                                200,
+                                serde_json::json!({
+                                    "id": "desk-idle",
+                                    "annotations": { "archived": true },
+                                    "state": { "runState": "RUN_STATE_IDLE" }
+                                })
+                                .to_string(),
+                            ),
+                        }
+                    }
+                    "/product.v1.ConversationService/DeleteConversation" => {
+                        let _ = std::fs::remove_dir_all(&idle_brain_for_server);
+                        (200, "{}".to_string())
+                    }
+                    _ => (404, "{}".to_string()),
+                }
+            });
+        server.write_hub_file(&desktop_dir);
+
+        let roots = vec![
+            root.path().join("antigravity-cli/brain"),
+            desktop_dir.join("brain"),
+            root.path().join("antigravity-ide/brain"),
+        ];
+        let requests = vec![
+            DeleteSessionRequest {
+                provider_id: "agy".into(),
+                session_id: "cli-1".into(),
+                source_path: cli_source.to_string_lossy().into_owned(),
+            },
+            DeleteSessionRequest {
+                provider_id: "agy".into(),
+                session_id: "desk-idle".into(),
+                source_path: desktop_idle.to_string_lossy().into_owned(),
+            },
+            DeleteSessionRequest {
+                provider_id: "agy".into(),
+                session_id: "desk-unarchived".into(),
+                source_path: desktop_unarchived.to_string_lossy().into_owned(),
+            },
+            DeleteSessionRequest {
+                provider_id: "agy".into(),
+                session_id: "desk-run".into(),
+                source_path: desktop_run.to_string_lossy().into_owned(),
+            },
+            DeleteSessionRequest {
+                provider_id: "agy".into(),
+                session_id: "ide-1".into(),
+                source_path: ide_source.to_string_lossy().into_owned(),
+            },
+        ];
+
+        let sidebar = codeg::CodegSidebarSnapshot::default();
+        let mut agy_ctx = agy::AgyDeleteContext::default();
+        let outcomes = collect_delete_session_outcomes(&requests, |request| {
+            reject_if_session_live_with_context(
+                &request.provider_id,
+                &request.session_id,
+                &request.source_path,
+                &EmptyProcessView,
+                &sidebar,
+                &mut agy_ctx,
+            )?;
+            delete_session_with_roots_and_context(
+                &request.provider_id,
+                &request.session_id,
+                Path::new(&request.source_path),
+                &roots,
+                &mut agy_ctx,
+            )
+        });
+
+        assert!(outcomes[0].success, "{:?}", outcomes[0]);
+        assert!(!cli_source.exists());
+        assert!(outcomes[1].success, "{:?}", outcomes[1]);
+        assert!(!idle_brain.exists());
+        assert!(!outcomes[2].success);
+        assert!(outcomes[2]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("still active"));
+        assert!(desktop_unarchived.exists());
+        assert!(!outcomes[3].success);
+        assert!(outcomes[3]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("still active"));
+        assert!(desktop_run.exists());
+        assert!(!outcomes[4].success);
+        assert!(ide_source.exists());
+    }
+
+    #[test]
+    fn classify_session_live_states_protects_unarchived_open_and_running_agy_sessions() {
+        let root = tempdir().unwrap();
+        let desktop_dir = root.path().join("antigravity");
+        let cli_dir = root.path().join("antigravity-cli");
+
+        let desk_idle =
+            desktop_dir.join("brain/desk-idle/.system_generated/logs/transcript_full.jsonl");
+        let desk_unarchived =
+            desktop_dir.join("brain/desk-unarchived/.system_generated/logs/transcript_full.jsonl");
+        let desk_open =
+            desktop_dir.join("brain/desk-open/.system_generated/logs/transcript_full.jsonl");
+        let desk_run =
+            desktop_dir.join("brain/desk-run/.system_generated/logs/transcript_full.jsonl");
+        let cli_open = cli_dir.join("brain/cli-open/.system_generated/logs/transcript_full.jsonl");
+        for path in [
+            &desk_idle,
+            &desk_unarchived,
+            &desk_open,
+            &desk_run,
+            &cli_open,
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}\n").unwrap();
+        }
+        std::fs::create_dir_all(desktop_dir.join("annotations")).unwrap();
+        std::fs::write(
+            desktop_dir.join("annotations/desk-idle.pbtxt"),
+            "title:\"Archived Idle\"  archived:true",
+        )
+        .unwrap();
+        std::fs::write(
+            desktop_dir.join("annotations/desk-unarchived.pbtxt"),
+            "title:\"Sidebar Active\"",
+        )
+        .unwrap();
+        std::fs::write(
+            desktop_dir.join("annotations/desk-open.pbtxt"),
+            "title:\"Archived Open\"  archived:true",
+        )
+        .unwrap();
+        std::fs::write(
+            desktop_dir.join("annotations/desk-run.pbtxt"),
+            "title:\"Archived Running\"  archived:true",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(desktop_dir.join("presence")).unwrap();
+        std::fs::create_dir_all(cli_dir.join("presence")).unwrap();
+        std::fs::write(desktop_dir.join("presence/desk-open.lock"), "").unwrap();
+        std::fs::write(cli_dir.join("presence/cli-open.lock"), "").unwrap();
+
+        let desk_lock = std::fs::File::open(desktop_dir.join("presence/desk-open.lock")).unwrap();
+        desk_lock.lock().unwrap();
+        let cli_lock = std::fs::File::open(cli_dir.join("presence/cli-open.lock")).unwrap();
+        cli_lock.lock().unwrap();
+
+        let server =
+            providers::agy_daemon::test_support::MockDaemonServer::start("live-tok", |req| {
+                if req.body.get("pageSize").and_then(serde_json::Value::as_u64) == Some(1) {
+                    return (200, "{}".to_string());
+                }
+                (
+                    200,
+                    serde_json::json!({
+                        "conversations": [
+                            {
+                                "id": "desk-idle",
+                                "annotations": { "archived": true },
+                                "state": { "runState": "RUN_STATE_IDLE" }
+                            },
+                            {
+                                "id": "desk-unarchived",
+                                "annotations": { "archived": false },
+                                "state": { "runState": "RUN_STATE_IDLE" }
+                            },
+                            {
+                                "id": "desk-open",
+                                "annotations": { "archived": true },
+                                "state": { "runState": "RUN_STATE_IDLE" }
+                            },
+                            {
+                                "id": "desk-run",
+                                "annotations": { "archived": true },
+                                "state": { "runState": "RUN_STATE_RUNNING" }
+                            }
+                        ]
+                    })
+                    .to_string(),
+                )
+            });
+        server.write_hub_file(&desktop_dir);
+
+        let probes = vec![
+            SessionLiveProbe {
+                provider_id: "agy".into(),
+                session_id: "desk-idle".into(),
+                source_path: Some(desk_idle.to_string_lossy().into_owned()),
+            },
+            SessionLiveProbe {
+                provider_id: "agy".into(),
+                session_id: "desk-unarchived".into(),
+                source_path: Some(desk_unarchived.to_string_lossy().into_owned()),
+            },
+            SessionLiveProbe {
+                provider_id: "agy".into(),
+                session_id: "desk-open".into(),
+                source_path: Some(desk_open.to_string_lossy().into_owned()),
+            },
+            SessionLiveProbe {
+                provider_id: "agy".into(),
+                session_id: "desk-run".into(),
+                source_path: Some(desk_run.to_string_lossy().into_owned()),
+            },
+            SessionLiveProbe {
+                provider_id: "agy".into(),
+                session_id: "cli-open".into(),
+                source_path: Some(cli_open.to_string_lossy().into_owned()),
+            },
+        ];
+
+        let states = classify_session_live_states_with_codeg(
+            &probes,
+            &EmptyProcessView,
+            &codeg::CodegSidebarSnapshot::default(),
+        )
+        .expect("classify live states");
+        drop(desk_lock);
+        drop(cli_lock);
+
         assert_eq!(
-            outcomes[0].error.as_deref(),
-            Some("Antigravity sessions cannot be deleted in bulk")
+            states,
+            vec![
+                SessionLiveState {
+                    provider_id: "agy".into(),
+                    session_id: "desk-idle".into(),
+                    is_live: false,
+                },
+                SessionLiveState {
+                    provider_id: "agy".into(),
+                    session_id: "desk-unarchived".into(),
+                    is_live: true,
+                },
+                SessionLiveState {
+                    provider_id: "agy".into(),
+                    session_id: "desk-open".into(),
+                    is_live: true,
+                },
+                SessionLiveState {
+                    provider_id: "agy".into(),
+                    session_id: "desk-run".into(),
+                    is_live: true,
+                },
+                SessionLiveState {
+                    provider_id: "agy".into(),
+                    session_id: "cli-open".into(),
+                    is_live: true,
+                },
+            ]
         );
-        assert_eq!(std::fs::read_to_string(&source).unwrap(), "{}\n");
-        assert_eq!(
-            delete_session_with_roots(
-                "agy",
-                "abc",
-                &source,
-                &[root.path().join("antigravity-cli/brain")]
-            ),
-            Ok(true)
-        );
-        assert!(!source.exists());
     }
 
     #[test]

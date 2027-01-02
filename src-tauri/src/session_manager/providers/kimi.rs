@@ -77,6 +77,7 @@ fn scan(home: &Path) -> Vec<SessionMeta> {
                     .and_then(utils::parse_timestamp_to_ms),
                 source_path: Some(wire.to_string_lossy().into_owned()),
                 resume_command: command,
+                archived: None,
             });
         }
     }

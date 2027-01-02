@@ -1,4 +1,5 @@
 pub mod agy;
+pub(crate) mod agy_daemon;
 mod blocks;
 pub mod claude;
 pub mod codex;

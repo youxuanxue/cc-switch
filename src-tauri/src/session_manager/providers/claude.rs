@@ -332,6 +332,7 @@ pub(super) fn scan_session_file(path: &Path) -> std::io::Result<Option<SessionMe
         last_active_at,
         source_path: Some(path.to_string_lossy().to_string()),
         resume_command: Some(format!("claude --resume {session_id}")),
+        archived: None,
     }))
 }
 

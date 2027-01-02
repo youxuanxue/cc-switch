@@ -944,7 +944,7 @@ describe("SessionManagerPage", () => {
     expect(screen.getByText("Beta Session")).toBeInTheDocument();
   });
 
-  it("only allows deleting an Antigravity CLI transcript after individual confirmation", async () => {
+  it("allows deleting and bulk-selecting Antigravity CLI and archived Desktop transcripts while keeping unarchived Desktop and IDE protected", async () => {
     const cli = {
       providerId: "agy",
       sessionId: "cli-1",
@@ -953,50 +953,76 @@ describe("SessionManagerPage", () => {
       sourcePath:
         "/mock/antigravity-cli/brain/cli-1/.system_generated/logs/transcript_full.jsonl",
     };
-    const desktop = {
+    const desktopArchived = {
       ...cli,
       sessionId: "desktop-1",
-      title: "Desktop transcript",
+      title: "Desktop archived",
       sourcePath:
         "/mock/antigravity/brain/desktop-1/.system_generated/logs/transcript_full.jsonl",
+      archived: true,
     };
-    setSessionFixtures([cli, desktop], {});
+    const desktopUnarchived = {
+      ...cli,
+      sessionId: "desktop-2",
+      title: "Desktop unarchived",
+      sourcePath:
+        "/mock/antigravity/brain/desktop-2/.system_generated/logs/transcript_full.jsonl",
+      archived: false,
+    };
+    const ide = {
+      ...cli,
+      sessionId: "ide-1",
+      title: "IDE transcript",
+      sourcePath:
+        "/mock/antigravity-ide/brain/ide-1/.system_generated/logs/transcript_full.jsonl",
+      archived: true,
+    };
+    setSessionFixtures([cli, desktopArchived, desktopUnarchived, ide], {});
     const remove = vi.spyOn(sessionsApi, "delete");
     try {
       renderPage("agy");
       await screen.findByText("CLI transcript");
       fireEvent.click(screen.getByRole("button", { name: "选择多个" }));
       fireEvent.click(screen.getByRole("button", { name: "全选匹配结果" }));
-      expect(screen.getByText("还没有选择会话")).toBeInTheDocument();
+      expect(screen.getByText("已选 2 个会话")).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "退出选择" }));
       await userEvent.click(
-        screen.getByRole("button", { name: "Desktop transcript 的更多操作" }),
+        screen.getByRole("button", { name: "Desktop unarchived 的更多操作" }),
       );
       expect(
         await screen.findByRole("menuitem", { name: "删除…" }),
       ).toHaveAttribute("aria-disabled", "true");
       await userEvent.keyboard("{Escape}");
       await userEvent.click(
-        screen.getByRole("button", { name: "CLI transcript 的更多操作" }),
+        screen.getByRole("button", { name: "IDE transcript 的更多操作" }),
+      );
+      expect(
+        await screen.findByRole("menuitem", { name: "删除…" }),
+      ).toHaveAttribute("aria-disabled", "true");
+      await userEvent.keyboard("{Escape}");
+      await userEvent.click(
+        screen.getByRole("button", { name: "Desktop archived 的更多操作" }),
       );
       await userEvent.click(
         await screen.findByRole("menuitem", { name: "删除…" }),
       );
       const dialog = await screen.findByRole("alertdialog");
-      expect(dialog).toHaveTextContent("删除会话「CLI transcript」？");
+      expect(dialog).toHaveTextContent("删除会话「Desktop archived」？");
       expect(remove).not.toHaveBeenCalled();
       fireEvent.click(within(dialog).getByRole("button", { name: "删除会话" }));
       await waitFor(() =>
         expect(remove).toHaveBeenCalledWith({
-          providerId: cli.providerId,
-          sessionId: cli.sessionId,
-          sourcePath: cli.sourcePath,
+          providerId: desktopArchived.providerId,
+          sessionId: desktopArchived.sessionId,
+          sourcePath: desktopArchived.sourcePath,
         }),
       );
       await waitFor(() =>
-        expect(screen.queryByText("CLI transcript")).not.toBeInTheDocument(),
+        expect(screen.queryByText("Desktop archived")).not.toBeInTheDocument(),
       );
-      expect(screen.getByText("Desktop transcript")).toBeInTheDocument();
+      expect(screen.getByText("CLI transcript")).toBeInTheDocument();
+      expect(screen.getByText("Desktop unarchived")).toBeInTheDocument();
+      expect(screen.getByText("IDE transcript")).toBeInTheDocument();
     } finally {
       remove.mockRestore();
     }

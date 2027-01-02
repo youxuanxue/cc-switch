@@ -140,6 +140,7 @@ fn scan(root: &Path) -> Vec<SessionMeta> {
                 last_active_at: messages.iter().filter_map(|message| message.ts).max(),
                 source_path: Some(path.to_string_lossy().into_owned()),
                 resume_command: None,
+                archived: None,
             })
         })
         .collect()

@@ -318,6 +318,7 @@ fn sqlite_row_to_session_meta(row: &Value, db_source: &str) -> Option<SessionMet
         last_active_at: ended_at.or(started_at),
         source_path: Some(source_path),
         resume_command: None,
+        archived: None,
     })
 }
 
@@ -828,6 +829,7 @@ fn parse_jsonl_session_with_status(path: &Path, status: &mut ScanStatus) -> Opti
         last_active_at: last_ts.or(first_ts),
         source_path: Some(source_path),
         resume_command: None,
+        archived: None,
     })
 }
 
