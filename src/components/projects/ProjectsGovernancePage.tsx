@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
@@ -20,6 +20,7 @@ import { platformApi, type ProjectGovernanceStatus } from "@/lib/api/platform";
 import { toast } from "@/lib/toast";
 
 const STORAGE_KEY = "cc-switch:managed-projects:v1";
+const MIGRATED_KEY = "cc-switch:managed-projects:migrated:v1";
 
 const RECOVERABLE_DRIFT_CODES = new Set([
   "managed_rule_modified",
@@ -89,6 +90,8 @@ function saveStoredPaths(paths: string[]) {
 export default function ProjectsGovernancePage() {
   const { t } = useTranslation();
   const [paths, setPaths] = useState<string[]>(() => loadStoredPaths());
+  const mutationSeqRef = useRef(0);
+  const migrationPromiseRef = useRef<Promise<unknown> | null>(null);
   const [statuses, setStatuses] = useState<
     Record<string, ProjectGovernanceStatus>
   >({});
@@ -117,6 +120,7 @@ export default function ProjectsGovernancePage() {
   const refreshAll = useCallback(async (targetPaths: string[]) => {
     if (targetPaths.length === 0) {
       setStatuses({});
+      setLoading(false);
       return;
     }
     setLoading(true);
@@ -149,7 +153,95 @@ export default function ProjectsGovernancePage() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    const startSeq = mutationSeqRef.current;
+    const syncRegistry = async () => {
+      if (typeof platformApi.listManagedProjects !== "function") return;
+      try {
+        const backendPaths = await platformApi.listManagedProjects();
+        if (cancelled || mutationSeqRef.current !== startSeq) return;
+        const alreadyMigrated = (() => {
+          try {
+            return localStorage.getItem(MIGRATED_KEY) === "1";
+          } catch {
+            return false;
+          }
+        })();
+        let authoritative = backendPaths;
+        if (!alreadyMigrated) {
+          const localPaths = loadStoredPaths();
+          const missingInBackend = localPaths.filter(
+            (p) => !backendPaths.includes(p),
+          );
+          if (
+            missingInBackend.length > 0 &&
+            typeof platformApi.registerManagedProjects === "function"
+          ) {
+            const migrationPromise =
+              platformApi.registerManagedProjects(missingInBackend);
+            migrationPromiseRef.current = migrationPromise;
+            try {
+              authoritative = await migrationPromise;
+            } finally {
+              if (migrationPromiseRef.current === migrationPromise) {
+                migrationPromiseRef.current = null;
+              }
+            }
+            if (cancelled || mutationSeqRef.current !== startSeq) return;
+          }
+          try {
+            localStorage.setItem(MIGRATED_KEY, "1");
+          } catch {
+            // ignore storage errors
+          }
+        }
+        saveStoredPaths(authoritative);
+        setPaths((prev) =>
+          prev.length === authoritative.length &&
+          prev.every((val, idx) => val === authoritative[idx])
+            ? prev
+            : authoritative,
+        );
+      } catch {
+        // Keep localStorage paths if backend registry read fails
+      }
+    };
+    void syncRegistry();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     void refreshAll(paths);
+  }, [paths, refreshAll]);
+
+  const handleRefresh = useCallback(async () => {
+    const startSeq = mutationSeqRef.current;
+    if (typeof platformApi.listManagedProjects === "function") {
+      setLoading(true);
+      try {
+        const backendPaths = await platformApi.listManagedProjects();
+        if (mutationSeqRef.current !== startSeq) {
+          setLoading(false);
+          return;
+        }
+        saveStoredPaths(backendPaths);
+        const unchanged =
+          paths.length === backendPaths.length &&
+          paths.every((val, idx) => val === backendPaths[idx]);
+        if (!unchanged) {
+          setPaths(backendPaths);
+          return;
+        }
+        await refreshAll(backendPaths);
+      } catch (err) {
+        toast.error(String(err));
+        setLoading(false);
+      }
+      return;
+    }
+    await refreshAll(paths);
   }, [paths, refreshAll]);
 
   const handleAddProject = async () => {
@@ -165,20 +257,75 @@ export default function ProjectsGovernancePage() {
         toast.warning(t("projects.toast.alreadyAdded", { name: info.name }));
         return;
       }
-      const next = [...paths, selected];
-      setPaths(next);
-      saveStoredPaths(next);
-      setStatuses((prev) => ({ ...prev, [selected]: info }));
+      mutationSeqRef.current += 1;
+      if (migrationPromiseRef.current) {
+        await migrationPromiseRef.current.catch(() => {});
+      }
+      let nextPaths: string[];
+      let canonicalPath = selected;
+      if (typeof platformApi.registerManagedProjects === "function") {
+        const registered = await platformApi.registerManagedProjects([
+          selected,
+        ]);
+        if (registered.includes(selected)) {
+          canonicalPath = selected;
+        } else {
+          const added = registered.filter((p) => !paths.includes(p));
+          if (added.length === 0) {
+            saveStoredPaths(registered);
+            setPaths((prev) =>
+              prev.length === registered.length &&
+              prev.every((val, idx) => val === registered[idx])
+                ? prev
+                : registered,
+            );
+            toast.warning(
+              t("projects.toast.alreadyAdded", { name: info.name }),
+            );
+            return;
+          }
+          canonicalPath =
+            added.length === 1
+              ? added[0]
+              : (added.find(
+                  (p) =>
+                    p.endsWith(`/${info.name}`) || p.endsWith(`\\${info.name}`),
+                ) ?? added[0]);
+        }
+        nextPaths = registered;
+      } else {
+        nextPaths = [...paths, selected];
+      }
+      setPaths(nextPaths);
+      saveStoredPaths(nextPaths);
+      setStatuses((prev) => ({
+        ...prev,
+        [canonicalPath]: { ...info, path: canonicalPath },
+      }));
       toast.success(t("projects.toast.added", { name: info.name }));
     } catch (err) {
       toast.error(String(err));
     }
   };
 
-  const handleRemove = (target: string) => {
-    const next = paths.filter((p) => p !== target);
-    setPaths(next);
-    saveStoredPaths(next);
+  const handleRemove = async (target: string) => {
+    mutationSeqRef.current += 1;
+    if (migrationPromiseRef.current) {
+      await migrationPromiseRef.current.catch(() => {});
+    }
+    let nextPaths: string[];
+    if (typeof platformApi.unregisterManagedProject === "function") {
+      try {
+        nextPaths = await platformApi.unregisterManagedProject(target);
+      } catch (err) {
+        toast.error(String(err));
+        return;
+      }
+    } else {
+      nextPaths = paths.filter((p) => p !== target);
+    }
+    setPaths(nextPaths);
+    saveStoredPaths(nextPaths);
     setStatuses((prev) => {
       const copy = { ...prev };
       delete copy[target];
@@ -326,7 +473,7 @@ export default function ProjectsGovernancePage() {
                 size="sm"
                 variant="outline"
                 disabled={loading || applyingAll}
-                onClick={() => void refreshAll(paths)}
+                onClick={() => void handleRefresh()}
               >
                 <RefreshCw
                   className={`mr-1.5 h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
@@ -420,7 +567,7 @@ export default function ProjectsGovernancePage() {
                           className="h-8 w-8 text-muted-foreground hover:text-destructive"
                           aria-label={t("projects.actions.remove")}
                           disabled={isBusy}
-                          onClick={() => handleRemove(projectPath)}
+                          onClick={() => void handleRemove(projectPath)}
                         >
                           <Trash2 className="h-4 w-4" />
                         </Button>

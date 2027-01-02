@@ -1977,6 +1977,9 @@ pub fn run() {
             // Platform bundled skills & project governance
             commands::platform_bundled_skills,
             commands::platform_install_bundled_skills,
+            commands::platform_list_managed_projects,
+            commands::platform_register_managed_projects,
+            commands::platform_unregister_managed_project,
             commands::platform_inspect_project,
             commands::platform_apply_project,
             commands::platform_sync_global_claude_md,

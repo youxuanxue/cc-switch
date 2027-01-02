@@ -201,6 +201,7 @@ export async function installTauriIpcHarness(
       installedBundled: [] as string[],
       inUseAgents: ["claude"] as string[],
       appliedProjects: [] as string[],
+      managedProjects: [] as string[],
       canonicalWorkspaces: { ...fixture.canonicalWorkspaces },
       sessionMessages: { ...fixture.sessionMessages },
       piProviders: fixture.piProviders,
@@ -673,6 +674,26 @@ export async function installTauriIpcHarness(
         case "platform_sync_global_claude_md":
           state.globalClaudeMdSynced = true;
           return true;
+        case "platform_list_managed_projects":
+          return [...state.managedProjects];
+        case "platform_register_managed_projects": {
+          const paths = Array.isArray(rawPayload.paths)
+            ? rawPayload.paths.map((item) => String(item))
+            : [];
+          for (const p of paths) {
+            if (!state.managedProjects.includes(p)) {
+              state.managedProjects.push(p);
+            }
+          }
+          return [...state.managedProjects];
+        }
+        case "platform_unregister_managed_project": {
+          const path = String(rawPayload.path ?? "");
+          state.managedProjects = state.managedProjects.filter(
+            (item) => item !== path,
+          );
+          return [...state.managedProjects];
+        }
         case "platform_inspect_project": {
           const path = String(rawPayload.path ?? "");
           const applied = state.appliedProjects.includes(path);
@@ -690,6 +711,9 @@ export async function installTauriIpcHarness(
           const path = String(rawPayload.path ?? "");
           if (!state.appliedProjects.includes(path)) {
             state.appliedProjects.push(path);
+          }
+          if (!state.managedProjects.includes(path)) {
+            state.managedProjects.push(path);
           }
           return {
             path,
