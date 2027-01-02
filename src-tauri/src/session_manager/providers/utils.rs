@@ -414,6 +414,54 @@ pub fn path_basename(value: &str) -> Option<String> {
     Some(last.to_string())
 }
 
+/// Canonicalize `path` when it exists, or canonicalize its deepest existing ancestor and
+/// re-append the remaining components so paths under symlinked roots (e.g. macOS `/var` ->
+/// `/private/var`) stay comparable even when a leaf subdirectory has been deleted or renamed.
+pub(crate) fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        missing.push(name.to_os_string());
+        if let Ok(mut canonical) = parent.canonicalize() {
+            for component in missing.into_iter().rev() {
+                canonical.push(component);
+            }
+            return canonical;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Remove a file, symlink, Windows NTFS junction, or directory without ever following links.
+pub(crate) fn remove_path_no_follow(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    #[cfg(windows)]
+    let is_link = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let is_link = meta.file_type().is_symlink();
+    if is_link {
+        return fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+    }
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 /// Remove empty directories under `root`, deepest first. Never removes `root` itself.
 pub fn remove_empty_dirs_under(root: &Path, label: &str) -> Result<u32, String> {
     if !root.is_dir() {

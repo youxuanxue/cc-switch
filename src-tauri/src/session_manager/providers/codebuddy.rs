@@ -41,19 +41,11 @@ pub fn scan_sessions() -> Vec<SessionMeta> {
 
 fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
+        && !id.starts_with('.')
         && !id.contains("..")
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
 }
 
 pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
@@ -66,6 +58,16 @@ pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool
             path.display()
         ));
     }
+    let Some(stem) = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| valid_session_id(s))
+    else {
+        return Err(format!(
+            "Unexpected CodeBuddy session source: {}",
+            path.display()
+        ));
+    };
     let project_dir = path
         .parent()
         .filter(|dir| dir.parent() == Some(root))
@@ -84,19 +86,17 @@ pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool
         ));
     }
 
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        for sidecar in [
-            project_dir.join(stem),
-            project_dir.join(format!("{stem}.acp-session.json")),
-            project_dir.join(format!("{stem}.file-rollback.ndjson")),
-        ] {
-            remove_path_no_follow(&sidecar).map_err(|e| {
-                format!(
-                    "Failed to delete CodeBuddy session sidecar {}: {e}",
-                    sidecar.display()
-                )
-            })?;
-        }
+    for sidecar in [
+        project_dir.join(stem),
+        project_dir.join(format!("{stem}.acp-session.json")),
+        project_dir.join(format!("{stem}.file-rollback.ndjson")),
+    ] {
+        super::utils::remove_path_no_follow(&sidecar).map_err(|e| {
+            format!(
+                "Failed to delete CodeBuddy session sidecar {}: {e}",
+                sidecar.display()
+            )
+        })?;
     }
 
     if root.file_name().and_then(|n| n.to_str()) == Some("projects") {
@@ -105,7 +105,7 @@ pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool
                 data_dir.join("tasks").join(session_id),
                 data_dir.join("file-history").join(session_id),
             ] {
-                remove_path_no_follow(&sidecar).map_err(|e| {
+                super::utils::remove_path_no_follow(&sidecar).map_err(|e| {
                     format!(
                         "Failed to delete CodeBuddy session sidecar {}: {e}",
                         sidecar.display()
@@ -584,5 +584,47 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!empty.exists());
         assert!(non_empty.exists());
+    }
+
+    #[test]
+    fn codebuddy_delete_session_rejects_dot_ids_and_dot_stems_and_never_follows_sidecar_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let project = projects.join("work-proj");
+        fs::create_dir_all(&project).unwrap();
+
+        let sibling = project.join("keep-sibling.jsonl");
+        fs::write(&sibling, SESSION).unwrap();
+
+        // A file named `..jsonl` has file_stem() == Some(".") even with a normal internal sessionId.
+        let dot_file = project.join("..jsonl");
+        fs::write(&dot_file, SESSION).unwrap();
+        let err = delete_session(&projects, &dot_file, "0f3c-41aa").unwrap_err();
+        assert!(err.contains("Unexpected CodeBuddy session source"), "{err}");
+        assert!(sibling.is_file(), "sibling session must not be wiped");
+
+        let dot_id_err = delete_session(&projects, &sibling, ".").unwrap_err();
+        assert!(
+            dot_id_err.contains("Invalid CodeBuddy session ID"),
+            "{dot_id_err}"
+        );
+        assert!(sibling.is_file());
+
+        #[cfg(unix)]
+        {
+            let target_dir = dir.path().join("outside-target");
+            fs::create_dir_all(&target_dir).unwrap();
+            let secret = target_dir.join("keep.txt");
+            fs::write(&secret, "precious").unwrap();
+
+            let real_session = project.join("0f3c-41aa.jsonl");
+            fs::write(&real_session, SESSION).unwrap();
+            std::os::unix::fs::symlink(&target_dir, project.join("0f3c-41aa")).unwrap();
+
+            assert!(delete_session(&projects, &real_session, "0f3c-41aa").unwrap());
+            assert!(!real_session.exists());
+            assert!(fs::symlink_metadata(project.join("0f3c-41aa")).is_err());
+            assert_eq!(fs::read_to_string(&secret).unwrap(), "precious");
+        }
     }
 }

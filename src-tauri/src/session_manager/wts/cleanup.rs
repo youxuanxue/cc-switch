@@ -20,38 +20,49 @@ impl NativeWorktreeProtectionCache {
         worktree: &Path,
         roots: &ManagedWorktreeRoots,
     ) -> bool {
-        if let Some(app_dir) = antigravity_app_dir_for_worktree(worktree, roots) {
+        let worktree = canonical_path(worktree);
+        for agy_root in &roots.antigravity_roots {
+            let Some(app_dir) = agy_root.parent().map(canonical_path) else {
+                continue;
+            };
             let entry = self.agy_dirs.entry(app_dir.clone()).or_insert_with(|| {
                 agy::collect_protected_desktop_worktree_dirs(&app_dir, &mut self.daemons)
             });
             match entry {
                 Ok(dirs) => {
-                    if dirs.iter().any(|dir| dir.starts_with(worktree)) {
+                    if dirs.iter().any(|dir| dir.starts_with(&worktree)) {
                         return true;
                     }
                 }
                 Err(_) => return true,
             }
         }
-        if is_workbuddy_worktree(worktree, roots) {
-            let entry = self.workbuddy_dirs.get_or_insert_with(|| {
-                let mut all = HashSet::new();
-                for data_dir in &roots.workbuddy_data_dirs {
-                    all.extend(workbuddy::collect_protected_worktree_dirs(data_dir)?);
-                }
-                Ok(all)
-            });
-            match entry {
-                Ok(dirs) => {
-                    if dirs.iter().any(|dir| dir.starts_with(worktree)) {
-                        return true;
-                    }
-                }
-                Err(_) => return true,
+        let wb_entry = self.workbuddy_dirs.get_or_insert_with(|| {
+            let mut all = HashSet::new();
+            for data_dir in &roots.workbuddy_data_dirs {
+                all.extend(workbuddy::collect_protected_worktree_dirs(data_dir)?);
             }
+            Ok(all)
+        });
+        match wb_entry {
+            Ok(dirs) => {
+                if dirs.iter().any(|dir| dir.starts_with(&worktree)) {
+                    return true;
+                }
+            }
+            Err(_) => return true,
         }
         false
     }
+}
+
+pub(super) struct WorktreeAssessContext<'a> {
+    pub sessions: &'a [SessionMeta],
+    pub sidebar: &'a CodegSidebarSnapshot,
+    pub active: &'a ActivePaths,
+    pub roots: &'a ManagedWorktreeRoots,
+    pub protection: &'a mut session_manager::SessionProtectionContext<'a>,
+    pub native_guard: &'a mut NativeWorktreeProtectionCache,
 }
 
 #[derive(Deserialize, Debug)]
@@ -212,27 +223,26 @@ fn busy_git(path: &Path, repo: &Path) -> bool {
 pub(super) fn assess_registered_wts_worktree(
     repo: &Path,
     path: &Path,
-    sessions: &[SessionMeta],
-    sidebar: &CodegSidebarSnapshot,
-    active: &ActivePaths,
-    roots: &ManagedWorktreeRoots,
-    protection: &mut session_manager::SessionProtectionContext<'_>,
-    native_guard: &mut NativeWorktreeProtectionCache,
+    ctx: &mut WorktreeAssessContext<'_>,
 ) -> Result<Option<WtsRegisteredWorktreeAssessment>, String> {
-    if !is_managed_worktree(repo, path, roots) {
+    let canon_path = canonical_path(path);
+    if !is_managed_worktree(repo, &canon_path, ctx.roots) {
         return Ok(None);
     }
-    let branch = git_current_branch(path);
-    let head = output(path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
+    let branch = git_current_branch(&canon_path);
+    let head = output(&canon_path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
     let mut live = || {
-        if native_guard.is_worktree_protected(path, roots) {
+        if ctx
+            .native_guard
+            .is_worktree_protected(&canon_path, ctx.roots)
+        {
             return true;
         }
-        sessions.iter().any(|s| {
+        ctx.sessions.iter().any(|s| {
             let in_worktree = s
                 .project_dir
                 .as_deref()
-                .is_some_and(|dir| canonical_path(Path::new(dir)).starts_with(path));
+                .is_some_and(|dir| canonical_path(Path::new(dir)).starts_with(&canon_path));
             if !in_worktree {
                 return false;
             }
@@ -241,26 +251,26 @@ pub(super) fn assess_registered_wts_worktree(
             {
                 return true;
             }
-            protection
+            ctx.protection
                 .is_session_protected(
                     &s.provider_id,
                     &s.session_id,
                     s.source_path.as_deref(),
-                    sidebar,
+                    ctx.sidebar,
                 )
                 .unwrap_or(true)
         })
     };
-    let reason = if sidebar_contains(sidebar, path) {
+    let reason = if sidebar_contains(ctx.sidebar, &canon_path) {
         Some("in_sidebar")
-    } else if !git_working_tree_clean(path)? {
+    } else if !git_working_tree_clean(&canon_path)? {
         Some("dirty")
     } else if head.is_empty()
         || matches!(branch.as_deref(), None | Some("main" | "master"))
-        || busy_git(path, repo)
+        || busy_git(&canon_path, repo)
     {
         Some("git_busy")
-    } else if let Some(reason) = active.reason(path) {
+    } else if let Some(reason) = ctx.active.reason(&canon_path) {
         Some(reason)
     } else if live() {
         Some("active")
@@ -270,7 +280,7 @@ pub(super) fn assess_registered_wts_worktree(
         None
     };
     Ok(Some(WtsRegisteredWorktreeAssessment {
-        path: path.to_string_lossy().replace('\\', "/"),
+        path: canon_path.to_string_lossy().replace('\\', "/"),
         repo_path: repo.to_string_lossy().replace('\\', "/"),
         head,
         branch,
@@ -297,19 +307,19 @@ fn remove_one(
     {
         return Err("Worktree registration changed".into());
     }
+    let active = ActivePaths::scan();
     let mut protection = session_manager::SessionProtectionContext::new(&LiveProcessView);
     let mut native_guard = NativeWorktreeProtectionCache::default();
-    let current = assess_registered_wts_worktree(
-        &repo,
-        path,
+    let mut ctx = WorktreeAssessContext {
         sessions,
         sidebar,
-        &ActivePaths::scan(),
+        active: &active,
         roots,
-        &mut protection,
-        &mut native_guard,
-    )?
-    .ok_or("Invalid checkout")?;
+        protection: &mut protection,
+        native_guard: &mut native_guard,
+    };
+    let current =
+        assess_registered_wts_worktree(&repo, path, &mut ctx)?.ok_or("Invalid checkout")?;
     if let Some(reason) = current.skip_reason {
         return Err(reason);
     }

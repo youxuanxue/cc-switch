@@ -229,6 +229,7 @@ fn is_session_archived_in_db(data_dir: &Path, session_id: &str) -> bool {
 
 fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
+        && !id.starts_with('.')
         && !id.contains("..")
         && id
             .chars()
@@ -328,10 +329,17 @@ pub(crate) fn is_session_protected_single(session_id: &str, source_path: Option<
 
 /// Collect canonical `cwd` directories referenced by any unarchived and non-deleted WorkBuddy
 /// session directly from `workbuddy.db` (including promptless/new sessions that `scan_sessions`
-/// skips). Fails closed (`Err`) when `workbuddy.db` exists but cannot be read.
+/// skips). Fails closed (`Err`) when `workbuddy.db` cannot be read or is missing while session
+/// directories exist.
 pub(crate) fn collect_protected_worktree_dirs(data_dir: &Path) -> Result<HashSet<PathBuf>, String> {
     let db_path = data_dir.join("workbuddy.db");
     if !db_path.exists() {
+        if data_dir.join("projects").is_dir() || data_dir.join("sessions").is_dir() {
+            return Err(format!(
+                "WorkBuddy session database missing while session data exists under {}",
+                data_dir.display()
+            ));
+        }
         return Ok(HashSet::new());
     }
     let Some(conn) = open_db_readonly(&db_path) else {
@@ -362,20 +370,12 @@ pub(crate) fn collect_protected_worktree_dirs(data_dir: &Path) -> Result<HashSet
         }
         let trimmed = cwd.trim();
         if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
-            protected_dirs.insert(path.canonicalize().unwrap_or(path));
+            protected_dirs.insert(super::utils::canonicalize_existing_ancestor(Path::new(
+                trimmed,
+            )));
         }
     }
     Ok(protected_dirs)
-}
-
-fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
 }
 
 fn is_no_such_table_err(err: &rusqlite::Error) -> bool {
@@ -502,7 +502,7 @@ pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool
             .join(format!("{session_id}.json")),
     ];
     for target in &sidecars {
-        remove_path_no_follow(target).map_err(|e| {
+        super::utils::remove_path_no_follow(target).map_err(|e| {
             format!(
                 "Failed to delete WorkBuddy session artifact {}: {e}",
                 target.display()
@@ -1275,6 +1275,65 @@ mod tests {
             let err = delete_session(&projects, &path, id).unwrap_err();
             assert!(err.contains("Archive or delete"), "{id}: {err}");
             assert!(path.is_file(), "{id} file must be preserved");
+        }
+    }
+
+    #[test]
+    fn workbuddy_delete_rejects_dot_ids_and_unlinks_symlink_sidecars_and_respects_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let project = projects.join("work-proj");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(dir.path().join("tasks")).unwrap();
+        let keep_task = dir.path().join("tasks/other-task.json");
+        fs::write(&keep_task, "{}").unwrap();
+
+        let dot_file = project.join("..jsonl");
+        fs::write(&dot_file, SESSION).unwrap();
+        let err = delete_session(&projects, &dot_file, ".").unwrap_err();
+        assert!(err.contains("Invalid WorkBuddy session ID"), "{err}");
+        assert!(keep_task.is_file());
+
+        // WAL mode with uncheckpointed write still protects unarchived session & worktree.
+        let writer = init_workbuddy_db(dir.path());
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer
+            .execute(
+                "INSERT INTO sessions (id, cwd, user_id, status, deleted_at) VALUES
+                 ('wb-wal-live', '/work/wal-wt', 'u1', 'active', NULL),
+                 ('wb-arch-sym', '/work/proj', 'u1', 'archived', NULL)",
+                [],
+            )
+            .unwrap();
+        write_named_session(dir.path(), "work-proj", "wb-wal-live");
+        let scanned = scan(&projects);
+        let wal_meta = scanned
+            .iter()
+            .find(|s| s.session_id == "wb-wal-live")
+            .unwrap();
+        assert_eq!(wal_meta.archived, Some(false));
+        let protected_dirs = collect_protected_worktree_dirs(dir.path()).unwrap();
+        assert!(
+            protected_dirs.contains(&super::super::utils::canonicalize_existing_ancestor(
+                Path::new("/work/wal-wt")
+            ))
+        );
+        drop(writer);
+
+        #[cfg(unix)]
+        {
+            let target_dir = dir.path().join("outside-target");
+            fs::create_dir_all(&target_dir).unwrap();
+            let secret = target_dir.join("keep.txt");
+            fs::write(&secret, "precious").unwrap();
+
+            let path = write_named_session(dir.path(), "work-proj", "wb-arch-sym");
+            std::os::unix::fs::symlink(&target_dir, project.join("wb-arch-sym")).unwrap();
+
+            assert!(delete_session(&projects, &path, "wb-arch-sym").unwrap());
+            assert!(!path.exists());
+            assert!(fs::symlink_metadata(project.join("wb-arch-sym")).is_err());
+            assert_eq!(fs::read_to_string(&secret).unwrap(), "precious");
         }
     }
 }

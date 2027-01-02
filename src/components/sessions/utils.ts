@@ -55,7 +55,7 @@ export const SESSION_SOURCE_PATHS: Record<SessionAppId, string[]> = {
   kimi: ["~/.kimi-code/sessions"],
   codebuddy: ["~/.codebuddy/projects"],
   dsh: ["~/.dsh/sessions/<project>/<session>/session.v*.jsonl[.zstd]"],
-  workbuddy: ["~/.workbuddy/projects"],
+  workbuddy: ["~/.workbuddy/projects", "~/.workbuddy-ai/projects"],
   zcode: ["~/.zcode/cli/db/db.sqlite"],
   // 国际版和国内版的会话都列出来
   qoder: ["~/.qoder/projects", "~/.qoder-cn/projects"],
