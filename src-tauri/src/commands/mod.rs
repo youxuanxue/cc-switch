@@ -28,7 +28,7 @@ mod omo;
 mod omp;
 mod openclaw;
 mod pi;
-mod platform;
+pub(crate) mod platform;
 mod plugin;
 mod plugin_manager;
 mod profile;

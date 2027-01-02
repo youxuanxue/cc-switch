@@ -34,6 +34,15 @@ export const platformApi = {
   installBundledSkills(names: string[]): Promise<SkillsCoreDoctor> {
     return invoke("platform_install_bundled_skills", { names });
   },
+  listManagedProjects(): Promise<string[]> {
+    return invoke("platform_list_managed_projects");
+  },
+  registerManagedProjects(paths: string[]): Promise<string[]> {
+    return invoke("platform_register_managed_projects", { paths });
+  },
+  unregisterManagedProject(path: string): Promise<string[]> {
+    return invoke("platform_unregister_managed_project", { path });
+  },
   inspectProject(path: string): Promise<ProjectGovernanceStatus> {
     return invoke("platform_inspect_project", { path });
   },

@@ -15,6 +15,9 @@ vi.mock("@/lib/api/platform", () => ({
   platformApi: {
     inspectProject: vi.fn(),
     applyProject: vi.fn(),
+    listManagedProjects: vi.fn(),
+    registerManagedProjects: vi.fn(),
+    unregisterManagedProject: vi.fn(),
   },
 }));
 
@@ -27,11 +30,17 @@ vi.mock("@/lib/toast", () => ({
 }));
 
 const STORAGE_KEY = "cc-switch:managed-projects:v1";
+const MIGRATED_KEY = "cc-switch:managed-projects:migrated:v1";
 
 describe("ProjectsGovernancePage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    vi.mocked(platformApi.listManagedProjects).mockResolvedValue([]);
+    vi.mocked(platformApi.registerManagedProjects).mockImplementation(
+      async (paths) => paths,
+    );
+    vi.mocked(platformApi.unregisterManagedProject).mockResolvedValue([]);
   });
 
   it("adds a Git project, applies governance rules, and removes it", async () => {
@@ -216,5 +225,113 @@ describe("ProjectsGovernancePage", () => {
     expect(
       screen.queryByText("projects.errors.managed_rule_modified"),
     ).not.toBeInTheDocument();
+  });
+
+  it("merges backend registry with legacy localStorage paths and mirrors add/remove", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(["/work/legacy"]));
+    vi.mocked(platformApi.listManagedProjects).mockResolvedValue([
+      "/work/from-cli",
+    ]);
+    vi.mocked(platformApi.registerManagedProjects).mockResolvedValue([
+      "/work/from-cli",
+      "/work/legacy",
+    ]);
+    vi.mocked(platformApi.inspectProject).mockImplementation(async (path) => ({
+      path,
+      name: path.split("/").pop() ?? "project",
+      is_git: true,
+      branch: "main",
+      status: "up_to_date",
+      installed_version: "2027-01-02.1",
+      bundled_version: "2027-01-02.1",
+    }));
+
+    render(<ProjectsGovernancePage />);
+
+    expect(await screen.findByText("/work/from-cli")).toBeInTheDocument();
+    expect(await screen.findByText("/work/legacy")).toBeInTheDocument();
+    expect(platformApi.registerManagedProjects).toHaveBeenCalledWith([
+      "/work/legacy",
+    ]);
+
+    const removeButtons = screen.getAllByRole("button", {
+      name: "projects.actions.remove",
+    });
+    await user.click(removeButtons[0]);
+
+    expect(platformApi.unregisterManagedProject).toHaveBeenCalledWith(
+      "/work/from-cli",
+    );
+  });
+
+  it("drops CLI-removed projects after initial migration instead of resurrecting them from localStorage", async () => {
+    localStorage.setItem(MIGRATED_KEY, "1");
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(["/work/kept", "/work/removed-by-cli"]),
+    );
+    vi.mocked(platformApi.listManagedProjects).mockResolvedValue([
+      "/work/kept",
+    ]);
+    vi.mocked(platformApi.inspectProject).mockResolvedValue({
+      path: "/work/kept",
+      name: "kept",
+      is_git: true,
+      branch: "main",
+      status: "up_to_date",
+      installed_version: "2027-01-02.1",
+      bundled_version: "2027-01-02.1",
+    });
+
+    render(<ProjectsGovernancePage />);
+
+    expect(await screen.findByText("/work/kept")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        screen.queryByText("/work/removed-by-cli"),
+      ).not.toBeInTheDocument();
+    });
+    expect(platformApi.registerManagedProjects).not.toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]")).toEqual([
+      "/work/kept",
+    ]);
+  });
+
+  it("does not clobber concurrent user add when mount syncRegistry resolves later", async () => {
+    const user = userEvent.setup();
+    let resolveList!: (value: string[]) => void;
+    vi.mocked(platformApi.listManagedProjects).mockReturnValue(
+      new Promise<string[]>((resolve) => {
+        resolveList = resolve;
+      }),
+    );
+    vi.mocked(settingsApi.selectConfigDirectory).mockResolvedValue(
+      "/work/added-during-mount",
+    );
+    vi.mocked(platformApi.inspectProject).mockResolvedValue({
+      path: "/work/added-during-mount",
+      name: "added-during-mount",
+      is_git: true,
+      branch: "main",
+      status: "not_applied",
+      installed_version: null,
+      bundled_version: "2027-01-02.1",
+    });
+
+    render(<ProjectsGovernancePage />);
+
+    await user.click(screen.getByRole("button", { name: "projects.add" }));
+    expect(
+      await screen.findByText("/work/added-during-mount"),
+    ).toBeInTheDocument();
+
+    resolveList([]);
+    await waitFor(() => {
+      expect(screen.getByText("/work/added-during-mount")).toBeInTheDocument();
+    });
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]")).toEqual([
+      "/work/added-during-mount",
+    ]);
   });
 });

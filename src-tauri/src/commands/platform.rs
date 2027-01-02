@@ -103,7 +103,7 @@ fn read_skill_md_description(skill_dir: &Path) -> String {
     String::new()
 }
 
-pub(super) fn load_bundled_self_skills(
+pub(crate) fn load_bundled_self_skills(
     platform_root: &Path,
 ) -> Result<Vec<(String, String, PathBuf)>, String> {
     let raw = fs::read_to_string(platform_root.join("catalog/skills.yaml"))
@@ -201,7 +201,9 @@ fn find_cli_binary(names: &[&str]) -> bool {
     false
 }
 
-fn detect_installed_skills_agents(active_set: &std::collections::HashSet<String>) -> Vec<String> {
+pub(crate) fn detect_installed_skills_agents(
+    active_set: &std::collections::HashSet<String>,
+) -> Vec<String> {
     const ALL_TOKENS: [&str; 19] = [
         "claude",
         "codex",
@@ -301,7 +303,10 @@ fn sync_global_claude_md_from(platform_root: &Path) -> Result<(), String> {
     fs::write(&target, next).map_err(|e| format!("write ~/.claude/CLAUDE.md: {e}"))
 }
 
-fn is_global_governance_synced(platform_root: &Path, installed_agents: &[String]) -> bool {
+pub(crate) fn is_global_governance_synced(
+    platform_root: &Path,
+    installed_agents: &[String],
+) -> bool {
     let has_claude = installed_agents.iter().any(|a| a == "claude");
     let has_agy = installed_agents.iter().any(|a| a == "antigravity");
     if !has_claude && !has_agy {
@@ -312,7 +317,7 @@ fn is_global_governance_synced(platform_root: &Path, installed_agents: &[String]
     claude_ok && agy_ok
 }
 
-fn sync_global_governance_from(
+pub(crate) fn sync_global_governance_from(
     platform_root: &Path,
     active_agents: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
@@ -349,6 +354,70 @@ pub async fn platform_sync_global_claude_md(
     Ok(true)
 }
 
+pub(crate) fn sync_bundled_skills_with_db(
+    platform_root: &Path,
+    db: &crate::database::Database,
+    names: &[String],
+    all_bundled: bool,
+) -> Result<(Vec<String>, crate::skills_core::DoctorReport), String> {
+    let entries = load_bundled_self_skills(platform_root)?;
+    let by_name: BTreeMap<String, PathBuf> = entries
+        .into_iter()
+        .map(|(name, _, dir)| (name, dir))
+        .collect();
+    let current = crate::skills_core::doctor(db).map_err(|e| e.to_string())?;
+    let existing: std::collections::HashSet<String> = current
+        .library
+        .iter()
+        .map(|item| item.name.to_lowercase())
+        .collect();
+    let requested: Vec<String> = if !names.is_empty() {
+        names.to_vec()
+    } else if all_bundled {
+        by_name.keys().cloned().collect()
+    } else {
+        by_name
+            .keys()
+            .filter(|name| existing.contains(&name.to_lowercase()))
+            .cloned()
+            .collect()
+    };
+    let mut to_import = Vec::new();
+    let mut to_refresh = Vec::new();
+    let mut synced = Vec::new();
+    for name in requested {
+        let dir = by_name
+            .get(&name)
+            .ok_or_else(|| format!("unknown_bundled_skill:{name}"))?;
+        synced.push(name.clone());
+        if existing.contains(&name.to_lowercase()) {
+            to_refresh.push((name, dir.clone()));
+            continue;
+        }
+        to_import.push(dir.clone());
+    }
+    if !to_import.is_empty() {
+        crate::skills_core::import_paths(db, &to_import).map_err(|e| e.to_string())?;
+    }
+    if !to_refresh.is_empty() {
+        crate::skills_core::refresh_bundled_skills(db, &to_refresh).map_err(|e| e.to_string())?;
+    }
+    if current.in_use_agents.iter().any(|a| a == "claude") {
+        if let Err(err) = sync_global_claude_md_from(platform_root) {
+            log::warn!("failed to sync global CLAUDE.md after bundled skills install: {err}");
+        }
+    }
+    if current.in_use_agents.iter().any(|a| a == "antigravity") {
+        if let Err(err) = crate::platform::agy_plugin::sync_agy_plugin(platform_root) {
+            log::warn!(
+                "failed to sync Antigravity platform plugin after bundled skills install: {err}"
+            );
+        }
+    }
+    let doctor = crate::skills_core::doctor(db).map_err(|e| e.to_string())?;
+    Ok((synced, doctor))
+}
+
 #[tauri::command]
 pub async fn platform_install_bundled_skills(
     app: tauri::AppHandle,
@@ -356,55 +425,9 @@ pub async fn platform_install_bundled_skills(
     names: Vec<String>,
 ) -> Result<crate::skills_core::DoctorReport, String> {
     let platform_root = resolve_bundled_platform_root(&app)?;
-    let entries = load_bundled_self_skills(&platform_root)?;
-    let by_name: BTreeMap<String, PathBuf> = entries
-        .into_iter()
-        .map(|(name, _, dir)| (name, dir))
-        .collect();
-    let requested: Vec<String> = if names.is_empty() {
-        by_name.keys().cloned().collect()
-    } else {
-        names
-    };
     super::run_db_task::<_, String, _>(&state, move |state| {
-        let current = crate::skills_core::doctor(&state.db).map_err(|e| e.to_string())?;
-        let existing: std::collections::HashSet<String> = current
-            .library
-            .iter()
-            .map(|item| item.name.to_lowercase())
-            .collect();
-        let mut to_import = Vec::new();
-        let mut to_refresh = Vec::new();
-        for name in requested {
-            let dir = by_name
-                .get(&name)
-                .ok_or_else(|| format!("unknown_bundled_skill:{name}"))?;
-            if existing.contains(&name.to_lowercase()) {
-                to_refresh.push((name, dir.clone()));
-                continue;
-            }
-            to_import.push(dir.clone());
-        }
-        if !to_import.is_empty() {
-            crate::skills_core::import_paths(&state.db, &to_import).map_err(|e| e.to_string())?;
-        }
-        if !to_refresh.is_empty() {
-            crate::skills_core::refresh_bundled_skills(&state.db, &to_refresh)
-                .map_err(|e| e.to_string())?;
-        }
-        if current.in_use_agents.iter().any(|a| a == "claude") {
-            if let Err(err) = sync_global_claude_md_from(&platform_root) {
-                log::warn!("failed to sync global CLAUDE.md after bundled skills install: {err}");
-            }
-        }
-        if current.in_use_agents.iter().any(|a| a == "antigravity") {
-            if let Err(err) = crate::platform::agy_plugin::sync_agy_plugin(&platform_root) {
-                log::warn!(
-                    "failed to sync Antigravity platform plugin after bundled skills install: {err}"
-                );
-            }
-        }
-        crate::skills_core::doctor(&state.db).map_err(|e| e.to_string())
+        let (_, report) = sync_bundled_skills_with_db(&platform_root, &state.db, &names, true)?;
+        Ok(report)
     })
     .await
 }
@@ -452,7 +475,7 @@ fn read_git_branch(project_root: &Path) -> (bool, Option<String>) {
     (true, branch)
 }
 
-fn inspect_project_sync(
+pub(crate) fn inspect_project_sync(
     platform_root: &Path,
     project_root: &Path,
 ) -> Result<ProjectGovernanceStatus, String> {
@@ -503,10 +526,11 @@ fn inspect_project_sync(
 /// aligns/adopts device-local state with the repository's on-disk lock
 /// version, writes the minimal version lock safely, and runs the
 /// rollback-capable dirfd projection.
-fn apply_project_with_bundle(
+pub(crate) fn apply_project_with_bundle(
     platform_root: &Path,
     project_root: &Path,
     force: bool,
+    role: LockRole,
 ) -> Result<ProjectGovernanceStatus, String> {
     if !project_root.join(".git").exists() {
         return Err("所选目录不是 Git 仓库".to_owned());
@@ -515,7 +539,7 @@ fn apply_project_with_bundle(
     let manifest =
         governance::read_bundled_governance(&governance_root).map_err(|e| e.code.to_owned())?;
     let device_root = get_app_config_dir().join("platform/device");
-    let _lock = ProcessLock::new(device_root.join("locks/platform.lock"), LockRole::Desktop)
+    let _lock = ProcessLock::new(device_root.join("locks/platform.lock"), role)
         .acquire()
         .map_err(|_| "operation_lock_busy".to_owned())?;
 
@@ -552,7 +576,53 @@ fn apply_project_with_bundle(
         return Err(err.wire_message());
     }
 
+    if let Err(err) = crate::platform::registry::register_managed_projects_unlocked(
+        &device_root,
+        &[project_root.to_path_buf()],
+    ) {
+        log::warn!("failed to record managed project in device registry: {err}");
+    }
+
     inspect_project_sync(platform_root, project_root)
+}
+
+#[tauri::command]
+pub async fn platform_list_managed_projects() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let device_root = get_app_config_dir().join("platform/device");
+        crate::platform::registry::list_managed_projects(&device_root)
+    })
+    .await
+    .map_err(|e| format!("task join failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn platform_register_managed_projects(paths: Vec<String>) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let device_root = get_app_config_dir().join("platform/device");
+        let buf_paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        crate::platform::registry::register_managed_projects(
+            &device_root,
+            &buf_paths,
+            LockRole::Desktop,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn platform_unregister_managed_project(path: String) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let device_root = get_app_config_dir().join("platform/device");
+        crate::platform::registry::unregister_managed_projects(
+            &device_root,
+            &[PathBuf::from(path)],
+            LockRole::Desktop,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join failed: {e}"))?
 }
 
 #[tauri::command]
@@ -576,7 +646,7 @@ pub async fn platform_apply_project(
     let project_root = PathBuf::from(&path);
     let force = force.unwrap_or(false);
     super::run_db_task::<_, String, _>(&state, move |_state| {
-        apply_project_with_bundle(&platform_root, &project_root, force)
+        apply_project_with_bundle(&platform_root, &project_root, force, LockRole::Desktop)
     })
     .await
 }
@@ -614,11 +684,23 @@ mod tests {
         let before = inspect_project_sync(&platform, &project).unwrap();
         assert_eq!(before.status, "not_applied");
 
-        let applied = apply_project_with_bundle(&platform, &project, false).unwrap();
+        let applied =
+            apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap();
         assert_eq!(applied.status, "up_to_date");
         assert_eq!(
             applied.installed_version.as_deref(),
             Some(applied.bundled_version.as_str())
+        );
+        let registered = crate::platform::registry::list_managed_projects(
+            &home.join(".cc-switch/platform/device"),
+        )
+        .unwrap();
+        assert_eq!(
+            registered,
+            vec![fs::canonicalize(&project)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()]
         );
 
         let lock_json: Value =
@@ -641,7 +723,8 @@ mod tests {
             .is_file());
 
         // Re-applying is a no-op and stays converged.
-        let again = apply_project_with_bundle(&platform, &project, false).unwrap();
+        let again =
+            apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap();
         assert_eq!(again.status, "up_to_date");
 
         // Drift in a managed output is reported as outdated and refuses to overwrite silently.
@@ -652,7 +735,7 @@ mod tests {
         );
         let lock_before = fs::read(project.join(PROJECT_LOCK_PATH)).unwrap();
         assert_eq!(
-            apply_project_with_bundle(&platform, &project, false).unwrap_err(),
+            apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap_err(),
             "managed_rule_modified:.cursor/rules/product-dev.mdc"
         );
         assert_eq!(
@@ -726,7 +809,8 @@ mod tests {
             Some("2026-12-01-old.1")
         );
 
-        let upgraded = apply_project_with_bundle(&platform, &project, false).unwrap();
+        let upgraded =
+            apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap();
         assert_eq!(upgraded.status, "up_to_date");
         assert_eq!(
             upgraded.installed_version.as_deref(),
@@ -769,7 +853,9 @@ mod tests {
         )
         .unwrap();
 
-        let err = apply_project_with_bundle(&bundled_platform_root(), &project, false).unwrap_err();
+        let err =
+            apply_project_with_bundle(&bundled_platform_root(), &project, false, LockRole::Desktop)
+                .unwrap_err();
         assert_eq!(err, "foreign_rule_output:.cursor/rules/product-dev.mdc");
         assert_eq!(
             fs::read_to_string(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
@@ -797,7 +883,7 @@ mod tests {
         fs::create_dir_all(&outside_dir).unwrap();
         std::os::unix::fs::symlink(&outside_dir, project1.join(".cc-switch")).unwrap();
         assert_eq!(
-            apply_project_with_bundle(&platform, &project1, false).unwrap_err(),
+            apply_project_with_bundle(&platform, &project1, false, LockRole::Desktop).unwrap_err(),
             "unsafe_output_parent"
         );
         assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
@@ -810,7 +896,7 @@ mod tests {
         fs::write(&outside_file, b"untouched").unwrap();
         std::os::unix::fs::symlink(&outside_file, project2.join(PROJECT_LOCK_PATH)).unwrap();
         assert_eq!(
-            apply_project_with_bundle(&platform, &project2, false).unwrap_err(),
+            apply_project_with_bundle(&platform, &project2, false, LockRole::Desktop).unwrap_err(),
             "expected_regular_file"
         );
         assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
@@ -820,7 +906,13 @@ mod tests {
     fn one_click_project_apply_rejects_non_git_directory() {
         let temp = tempfile::tempdir().unwrap();
         assert_eq!(
-            apply_project_with_bundle(&bundled_platform_root(), temp.path(), false).unwrap_err(),
+            apply_project_with_bundle(
+                &bundled_platform_root(),
+                temp.path(),
+                false,
+                LockRole::Desktop,
+            )
+            .unwrap_err(),
             "所选目录不是 Git 仓库"
         );
     }
@@ -839,7 +931,8 @@ mod tests {
         fs::write(project.join("AGENTS.md"), b"User notes.\n").unwrap();
         let platform = bundled_platform_root();
 
-        let applied = apply_project_with_bundle(&platform, &project, false).unwrap();
+        let applied =
+            apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap();
         assert_eq!(applied.status, "up_to_date");
 
         // Simulate git checkout / revert back to an older committed governance snapshot.
@@ -856,7 +949,8 @@ mod tests {
         .unwrap();
         fs::remove_dir_all(project.join(".agents/rules")).unwrap();
 
-        let recovered = apply_project_with_bundle(&platform, &project, false).unwrap();
+        let recovered =
+            apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap();
         assert_eq!(recovered.status, "up_to_date");
         assert_eq!(
             fs::read(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
@@ -879,7 +973,8 @@ mod tests {
         fs::write(project.join("AGENTS.md"), b"User notes.\n").unwrap();
         let platform = bundled_platform_root();
 
-        let applied = apply_project_with_bundle(&platform, &project, false).unwrap();
+        let applied =
+            apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap();
         assert_eq!(applied.status, "up_to_date");
 
         // Hand-edit managed rule and managed AGENTS.md block while keeping lock version unchanged.
@@ -899,11 +994,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            apply_project_with_bundle(&platform, &project, false).unwrap_err(),
+            apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap_err(),
             "managed_rule_modified:.cursor/rules/product-dev.mdc"
         );
 
-        let forced = apply_project_with_bundle(&platform, &project, true).unwrap();
+        let forced =
+            apply_project_with_bundle(&platform, &project, true, LockRole::Desktop).unwrap();
         assert_eq!(forced.status, "up_to_date");
         assert_eq!(
             fs::read(project.join(".cursor/rules/product-dev.mdc")).unwrap(),

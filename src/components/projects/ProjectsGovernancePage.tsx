@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
@@ -20,6 +20,7 @@ import { platformApi, type ProjectGovernanceStatus } from "@/lib/api/platform";
 import { toast } from "@/lib/toast";
 
 const STORAGE_KEY = "cc-switch:managed-projects:v1";
+const MIGRATED_KEY = "cc-switch:managed-projects:migrated:v1";
 
 const RECOVERABLE_DRIFT_CODES = new Set([
   "managed_rule_modified",
@@ -89,6 +90,7 @@ function saveStoredPaths(paths: string[]) {
 export default function ProjectsGovernancePage() {
   const { t } = useTranslation();
   const [paths, setPaths] = useState<string[]>(() => loadStoredPaths());
+  const mutationSeqRef = useRef(0);
   const [statuses, setStatuses] = useState<
     Record<string, ProjectGovernanceStatus>
   >({});
@@ -149,6 +151,58 @@ export default function ProjectsGovernancePage() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    const startSeq = mutationSeqRef.current;
+    const syncRegistry = async () => {
+      if (typeof platformApi.listManagedProjects !== "function") return;
+      try {
+        const backendPaths = await platformApi.listManagedProjects();
+        if (cancelled || mutationSeqRef.current !== startSeq) return;
+        const alreadyMigrated = (() => {
+          try {
+            return localStorage.getItem(MIGRATED_KEY) === "1";
+          } catch {
+            return false;
+          }
+        })();
+        let authoritative = backendPaths;
+        if (!alreadyMigrated) {
+          const localPaths = loadStoredPaths();
+          const missingInBackend = localPaths.filter(
+            (p) => !backendPaths.includes(p),
+          );
+          if (
+            missingInBackend.length > 0 &&
+            typeof platformApi.registerManagedProjects === "function"
+          ) {
+            authoritative =
+              await platformApi.registerManagedProjects(missingInBackend);
+            if (cancelled || mutationSeqRef.current !== startSeq) return;
+          }
+          try {
+            localStorage.setItem(MIGRATED_KEY, "1");
+          } catch {
+            // ignore storage errors
+          }
+        }
+        saveStoredPaths(authoritative);
+        setPaths((prev) =>
+          prev.length === authoritative.length &&
+          prev.every((val, idx) => val === authoritative[idx])
+            ? prev
+            : authoritative,
+        );
+      } catch {
+        // Keep localStorage paths if backend registry read fails
+      }
+    };
+    void syncRegistry();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     void refreshAll(paths);
   }, [paths, refreshAll]);
 
@@ -165,9 +219,15 @@ export default function ProjectsGovernancePage() {
         toast.warning(t("projects.toast.alreadyAdded", { name: info.name }));
         return;
       }
+      mutationSeqRef.current += 1;
       const next = [...paths, selected];
       setPaths(next);
       saveStoredPaths(next);
+      if (typeof platformApi.registerManagedProjects === "function") {
+        void platformApi.registerManagedProjects([selected]).catch(() => {
+          // non-fatal: localStorage already updated
+        });
+      }
       setStatuses((prev) => ({ ...prev, [selected]: info }));
       toast.success(t("projects.toast.added", { name: info.name }));
     } catch (err) {
@@ -176,9 +236,15 @@ export default function ProjectsGovernancePage() {
   };
 
   const handleRemove = (target: string) => {
+    mutationSeqRef.current += 1;
     const next = paths.filter((p) => p !== target);
     setPaths(next);
     saveStoredPaths(next);
+    if (typeof platformApi.unregisterManagedProject === "function") {
+      void platformApi.unregisterManagedProject(target).catch(() => {
+        // non-fatal: localStorage already updated
+      });
+    }
     setStatuses((prev) => {
       const copy = { ...prev };
       delete copy[target];
