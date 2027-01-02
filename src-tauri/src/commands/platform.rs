@@ -320,7 +320,12 @@ pub(crate) fn is_global_governance_synced(
 pub(crate) fn sync_global_governance_from(
     platform_root: &Path,
     active_agents: &std::collections::HashSet<String>,
+    role: LockRole,
 ) -> Result<(), String> {
+    let device_root = get_app_config_dir().join("platform/device");
+    let _lock = ProcessLock::new(device_root.join("locks/platform.lock"), role)
+        .acquire()
+        .map_err(|_| "operation_lock_busy".to_owned())?;
     sync_global_claude_md_from(platform_root)?;
     let agy_detected = detect_installed_skills_agents(active_agents)
         .iter()
@@ -350,7 +355,11 @@ pub async fn platform_sync_global_claude_md(
         Ok(active_set)
     })
     .await?;
-    sync_global_governance_from(&platform_root, &active_set)?;
+    tokio::task::spawn_blocking(move || {
+        sync_global_governance_from(&platform_root, &active_set, LockRole::Desktop)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))??;
     Ok(true)
 }
 
@@ -372,7 +381,12 @@ pub(crate) fn sync_bundled_skills_with_db(
         .map(|item| item.name.to_lowercase())
         .collect();
     let requested: Vec<String> = if !names.is_empty() {
-        names.to_vec()
+        let mut seen = std::collections::HashSet::new();
+        names
+            .iter()
+            .filter(|name| seen.insert(name.to_lowercase()))
+            .cloned()
+            .collect()
     } else if all_bundled {
         by_name.keys().cloned().collect()
     } else {
@@ -402,18 +416,6 @@ pub(crate) fn sync_bundled_skills_with_db(
     if !to_refresh.is_empty() {
         crate::skills_core::refresh_bundled_skills(db, &to_refresh).map_err(|e| e.to_string())?;
     }
-    if current.in_use_agents.iter().any(|a| a == "claude") {
-        if let Err(err) = sync_global_claude_md_from(platform_root) {
-            log::warn!("failed to sync global CLAUDE.md after bundled skills install: {err}");
-        }
-    }
-    if current.in_use_agents.iter().any(|a| a == "antigravity") {
-        if let Err(err) = crate::platform::agy_plugin::sync_agy_plugin(platform_root) {
-            log::warn!(
-                "failed to sync Antigravity platform plugin after bundled skills install: {err}"
-            );
-        }
-    }
     let doctor = crate::skills_core::doctor(db).map_err(|e| e.to_string())?;
     Ok((synced, doctor))
 }
@@ -425,11 +427,52 @@ pub async fn platform_install_bundled_skills(
     names: Vec<String>,
 ) -> Result<crate::skills_core::DoctorReport, String> {
     let platform_root = resolve_bundled_platform_root(&app)?;
-    super::run_db_task::<_, String, _>(&state, move |state| {
-        let (_, report) = sync_bundled_skills_with_db(&platform_root, &state.db, &names, true)?;
+    let platform_for_skills = platform_root.clone();
+    let report = super::run_db_task::<_, String, _>(&state, move |state| {
+        let (_, report) =
+            sync_bundled_skills_with_db(&platform_for_skills, &state.db, &names, true)?;
         Ok(report)
     })
-    .await
+    .await?;
+
+    let sync_claude = report.in_use_agents.iter().any(|a| a == "claude");
+    let sync_agy = report.in_use_agents.iter().any(|a| a == "antigravity");
+    if sync_claude || sync_agy {
+        let _ = tokio::task::spawn_blocking(move || {
+            let device_root = get_app_config_dir().join("platform/device");
+            let _lock = match ProcessLock::new(
+                device_root.join("locks/platform.lock"),
+                LockRole::Desktop,
+            )
+            .acquire()
+            {
+                Ok(lock) => lock,
+                Err(err) => {
+                    log::warn!(
+                        "failed to acquire platform lock for global governance sync after bundled skills install: {err:?}"
+                    );
+                    return;
+                }
+            };
+            if sync_claude {
+                if let Err(err) = sync_global_claude_md_from(&platform_root) {
+                    log::warn!(
+                        "failed to sync global CLAUDE.md after bundled skills install: {err}"
+                    );
+                }
+            }
+            if sync_agy {
+                if let Err(err) = crate::platform::agy_plugin::sync_agy_plugin(&platform_root) {
+                    log::warn!(
+                        "failed to sync Antigravity platform plugin after bundled skills install: {err}"
+                    );
+                }
+            }
+        })
+        .await;
+    }
+
+    Ok(report)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1026,7 +1069,7 @@ mod tests {
         assert!(!is_global_governance_synced(&platform, &agents));
 
         let active_set: std::collections::HashSet<String> = agents.iter().cloned().collect();
-        sync_global_governance_from(&platform, &active_set).unwrap();
+        sync_global_governance_from(&platform, &active_set, LockRole::Desktop).unwrap();
         assert!(home.join(".claude/CLAUDE.md").is_file());
         assert!(home
             .join(".gemini/config/plugins/cc-switch-platform/plugin.json")

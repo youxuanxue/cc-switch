@@ -4,8 +4,9 @@
 //! Writes are atomic (`0600`) and serialized under `locks/platform.lock`.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,11 +26,54 @@ fn registry_path(device_root: &Path) -> PathBuf {
     device_root.join(REGISTRY_FILE)
 }
 
-fn canonicalize_or_normalize(path: &Path) -> String {
-    fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
+pub(crate) fn canonicalize_or_normalize(path: &Path) -> String {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon.to_string_lossy().into_owned();
+    }
+
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(comp.as_os_str());
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized = path.to_path_buf();
+    }
+
+    let mut ancestor = normalized.as_path();
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(canon_ancestor) = fs::canonicalize(ancestor) {
+            let mut result = canon_ancestor;
+            for seg in tail.into_iter().rev() {
+                result.push(seg);
+            }
+            return result.to_string_lossy().into_owned();
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(parent), Some(name)) if parent != ancestor => {
+                tail.push(name.to_os_string());
+                ancestor = parent;
+            }
+            _ => break,
+        }
+    }
+
+    normalized.to_string_lossy().into_owned()
 }
 
 fn read_registry(device_root: &Path) -> Result<Vec<String>, String> {
@@ -172,12 +216,41 @@ mod tests {
         assert_eq!(registered, vec![alpha_canon.clone(), beta_canon.clone()]);
         assert_eq!(list_managed_projects(&device).unwrap(), registered);
 
-        // Delete beta on disk and ensure unregister still removes it.
+        // Delete beta on disk and ensure unregister still removes it even with a trailing slash.
         fs::remove_dir_all(&beta).unwrap();
-        let after =
-            unregister_managed_projects(&device, &[PathBuf::from(&beta_canon)], LockRole::Desktop)
-                .unwrap();
+        let beta_with_slash = format!("{beta_canon}/");
+        let after = unregister_managed_projects(
+            &device,
+            &[PathBuf::from(&beta_with_slash)],
+            LockRole::Desktop,
+        )
+        .unwrap();
         assert_eq!(after, vec![alpha_canon]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unregister_deleted_project_through_symlinked_ancestor_and_trailing_slash() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let real_parent = temp.path().join("real_parent");
+        let proj = real_parent.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        let link_parent = temp.path().join("link_parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+
+        let registered =
+            register_managed_projects(&device, std::slice::from_ref(&proj), LockRole::Cli).unwrap();
+        assert_eq!(registered.len(), 1);
+
+        // Delete the project directory, then remove via symlinked parent + trailing slash
+        fs::remove_dir_all(&proj).unwrap();
+        let via_symlink = format!("{}/", link_parent.join("proj").display());
+        let after =
+            unregister_managed_projects(&device, &[PathBuf::from(via_symlink)], LockRole::Cli)
+                .unwrap();
+        assert!(after.is_empty());
     }
 
     #[test]

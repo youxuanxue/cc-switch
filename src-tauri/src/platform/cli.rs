@@ -21,7 +21,7 @@ const USAGE: &str = "\
 Usage:
   cc-switch platform status [--json] [--platform-root <dir>]
   cc-switch platform sync-global [--json] [--platform-root <dir>]
-  cc-switch platform sync-skills [skill...] [--all] [--json] [--platform-root <dir>]
+  cc-switch platform sync-skills [<skill>... | --all] [--json] [--platform-root <dir>]
   cc-switch platform apply [<path>...] [--all] [--force] [--json] [--platform-root <dir>]
   cc-switch platform sync-all [--force] [--json] [--platform-root <dir>]
   cc-switch platform projects <list|add <path...>|remove <path...>> [--json]
@@ -373,7 +373,7 @@ fn run_sync_global(args: &[String], stdout: &mut impl Write, stderr: &mut impl W
         }
     };
     let active_set = active_agents_from_db();
-    if let Err(err) = sync_global_governance_from(&platform_root, &active_set) {
+    if let Err(err) = sync_global_governance_from(&platform_root, &active_set, LockRole::Cli) {
         let _ = writeln!(stderr, "{err}");
         return 1;
     }
@@ -404,6 +404,13 @@ fn run_sync_skills(args: &[String], stdout: &mut impl Write, stderr: &mut impl W
             return 2;
         }
     };
+    if flags.all && !flags.positionals.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "cannot combine --all with explicit skill name(s)\n{USAGE}"
+        );
+        return 2;
+    }
     let platform_root = match resolve_platform_root_cli(flags.platform_root.as_deref()) {
         Ok(p) => p,
         Err(err) => {
@@ -506,21 +513,13 @@ fn run_apply(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) 
     };
     let mut ordered = BTreeSet::new();
     for p in &flags.positionals {
-        let canon = std::fs::canonicalize(p)
-            .unwrap_or_else(|_| PathBuf::from(p))
-            .to_string_lossy()
-            .into_owned();
-        ordered.insert(canon);
+        ordered.insert(registry::canonicalize_or_normalize(Path::new(p)));
     }
     if flags.all {
         match registry::list_managed_projects(&device_root()) {
             Ok(list) => {
                 for p in list {
-                    let canon = std::fs::canonicalize(&p)
-                        .unwrap_or_else(|_| PathBuf::from(&p))
-                        .to_string_lossy()
-                        .into_owned();
-                    ordered.insert(canon);
+                    ordered.insert(registry::canonicalize_or_normalize(Path::new(&p)));
                 }
             }
             Err(err) => {
@@ -595,13 +594,14 @@ fn run_sync_all(args: &[String], stdout: &mut impl Write, stderr: &mut impl Writ
 
     let mut errors = Vec::new();
     let active_set = active_agents_from_db();
-    let global_synced = match sync_global_governance_from(&platform_root, &active_set) {
-        Ok(()) => true,
-        Err(err) => {
-            errors.push(format!("sync-global: {err}"));
-            false
-        }
-    };
+    let global_synced =
+        match sync_global_governance_from(&platform_root, &active_set, LockRole::Cli) {
+            Ok(()) => true,
+            Err(err) => {
+                errors.push(format!("sync-global: {err}"));
+                false
+            }
+        };
 
     let synced_skills = match Database::init() {
         Ok(db) => match sync_bundled_skills_with_db(&platform_root, &db, &[], false) {
@@ -1074,5 +1074,117 @@ mod tests {
 
         let resolved = resolve_platform_root_from_exe(&symlink_bin).unwrap();
         assert_eq!(resolved, fs::canonicalize(&platform_dir).unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sync_skills_cli_flags_dedup_isolation_and_projects_list_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+        let _env = EnvVars::new()
+            .set("HOME", &home)
+            .set("USERPROFILE", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+        let platform = bundled_platform_root();
+        let platform_str = platform.to_string_lossy().into_owned();
+
+        // Seed skills_core with claude + antigravity and an outdated xj-review
+        let db = Database::init().unwrap();
+        crate::skills_core::open(&db, &["claude".to_owned(), "antigravity".to_owned()], &[])
+            .unwrap();
+        let old_skill = temp.path().join("old-skills/xj-review");
+        fs::create_dir_all(&old_skill).unwrap();
+        fs::write(
+            old_skill.join("SKILL.md"),
+            "---\nname: xj-review\ndescription: old\n---\n# old\n",
+        )
+        .unwrap();
+        crate::skills_core::import_paths(&db, &[old_skill]).unwrap();
+        drop(db);
+
+        // Combining --all with explicit skill names must exit 2
+        let (code, _, err) = run_platform(&[
+            "platform",
+            "sync-skills",
+            "xj-review",
+            "--all",
+            "--platform-root",
+            &platform_str,
+        ]);
+        assert_eq!(code, 2);
+        assert!(err.contains("cannot combine --all with explicit skill name(s)"));
+
+        // Default `sync-skills` refreshes only installed skills and does NOT write global governance
+        let (code, out, err) = run_platform(&[
+            "platform",
+            "sync-skills",
+            "--json",
+            "--platform-root",
+            &platform_str,
+        ]);
+        assert_eq!(code, 0, "stderr={err}");
+        let refreshed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(refreshed["skills"], serde_json::json!(["xj-review"]));
+        assert!(!home.join(".claude/CLAUDE.md").exists());
+        assert!(!home
+            .join(".gemini/config/plugins/cc-switch-platform")
+            .exists());
+        assert!(!home.join(".gemini/config/skills/spec-pack").exists());
+
+        // Duplicate positional skill names are deduplicated cleanly
+        let (code, out, err) = run_platform(&[
+            "platform",
+            "sync-skills",
+            "xj-review",
+            "xj-review",
+            "--json",
+            "--platform-root",
+            &platform_str,
+        ]);
+        assert_eq!(code, 0, "stderr={err}");
+        let deduped: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(deduped["skills"], serde_json::json!(["xj-review"]));
+
+        // `--all` installs all bundled skills
+        let (code, out, err) = run_platform(&[
+            "platform",
+            "sync-skills",
+            "--all",
+            "--json",
+            "--platform-root",
+            &platform_str,
+        ]);
+        assert_eq!(code, 0, "stderr={err}");
+        let all_report: Value = serde_json::from_str(&out).unwrap();
+        let all_skills = all_report["skills"].as_array().unwrap();
+        assert!(all_skills.len() >= 2);
+        assert!(home
+            .join(".gemini/config/skills/spec-pack/SKILL.md")
+            .is_file());
+
+        // `projects add` rejects non-git directories and `projects list --json` lists registered repos
+        let not_git = temp.path().join("not-a-git-repo");
+        fs::create_dir_all(&not_git).unwrap();
+        let (code, _, _) =
+            run_platform(&["platform", "projects", "add", &not_git.to_string_lossy()]);
+        assert_eq!(code, 1);
+
+        let git_repo = temp.path().join("git-repo");
+        fs::create_dir_all(git_repo.join(".git")).unwrap();
+        let (code, _, err) =
+            run_platform(&["platform", "projects", "add", &git_repo.to_string_lossy()]);
+        assert_eq!(code, 0, "stderr={err}");
+
+        let (code, out, err) = run_platform(&["platform", "projects", "list", "--json"]);
+        assert_eq!(code, 0, "stderr={err}");
+        let listed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            listed["projects"],
+            serde_json::json!([fs::canonicalize(&git_repo)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()])
+        );
     }
 }
