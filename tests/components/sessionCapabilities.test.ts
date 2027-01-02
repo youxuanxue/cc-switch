@@ -265,4 +265,59 @@ describe("inactive session cleanup", () => {
       expect(skippedLive).toBe(1);
     },
   );
+
+  it.each(["stale", "inactive"] as const)(
+    "includes archived WorkBuddy and idle CodeBuddy sessions in %s cleanup while skipping unarchived WorkBuddy and live ones",
+    (mode) => {
+      const wbArchived = session({
+        providerId: "workbuddy",
+        sessionId: "wb-arch",
+        sourcePath: "/Users/me/.workbuddy/projects/p/wb-arch.jsonl",
+        lastActiveAt: NOW - 40 * MS_PER_DAY,
+        archived: true,
+      });
+      const wbUnarchived = session({
+        providerId: "workbuddy",
+        sessionId: "wb-open",
+        sourcePath: "/Users/me/.workbuddy/projects/p/wb-open.jsonl",
+        lastActiveAt: NOW - 40 * MS_PER_DAY,
+        archived: false,
+      });
+      const cbIdle = session({
+        providerId: "codebuddy",
+        sessionId: "cb-idle",
+        sourcePath: "/Users/me/.codebuddy/projects/p/cb-idle.jsonl",
+        lastActiveAt: NOW - 40 * MS_PER_DAY,
+      });
+      const cbLive = session({
+        providerId: "codebuddy",
+        sessionId: "cb-live",
+        sourcePath: "/Users/me/.codebuddy/projects/p/cb-live.jsonl",
+        lastActiveAt: NOW - 40 * MS_PER_DAY,
+      });
+
+      const { candidates, skippedNotDeletable } = summarizeCleanupCandidates(
+        [wbArchived, wbUnarchived, cbIdle, cbLive],
+        mode,
+        30,
+        NOW,
+      );
+      expect(candidates.map((item) => item.sessionId)).toEqual([
+        "wb-arch",
+        "cb-idle",
+        "cb-live",
+      ]);
+      expect(skippedNotDeletable).toBe(1);
+
+      const { targets, skippedLive } = excludeLiveSessions(
+        candidates,
+        new Set([getSessionLiveKey(cbLive)]),
+      );
+      expect(targets.map((item) => item.sessionId)).toEqual([
+        "wb-arch",
+        "cb-idle",
+      ]);
+      expect(skippedLive).toBe(1);
+    },
+  );
 });

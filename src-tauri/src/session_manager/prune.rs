@@ -5,7 +5,7 @@ use crate::config::get_home_dir;
 
 use super::codeg;
 use super::providers::utils::remove_empty_dir;
-use super::providers::{claude, codex, cursor, gemini, grokbuild};
+use super::providers::{claude, codebuddy, codex, cursor, gemini, grokbuild, workbuddy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorDesktopWorkspacePruneResult {
@@ -21,6 +21,8 @@ pub fn prune_session_storage() -> Result<u32, String> {
     removed += codex::prune_empty_date_dirs()?;
     removed += gemini::prune_empty_partitions()?;
     removed += grokbuild::prune_empty_partitions()?;
+    removed += codebuddy::prune_empty_partitions()?;
+    removed += workbuddy::prune_empty_partitions()?;
     Ok(removed)
 }
 

@@ -1880,6 +1880,67 @@ pub(crate) struct AgyDeleteContext {
     pub(crate) daemons: DesktopDaemonCache,
 }
 
+/// Collect canonical workspace directories referenced by any unarchived, open, or running
+/// Antigravity Desktop conversation directly from `conversation_summaries.db` (without skipping
+/// zero-step, binary-only, or multi-URI conversations). Fails closed (`Err`) when the database
+/// exists but cannot be read.
+pub(crate) fn collect_protected_desktop_worktree_dirs(
+    app_dir: &Path,
+    daemons: &mut DesktopDaemonCache,
+) -> Result<HashSet<PathBuf>, String> {
+    let db_path = app_dir.join("conversation_summaries.db");
+    if !db_path.exists() {
+        return Ok(HashSet::new());
+    }
+    let Some(conn) = open_db(&db_path) else {
+        return Err(format!(
+            "Failed to read Antigravity conversation summaries database: {}",
+            db_path.display()
+        ));
+    };
+    let mut stmt = conn
+        .prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")
+        .map_err(|e| format!("Failed to query Antigravity conversation summaries: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })
+        .map_err(|e| format!("Failed to read Antigravity conversation summaries: {e}"))?;
+
+    let daemon_protected = match daemons.get_or_discover(app_dir)? {
+        Some(daemon) => daemon.list_protected_conversation_ids()?,
+        None => HashSet::new(),
+    };
+
+    let mut protected_dirs = HashSet::new();
+    for row in rows {
+        let (id, uris) =
+            row.map_err(|e| format!("Failed to decode Antigravity summary row: {e}"))?;
+        if !valid_session_id(&id) {
+            continue;
+        }
+        let is_protected = !is_desktop_session_archived(app_dir, &id)
+            || is_presence_locked(app_dir, &id)?
+            || daemon_protected.contains(&id);
+        if !is_protected {
+            continue;
+        }
+        if let Ok(list) = serde_json::from_str::<Vec<String>>(&uris) {
+            for uri in list {
+                if let Ok(parsed) = url::Url::parse(&uri) {
+                    if let Ok(path) = parsed.to_file_path() {
+                        protected_dirs.insert(path.canonicalize().unwrap_or(path));
+                    }
+                }
+            }
+        }
+    }
+    Ok(protected_dirs)
+}
+
 /// Delete a CLI conversation the way agy's picker (`/resume`, F4) does, or delete an
 /// Antigravity Desktop conversation via its running local `ConversationService`.
 ///

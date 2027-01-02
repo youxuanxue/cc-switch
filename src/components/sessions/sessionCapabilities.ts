@@ -51,10 +51,24 @@ export function nativeSessionDeleteHint(session: SessionMeta) {
       return "dsh.deleteSessionHint";
     case "copilot":
       return "sessionManager.copilotDeleteHint";
-    case "workbuddy":
-      return "workbuddy.deleteSessionHint";
-    case "codebuddy":
-      return "sessionManager.codebuddyDeleteHint";
+    case "workbuddy": {
+      const normalized = session.sourcePath?.replace(/\\/g, "/");
+      const match = normalized?.match(/\/projects\/[^/]+\/([^/]+)\.jsonl$/);
+      if (!match || match[1] !== session.sessionId) {
+        return "workbuddy.deleteSessionHint";
+      }
+      if (session.archived !== true) {
+        return "sessionManager.workbuddyUnarchivedDeleteHint";
+      }
+      return undefined;
+    }
+    case "codebuddy": {
+      const normalized = session.sourcePath?.replace(/\\/g, "/");
+      if (!normalized || !/\/projects\/[^/]+\/[^/]+\.jsonl$/.test(normalized)) {
+        return "sessionManager.codebuddyDeleteHint";
+      }
+      return undefined;
+    }
     case "zcode":
       return "sessionManager.zcodeDeleteHint";
     case "qoder":

@@ -5,14 +5,121 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::session_manager::codeg::{self, CodegSidebarSnapshot};
+use crate::session_manager::resume::LiveProcessView;
+use crate::session_manager::{SessionMeta, SessionProtectionContext};
 mod cleanup;
-use crate::session_manager::SessionMeta;
 #[cfg(test)]
 use cleanup::remove_stale_registered_wts_worktrees_in;
+#[cfg(test)]
+use cleanup::remove_stale_registered_wts_worktrees_with_roots;
 use cleanup::{assess_registered_wts_worktree, ActivePaths};
 pub use cleanup::{remove_stale_registered_wts_worktrees, CleanupTarget};
 
 const WORKTREE_MARKERS: [&str; 3] = ["-wt-", "-main-", "-task-"];
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct ManagedWorktreeRoots {
+    pub antigravity_roots: Vec<PathBuf>,
+    pub workbuddy_roots: Vec<PathBuf>,
+    pub codebuddy_roots: Vec<PathBuf>,
+    pub workbuddy_data_dirs: Vec<PathBuf>,
+}
+
+impl ManagedWorktreeRoots {
+    pub(super) fn default_from_env() -> Self {
+        let home = crate::config::get_home_dir();
+        let mut roots = Self::from_home(&home);
+        if let Some(override_root) = crate::agy_config::override_root_dir() {
+            let candidate = override_root.join("antigravity").join("worktrees");
+            if !roots.antigravity_roots.contains(&candidate) {
+                roots.antigravity_roots.push(candidate);
+            }
+        }
+        let cb_override = crate::codebuddy_config::data_dir().join("worktrees");
+        if !roots.codebuddy_roots.contains(&cb_override) {
+            roots.codebuddy_roots.push(cb_override);
+        }
+        for dir in crate::workbuddy_config::all_existing_data_dirs() {
+            if !roots.workbuddy_data_dirs.contains(&dir) {
+                roots.workbuddy_data_dirs.push(dir);
+            }
+        }
+        roots
+    }
+
+    pub(super) fn from_home(home: &Path) -> Self {
+        Self {
+            antigravity_roots: vec![home.join(".gemini").join("antigravity").join("worktrees")],
+            workbuddy_roots: vec![
+                home.join("WorkBuddy").join("Worktrees"),
+                home.join("WorkBuddy AI").join("Worktrees"),
+            ],
+            codebuddy_roots: vec![home.join(".codebuddy").join("worktrees")],
+            workbuddy_data_dirs: vec![home.join(".workbuddy"), home.join(".workbuddy-ai")],
+        }
+    }
+}
+
+pub(super) fn antigravity_app_dir_for_worktree(
+    worktree: &Path,
+    roots: &ManagedWorktreeRoots,
+) -> Option<PathBuf> {
+    let worktree = canonical_path(worktree);
+    for root in &roots.antigravity_roots {
+        if is_exact_normal_depth(&worktree, root, 2) {
+            return root.parent().map(canonical_path);
+        }
+    }
+    None
+}
+
+pub(super) fn is_workbuddy_worktree(worktree: &Path, roots: &ManagedWorktreeRoots) -> bool {
+    let worktree = canonical_path(worktree);
+    roots
+        .workbuddy_roots
+        .iter()
+        .any(|root| is_exact_normal_depth(&worktree, root, 2))
+}
+
+fn is_exact_normal_depth(path: &Path, root: &Path, depth: usize) -> bool {
+    let root = canonical_path(root);
+    let Ok(rel) = path.strip_prefix(&root) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for component in rel.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return false;
+        }
+        count += 1;
+    }
+    count == depth
+}
+
+pub(super) fn is_managed_worktree(
+    main_repo: &Path,
+    worktree: &Path,
+    roots: &ManagedWorktreeRoots,
+) -> bool {
+    let main_repo = canonical_path(main_repo);
+    let worktree = canonical_path(worktree);
+    if sibling_wts_slug(&main_repo, &worktree).is_some() {
+        return true;
+    }
+    if is_exact_normal_depth(
+        &worktree,
+        &main_repo.join(".codebuddy").join("worktrees"),
+        1,
+    ) {
+        return true;
+    }
+    roots
+        .antigravity_roots
+        .iter()
+        .chain(&roots.workbuddy_roots)
+        .chain(&roots.codebuddy_roots)
+        .any(|root| is_exact_normal_depth(&worktree, root, 2))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -284,7 +391,23 @@ pub fn classify_stale_registered_wts_worktrees_with_sidebar(
     sessions: &[SessionMeta],
     sidebar: &CodegSidebarSnapshot,
 ) -> Result<ClassifyStaleRegisteredWtsResult, String> {
+    classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+        codes_dir,
+        sessions,
+        sidebar,
+        &ManagedWorktreeRoots::default_from_env(),
+    )
+}
+
+pub(super) fn classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+    codes_dir: &Path,
+    sessions: &[SessionMeta],
+    sidebar: &CodegSidebarSnapshot,
+    roots: &ManagedWorktreeRoots,
+) -> Result<ClassifyStaleRegisteredWtsResult, String> {
     let active = ActivePaths::scan();
+    let mut protection = SessionProtectionContext::new(&LiveProcessView);
+    let mut native_guard = cleanup::NativeWorktreeProtectionCache::default();
     let mut result = ClassifyStaleRegisteredWtsResult {
         removable: Vec::new(),
         skipped: Vec::new(),
@@ -297,8 +420,16 @@ pub fn classify_stale_registered_wts_worktrees_with_sidebar(
             if canonical_path(&worktree) == canonical_path(&repo_path) {
                 continue;
             }
-            let Some(assessment) =
-                assess_registered_wts_worktree(&repo_path, &worktree, sessions, sidebar, &active)?
+            let Some(assessment) = assess_registered_wts_worktree(
+                &repo_path,
+                &worktree,
+                sessions,
+                sidebar,
+                &active,
+                roots,
+                &mut protection,
+                &mut native_guard,
+            )?
             else {
                 continue;
             };
@@ -345,7 +476,7 @@ mod tests {
     use crate::session_manager::codeg::CodegSidebarSnapshot;
     use crate::session_manager::SessionMeta;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use tempfile::tempdir;
 
     #[test]
@@ -945,5 +1076,272 @@ mod tests {
         );
         assert!(result.failed.is_empty());
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn classify_and_remove_support_antigravity_workbuddy_and_codebuddy_worktrees() {
+        if !git_available() {
+            return;
+        }
+
+        let home = tempdir().expect("home");
+        let codes = home.path().join("Codes");
+        let repo = codes.join("cc-switch");
+        seed_main_repo(&repo);
+
+        let agy_wt = home
+            .path()
+            .join(".gemini/antigravity/worktrees/cc-switch/agy-task");
+        let wb_wt = home.path().join("WorkBuddy/Worktrees/cc-switch/wb-task");
+        let wb_ai_wt = home
+            .path()
+            .join("WorkBuddy AI/Worktrees/cc-switch/wb-ai-unarchived");
+        let cb_wt = repo.join(".codebuddy/worktrees/cb-task");
+        let foreign_wt = home.path().join("other-worktrees/cc-switch/foreign");
+
+        for wt in [&agy_wt, &wb_wt, &wb_ai_wt, &cb_wt, &foreign_wt] {
+            fs::create_dir_all(wt.parent().unwrap()).expect("parent");
+        }
+
+        let add_wt = |wt: &Path, branch: &str| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["worktree", "add", wt.to_str().unwrap(), "-b", branch])
+                .status()
+                .expect("git worktree add");
+            assert!(status.success(), "git worktree add failed for {branch}");
+        };
+        add_wt(&agy_wt, "feat/agy-task");
+        add_wt(&wb_wt, "feat/wb-task");
+        add_wt(&wb_ai_wt, "feat/wb-ai-unarchived");
+        add_wt(&cb_wt, "feat/cb-task");
+        add_wt(&foreign_wt, "feat/foreign");
+
+        // Create an unarchived WorkBuddy session inside wb_ai_wt to verify active protection.
+        let wb_data = home.path().join(".workbuddy-ai");
+        let wb_proj = wb_data.join("projects/cc-switch");
+        fs::create_dir_all(&wb_proj).unwrap();
+        let wb_source = wb_proj.join("wb-live-1.jsonl");
+        fs::write(&wb_source, "{}\n").unwrap();
+        let conn = rusqlite::Connection::open(wb_data.join("workbuddy.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, user_id TEXT NOT NULL, status TEXT NOT NULL, deleted_at INTEGER);
+             INSERT INTO sessions VALUES ('wb-live-1', '/tmp', 'u1', 'active', NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let sessions = vec![SessionMeta {
+            provider_id: "workbuddy".into(),
+            session_id: "wb-live-1".into(),
+            title: None,
+            summary: None,
+            project_dir: Some(wb_ai_wt.to_string_lossy().replace('\\', "/")),
+            created_at: None,
+            last_active_at: None,
+            source_path: Some(wb_source.to_string_lossy().into_owned()),
+            resume_command: None,
+            archived: Some(false),
+        }];
+
+        let roots = super::ManagedWorktreeRoots::from_home(home.path());
+        let plan = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+            &codes,
+            &sessions,
+            &CodegSidebarSnapshot::default(),
+            &roots,
+        )
+        .expect("classify");
+
+        let removable_paths: Vec<PathBuf> = plan
+            .removable
+            .iter()
+            .map(|item| PathBuf::from(&item.path))
+            .collect();
+        let mut expected_removable = vec![
+            agy_wt.canonicalize().unwrap(),
+            wb_wt.canonicalize().unwrap(),
+            cb_wt.canonicalize().unwrap(),
+        ];
+        expected_removable.sort();
+        assert_eq!(removable_paths, expected_removable);
+
+        // wb_ai_wt must be skipped as active due to the unarchived WorkBuddy session;
+        // foreign_wt must be completely ignored.
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(
+            PathBuf::from(&plan.skipped[0].path),
+            wb_ai_wt.canonicalize().unwrap()
+        );
+        assert_eq!(plan.skipped[0].skip_reason.as_deref(), Some("active"));
+
+        let targets: Vec<super::CleanupTarget> = plan
+            .removable
+            .into_iter()
+            .map(|item| super::CleanupTarget {
+                path: item.path,
+                repo_path: item.repo_path,
+                head: item.head,
+                branch: item.branch.unwrap(),
+            })
+            .collect();
+        let removed = super::remove_stale_registered_wts_worktrees_with_roots(
+            &codes,
+            &targets,
+            &sessions,
+            true,
+            &roots,
+            |_| {},
+        );
+        assert!(removed.failed.is_empty(), "{:?}", removed.failed);
+        assert_eq!(removed.removed, 3);
+        assert_eq!(removed.branches_removed, 3);
+        assert!(!agy_wt.exists());
+        assert!(!wb_wt.exists());
+        assert!(!cb_wt.exists());
+        assert!(wb_ai_wt.exists());
+        assert!(foreign_wt.exists());
+    }
+
+    #[test]
+    fn native_db_guards_protect_unarchived_antigravity_and_workbuddy_worktrees_even_without_scanned_sessions(
+    ) {
+        if !git_available() {
+            return;
+        }
+
+        let home = tempdir().expect("home");
+        let codes = home.path().join("Codes");
+        let repo = codes.join("cc-switch");
+        seed_main_repo(&repo);
+
+        let agy_dir = home.path().join(".gemini/antigravity");
+        let agy_wt = agy_dir.join("worktrees/cc-switch/agy-zero-step");
+        let wb_wt = home
+            .path()
+            .join("WorkBuddy/Worktrees/cc-switch/wb-promptless");
+        let wb_sentinel_wt = home
+            .path()
+            .join("WorkBuddy/Worktrees/cc-switch/wb-sentinel");
+        for wt in [&agy_wt, &wb_wt, &wb_sentinel_wt] {
+            fs::create_dir_all(wt.parent().unwrap()).unwrap();
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "worktree",
+                    "add",
+                    wt.to_str().unwrap(),
+                    "-b",
+                    wt.file_name().unwrap().to_str().unwrap(),
+                ])
+                .status()
+                .expect("git worktree add");
+            assert!(status.success());
+        }
+
+        // Antigravity: zero-step conversation in conversation_summaries.db with NO archived:true
+        // annotation and NO SessionMeta passed in `sessions`.
+        let agy_wt_canon = agy_wt.canonicalize().unwrap();
+        let agy_uri = url::Url::from_file_path(&agy_wt_canon).unwrap().to_string();
+        let agy_conn =
+            rusqlite::Connection::open(agy_dir.join("conversation_summaries.db")).unwrap();
+        agy_conn
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    workspace_uris TEXT,
+                    preview TEXT,
+                    last_modified_time TEXT,
+                    step_count INTEGER,
+                    nesting_depth INTEGER,
+                    agent_name TEXT
+                );",
+            )
+            .unwrap();
+        agy_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES ('agy-zero-1', '', ?1, '', '', 0, 0, '')",
+                [serde_json::json!([agy_uri]).to_string()],
+            )
+            .unwrap();
+        drop(agy_conn);
+
+        // WorkBuddy: promptless active row + completed row with deleted_at = -1 sentinel.
+        let wb_dir = home.path().join(".workbuddy");
+        fs::create_dir_all(&wb_dir).unwrap();
+        let wb_conn = rusqlite::Connection::open(wb_dir.join("workbuddy.db")).unwrap();
+        wb_conn
+            .execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, user_id TEXT NOT NULL, status TEXT NOT NULL, deleted_at INTEGER);",
+            )
+            .unwrap();
+        wb_conn
+            .execute(
+                "INSERT INTO sessions VALUES ('wb-new', ?1, 'u1', 'active', NULL)",
+                [wb_wt.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        wb_conn
+            .execute(
+                "INSERT INTO sessions VALUES ('wb-sent', ?1, 'u1', 'completed', -1)",
+                [wb_sentinel_wt.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        drop(wb_conn);
+
+        let roots = super::ManagedWorktreeRoots::from_home(home.path());
+        let plan = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+            &codes,
+            &[],
+            &CodegSidebarSnapshot::default(),
+            &roots,
+        )
+        .expect("classify");
+        assert!(plan.removable.is_empty(), "{:?}", plan.removable);
+        assert_eq!(plan.skipped.len(), 3);
+        assert!(plan
+            .skipped
+            .iter()
+            .all(|item| item.skip_reason.as_deref() == Some("active")));
+
+        // Archiving the Antigravity conversation releases its worktree.
+        fs::create_dir_all(agy_dir.join("annotations")).unwrap();
+        fs::write(
+            agy_dir.join("annotations/agy-zero-1.pbtxt"),
+            "title:\"Done\"  archived:true",
+        )
+        .unwrap();
+        let after_archive = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+            &codes,
+            &[],
+            &CodegSidebarSnapshot::default(),
+            &roots,
+        )
+        .expect("classify after archive");
+        assert_eq!(after_archive.removable.len(), 1);
+        assert_eq!(
+            PathBuf::from(&after_archive.removable[0].path),
+            agy_wt_canon
+        );
+
+        // Corrupt/unreadable workbuddy.db fails closed and keeps WorkBuddy worktrees protected.
+        fs::write(wb_dir.join("workbuddy.db"), b"not-a-sqlite-db").unwrap();
+        let corrupt = super::classify_stale_registered_wts_worktrees_with_sidebar_and_roots(
+            &codes,
+            &[],
+            &CodegSidebarSnapshot::default(),
+            &roots,
+        )
+        .expect("classify corrupt");
+        assert_eq!(corrupt.removable.len(), 1);
+        assert_eq!(PathBuf::from(&corrupt.removable[0].path), agy_wt_canon);
+        assert_eq!(corrupt.skipped.len(), 2);
+        assert!(corrupt
+            .skipped
+            .iter()
+            .all(|item| item.skip_reason.as_deref() == Some("active")));
     }
 }

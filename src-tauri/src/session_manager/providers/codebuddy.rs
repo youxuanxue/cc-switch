@@ -39,6 +39,97 @@ pub fn scan_sessions() -> Vec<SessionMeta> {
     scan(&projects_dir())
 }
 
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
+    if !valid_session_id(session_id) {
+        return Err("Invalid CodeBuddy session ID".into());
+    }
+    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        return Err(format!(
+            "Unexpected CodeBuddy session source: {}",
+            path.display()
+        ));
+    }
+    let project_dir = path
+        .parent()
+        .filter(|dir| dir.parent() == Some(root))
+        .ok_or_else(|| format!("Unexpected CodeBuddy session source: {}", path.display()))?;
+
+    let meta = parse_session(path).ok_or_else(|| {
+        format!(
+            "Failed to parse CodeBuddy session metadata: {}",
+            path.display()
+        )
+    })?;
+    if meta.session_id != session_id {
+        return Err(format!(
+            "CodeBuddy session ID mismatch: expected {session_id}, found {}",
+            meta.session_id
+        ));
+    }
+
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        for sidecar in [
+            project_dir.join(stem),
+            project_dir.join(format!("{stem}.acp-session.json")),
+            project_dir.join(format!("{stem}.file-rollback.ndjson")),
+        ] {
+            remove_path_no_follow(&sidecar).map_err(|e| {
+                format!(
+                    "Failed to delete CodeBuddy session sidecar {}: {e}",
+                    sidecar.display()
+                )
+            })?;
+        }
+    }
+
+    if root.file_name().and_then(|n| n.to_str()) == Some("projects") {
+        if let Some(data_dir) = root.parent() {
+            for sidecar in [
+                data_dir.join("tasks").join(session_id),
+                data_dir.join("file-history").join(session_id),
+            ] {
+                remove_path_no_follow(&sidecar).map_err(|e| {
+                    format!(
+                        "Failed to delete CodeBuddy session sidecar {}: {e}",
+                        sidecar.display()
+                    )
+                })?;
+            }
+        }
+    }
+
+    fs::remove_file(path).map_err(|e| {
+        format!(
+            "Failed to delete CodeBuddy session file {}: {e}",
+            path.display()
+        )
+    })?;
+
+    let _ = fs::remove_dir(project_dir);
+    Ok(true)
+}
+
+pub fn prune_empty_partitions() -> Result<u32, String> {
+    super::utils::remove_empty_dirs_under(&projects_dir(), "CodeBuddy session partition")
+}
+
 /// Top-level `*.jsonl` transcripts of every project directory. Same-named
 /// sub-directories only hold sidecar files (`tool-results`).
 pub(crate) fn session_files(projects: &Path) -> Vec<PathBuf> {
@@ -449,5 +540,49 @@ mod tests {
         assert!(!cmd.contains("from-env"), "{cmd}");
 
         crate::settings::update_settings(prev).unwrap();
+    }
+
+    #[test]
+    fn codebuddy_delete_session_removes_transcript_sidecars_and_empty_project_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_session(dir.path());
+        let projects = dir.path().join("projects");
+        let project = path.parent().unwrap();
+        fs::write(project.join("0f3c-41aa.acp-session.json"), "{}").unwrap();
+        fs::write(project.join("0f3c-41aa.file-rollback.ndjson"), "{}\n").unwrap();
+        fs::create_dir_all(dir.path().join("tasks/0f3c-41aa")).unwrap();
+        fs::write(dir.path().join("tasks/0f3c-41aa/1.json"), "{}").unwrap();
+        fs::create_dir_all(dir.path().join("file-history/0f3c-41aa")).unwrap();
+
+        let mismatch = delete_session(&projects, &path, "wrong-id").unwrap_err();
+        assert!(mismatch.contains("mismatch"), "{mismatch}");
+        assert!(path.is_file());
+
+        assert!(delete_session(&projects, &path, "0f3c-41aa").unwrap());
+        assert!(!path.exists());
+        assert!(!project.join("0f3c-41aa").exists());
+        assert!(!project.join("0f3c-41aa.acp-session.json").exists());
+        assert!(!project.join("0f3c-41aa.file-rollback.ndjson").exists());
+        assert!(!dir.path().join("tasks/0f3c-41aa").exists());
+        assert!(!dir.path().join("file-history/0f3c-41aa").exists());
+        assert!(!project.exists());
+    }
+
+    #[test]
+    fn codebuddy_prune_empty_partitions_removes_only_empty_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let empty = projects.join("empty-proj");
+        let non_empty = projects.join("active-proj");
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(&non_empty).unwrap();
+        fs::write(non_empty.join("keep.jsonl"), "{}\n").unwrap();
+
+        let removed =
+            super::super::utils::remove_empty_dirs_under(&projects, "CodeBuddy session partition")
+                .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!empty.exists());
+        assert!(non_empty.exists());
     }
 }

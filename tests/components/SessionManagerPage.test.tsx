@@ -1028,6 +1028,50 @@ describe("SessionManagerPage", () => {
     }
   });
 
+  it("shows archive filter and protects unarchived sessions for WorkBuddy", async () => {
+    const scrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView ??= vi.fn();
+    const wbArchived = {
+      providerId: "workbuddy",
+      sessionId: "wb-arch",
+      title: "WorkBuddy archived",
+      projectDir: "/mock/codex",
+      sourcePath: "/mock/.workbuddy/projects/mock-codex/wb-arch.jsonl",
+      archived: true,
+    };
+    const wbUnarchived = {
+      providerId: "workbuddy",
+      sessionId: "wb-open",
+      title: "WorkBuddy unarchived",
+      projectDir: "/mock/codex",
+      sourcePath: "/mock/.workbuddy/projects/mock-codex/wb-open.jsonl",
+      archived: false,
+    };
+    setSessionFixtures([wbArchived, wbUnarchived], {});
+    try {
+      renderPage("workbuddy");
+      await screen.findByText("WorkBuddy archived");
+      expect(screen.getByText("WorkBuddy unarchived")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "选择多个" }));
+      fireEvent.click(screen.getByRole("button", { name: "全选匹配结果" }));
+      expect(screen.getByText("已选 1 个会话")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "退出选择" }));
+
+      const filterTrigger = screen.getByRole("combobox", { name: "归档状态" });
+      await userEvent.click(filterTrigger);
+      await userEvent.click(
+        await screen.findByRole("option", { name: "已归档" }),
+      );
+      expect(screen.getByText("WorkBuddy archived")).toBeInTheDocument();
+      expect(
+        screen.queryByText("WorkBuddy unarchived"),
+      ).not.toBeInTheDocument();
+    } finally {
+      Element.prototype.scrollIntoView = scrollIntoView;
+    }
+  });
+
   it("reports Cursor index refresh failures and allows retry without false success", async () => {
     const { client } = renderPage("cursor");
     await waitFor(() =>

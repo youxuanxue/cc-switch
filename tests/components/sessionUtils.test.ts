@@ -278,23 +278,83 @@ describe("session utils", () => {
     ).toBe(true);
   });
 
+  it("lets CodeBuddy CLI and archived WorkBuddy sessions be deleted while protecting unarchived WorkBuddy and invalid paths", () => {
+    const wbArchived: SessionMeta = {
+      providerId: "workbuddy",
+      sessionId: "wb-1",
+      sourcePath: "/home/u/.workbuddy/projects/proj/wb-1.jsonl",
+      archived: true,
+    };
+    const wbAiArchived: SessionMeta = {
+      providerId: "workbuddy",
+      sessionId: "wb-2",
+      sourcePath: "C:\\Users\\u\\.workbuddy-ai\\projects\\proj\\wb-2.jsonl",
+      archived: true,
+    };
+    const wbUnarchived: SessionMeta = {
+      providerId: "workbuddy",
+      sessionId: "wb-3",
+      sourcePath: "/home/u/.workbuddy/projects/proj/wb-3.jsonl",
+      archived: false,
+    };
+    const wbBadPath: SessionMeta = {
+      providerId: "workbuddy",
+      sessionId: "wb-4",
+      sourcePath: "/tmp/wb-4.jsonl",
+      archived: true,
+    };
+    const cbValid: SessionMeta = {
+      providerId: "codebuddy",
+      sessionId: "cb-1",
+      sourcePath: "/home/u/.codebuddy/projects/proj/cb-1.jsonl",
+    };
+    const cbInvalid: SessionMeta = {
+      providerId: "codebuddy",
+      sessionId: "cb-2",
+      sourcePath: "/tmp/cb-2.txt",
+    };
+
+    for (const s of [wbArchived, wbAiArchived, cbValid]) {
+      expect(isSessionDeletable(s)).toBe(true);
+      expect(isSessionBulkDeletable(s)).toBe(true);
+      expect(nativeSessionDeleteHint(s)).toBeUndefined();
+    }
+    expect(isSessionDeletable(wbUnarchived)).toBe(false);
+    expect(nativeSessionDeleteHint(wbUnarchived)).toBe(
+      "sessionManager.workbuddyUnarchivedDeleteHint",
+    );
+    expect(isSessionDeletable(wbBadPath)).toBe(false);
+    expect(nativeSessionDeleteHint(wbBadPath)).toBe(
+      "workbuddy.deleteSessionHint",
+    );
+    expect(isSessionDeletable(cbInvalid)).toBe(false);
+    expect(nativeSessionDeleteHint(cbInvalid)).toBe(
+      "sessionManager.codebuddyDeleteHint",
+    );
+
+    expect(
+      resolveWtsProjectIdentity(
+        "/Users/me/Codes/cc-switch/.codebuddy/worktrees/feat-a",
+      ),
+    ).toEqual({
+      key: "/Users/me/Codes/cc-switch",
+      canonicalDir: "/Users/me/Codes/cc-switch",
+      label: "cc-switch",
+      worktreeSlug: "feat-a",
+    });
+  });
+
   it.each(["stale", "inactive"] as const)(
-    "excludes native-only sessions while including Antigravity CLI and Desktop in %s cleanup",
+    "excludes native-only sessions while including Antigravity, CodeBuddy, and archived WorkBuddy in %s cleanup",
     (mode) => {
-      const native = [
-        "copilot",
-        "workbuddy",
-        "codebuddy",
-        "zcode",
-        "qoder",
-        "mcode",
-        "dsh",
-      ].map((providerId) => ({
-        providerId,
-        sessionId: "s",
-        sourcePath: "/tmp/session",
-        lastActiveAt: 1,
-      }));
+      const native = ["copilot", "zcode", "qoder", "mcode", "dsh"].map(
+        (providerId) => ({
+          providerId,
+          sessionId: "s",
+          sourcePath: "/tmp/session",
+          lastActiveAt: 1,
+        }),
+      );
       for (const session of native) {
         expect(isSessionDeletable(session)).toBe(false);
         expect(nativeSessionDeleteHint(session)).toMatch(/delete/i);
@@ -330,6 +390,26 @@ describe("session utils", () => {
         lastActiveAt: 1,
         archived: true,
       };
+      const wbArchived = {
+        providerId: "workbuddy",
+        sessionId: "wb-a",
+        sourcePath: "/home/u/.workbuddy/projects/p/wb-a.jsonl",
+        lastActiveAt: 1,
+        archived: true,
+      };
+      const wbUnarchived = {
+        providerId: "workbuddy",
+        sessionId: "wb-u",
+        sourcePath: "/home/u/.workbuddy/projects/p/wb-u.jsonl",
+        lastActiveAt: 1,
+        archived: false,
+      };
+      const cbIdle = {
+        providerId: "codebuddy",
+        sessionId: "cb-1",
+        sourcePath: "/home/u/.codebuddy/projects/p/cb-1.jsonl",
+        lastActiveAt: 1,
+      };
       const codex = {
         providerId: "codex",
         sessionId: "available",
@@ -338,13 +418,23 @@ describe("session utils", () => {
       };
       expect(
         summarizeCleanupCandidates(
-          [...native, cli, desktop, desktopUnarchived, ide, codex],
+          [
+            ...native,
+            cli,
+            desktop,
+            desktopUnarchived,
+            ide,
+            wbArchived,
+            wbUnarchived,
+            cbIdle,
+            codex,
+          ],
           mode,
           1,
         ),
       ).toEqual({
-        candidates: [cli, desktop, codex],
-        skippedNotDeletable: native.length + 2,
+        candidates: [cli, desktop, wbArchived, cbIdle, codex],
+        skippedNotDeletable: native.length + 3,
       });
     },
   );

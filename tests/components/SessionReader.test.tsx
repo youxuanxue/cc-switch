@@ -1165,4 +1165,52 @@ describe("SessionReader", () => {
       await screen.findByText("sessionManager.agyDeleteHint"),
     ).toBeInTheDocument();
   });
+
+  it("WorkBuddy 未归档会话禁用删除并提示先归档，已归档会话与 CodeBuddy 会话允许删除", async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderReader(
+      "workbuddy",
+      [msg("user", [text("未归档")], { turnId: "t1" })],
+      {
+        sessionId: "wb-open",
+        sourcePath: "/Users/me/.workbuddy/projects/p/wb-open.jsonl",
+        resumeCommand: undefined,
+        archived: false,
+      },
+    );
+    await user.click(screen.getByRole("button", { name: /更多操作/ }));
+    expect(
+      await screen.findByRole("menuitem", { name: "删除…" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      await screen.findByText("sessionManager.workbuddyUnarchivedDeleteHint"),
+    ).toBeInTheDocument();
+    unmount();
+
+    const archivedView = renderReader(
+      "workbuddy",
+      [msg("user", [text("已归档")], { turnId: "t1" })],
+      {
+        sessionId: "wb-arch",
+        sourcePath: "/Users/me/.workbuddy/projects/p/wb-arch.jsonl",
+        resumeCommand: undefined,
+        archived: true,
+      },
+    );
+    await user.click(screen.getByRole("button", { name: /更多操作/ }));
+    expect(
+      await screen.findByRole("menuitem", { name: "删除…" }),
+    ).not.toHaveAttribute("aria-disabled", "true");
+    archivedView.unmount();
+
+    renderReader("codebuddy", [msg("user", [text("CB")], { turnId: "t1" })], {
+      sessionId: "cb-1",
+      sourcePath: "/Users/me/.codebuddy/projects/p/cb-1.jsonl",
+      resumeCommand: "codebuddy --resume cb-1",
+    });
+    await user.click(screen.getByRole("button", { name: /更多操作/ }));
+    expect(
+      await screen.findByRole("menuitem", { name: "删除…" }),
+    ).not.toHaveAttribute("aria-disabled", "true");
+  });
 });
