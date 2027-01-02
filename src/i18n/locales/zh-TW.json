@@ -5739,7 +5739,7 @@
   "projects": {
     "title": "專案治理",
     "listTitle": "本機 Git 專案（{{count}}）",
-    "description": "將內建治理包{{version}}同步到專案倉庫的 .cc-switch/governance/、.agents/rules/、.cursor/rules/、.agents/skills/ 與 AGENTS.md 託管段，不觸碰專案自有技能。",
+    "description": "將離線門禁{{version}}同步到專案倉庫的 .cc-switch/governance/，並在本地透過軟連結投影 .cursor/rules/cc-switch-*.mdc 與 .agents/skills/（寫入 .git/info/exclude，不入 Git），不修改專案 AGENTS.md 與自有規則技能。",
     "applyAll": "一鍵套用全部（{{count}}）",
     "refresh": "重新整理",
     "add": "新增專案",
@@ -5769,7 +5769,7 @@
     },
     "drift": {
       "confirmTitle": "強制覆寫專案治理檔案？",
-      "confirmMessage": "專案「{{name}}」中的受管檔案（{{file}}）與本機記錄不一致。繼續強制覆寫將以內建治理包取代已修改或衝突的受管規則與 AGENTS.md 託管區段，且不會觸碰專案自有規則與技能。",
+      "confirmMessage": "專案「{{name}}」中的受管檔案（{{file}}）與本機記錄不一致。繼續強制覆寫將以內建治理包重設受管門禁、本地軟連結並清理舊版託管副本，且不會觸碰專案自有規則與技能。",
       "confirmAction": "確認強制覆寫"
     },
     "errors": {

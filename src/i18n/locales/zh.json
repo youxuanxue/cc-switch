@@ -5739,7 +5739,7 @@
   "projects": {
     "title": "项目治理",
     "listTitle": "本地 Git 项目（{{count}}）",
-    "description": "将内置治理包{{version}}同步到项目仓库的 .cc-switch/governance/、.agents/rules/、.cursor/rules/、.agents/skills/ 与 AGENTS.md 托管段，不触碰项目自有技能。",
+    "description": "将离线门禁{{version}}同步到项目仓库的 .cc-switch/governance/，并在本地通过软链接投影 .cursor/rules/cc-switch-*.mdc 与 .agents/skills/（写入 .git/info/exclude，不入 Git），不修改项目 AGENTS.md 与自有规则技能。",
     "applyAll": "一键应用全部（{{count}}）",
     "refresh": "刷新",
     "add": "添加项目",
@@ -5769,7 +5769,7 @@
     },
     "drift": {
       "confirmTitle": "强制覆盖项目治理文件？",
-      "confirmMessage": "项目「{{name}}」中的受管文件（{{file}}）与本地记录不一致。继续强制覆盖将用内置治理包替换已修改或冲突的受管规则与 AGENTS.md 托管段，且不会触碰项目自有规则与技能。",
+      "confirmMessage": "项目「{{name}}」中的受管文件（{{file}}）与本地记录不一致。继续强制覆盖将用内置治理包重置受管门禁、本地软链并清理旧版托管副本，且不会触碰项目自有规则与技能。",
       "confirmAction": "确认强制覆盖"
     },
     "errors": {

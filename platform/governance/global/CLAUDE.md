@@ -1,6 +1,6 @@
 # 全局工作宪法
 
-源：CC Switch Platform 离线治理包（`platform/governance/global/CLAUDE.md`）；由 `cc-switch platform apply` 确定性分发，禁止手工编辑消费副本。
+源：CC Switch Platform 治理包（`platform/governance/global/CLAUDE.md`）；由 `cc-switch platform sync-global` 确定性分发至本机全局配置与软链镜像，禁止手工编辑消费副本。
 
 ## 1. 原则
 
@@ -17,7 +17,9 @@
 
 - 反复靠自觉遗漏的约束必须加入 preflight / 机械检查。
 - 全仓 SSOT：代码、文档/决策、多入口（CLI/Web/API/UI）与默认配置只保留一份真相；改边界/契约或新路径替代旧路径时，同 PR 同步关联处并清理退役路径，不留双轨。
-- 平台技能与治理规则统一在 `cc-switch/platform/` 维护并分发；项目自有规则统一写进 `AGENTS.md`（或 `.agents/rules/*.md`），项目自有技能统一放 `.agents/skills/<name>/SKILL.md`（跨工具默认生效，不再新增 `.cursor/skills/`）。
+- 平台技能与全局治理规则统一在 `cc-switch/platform/` 维护，通过本机全局配置（Antigravity 插件、`~/.claude/CLAUDE.md` + `~/.claude/rules/cc-switch/`、`~/.codex/AGENTS.md`）与本机软链镜像（`~/.cc-switch/platform/current/`，项目内 `.cursor/rules/cc-switch-*.mdc` 与 `.agents/skills/*` 写入 `.git/info/exclude` 不入 Git）分发；受管项目只提交离线 CI 门禁（`.cc-switch/governance/` 与 `.cc-switch/governance.lock.json`）。
+- `platform/governance/governance.json` 版本号仅在离线门禁脚本（`governance/scripts/`、`governance/templates/preflight.sh`）或项目投影契约变更时递增，修改全局规则或内置技能不递增版本号。
+- 项目自有规则统一写进 `AGENTS.md`（或 `.agents/rules/*.md`），项目自有技能统一放 `.agents/skills/<name>/SKILL.md`（跨工具默认生效，不再新增 `.cursor/skills/`）。
 
 ## 4. Memory 纪律（精品柜，非日志）
 

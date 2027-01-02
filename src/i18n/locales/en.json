@@ -5739,7 +5739,7 @@
   "projects": {
     "title": "Project Governance",
     "listTitle": "Local Git Projects ({{count}})",
-    "description": "Syncs the bundled governance pack{{version}} to .cc-switch/governance/, .agents/rules/, .cursor/rules/, .agents/skills/, and the managed block of AGENTS.md without touching project-owned skills.",
+    "description": "Syncs offline CI gates{{version}} to .cc-switch/governance/ and projects .cursor/rules/cc-switch-*.mdc and .agents/skills/ as local symlinks (ignored via .git/info/exclude) without modifying project AGENTS.md or project-owned rules and skills.",
     "applyAll": "Apply All ({{count}})",
     "refresh": "Refresh",
     "add": "Add Project",
@@ -5769,7 +5769,7 @@
     },
     "drift": {
       "confirmTitle": "Force overwrite project governance files?",
-      "confirmMessage": "Managed file ({{file}}) in \"{{name}}\" differs from the recorded state. Continuing will overwrite modified or conflicting managed rules and the AGENTS.md managed block with the bundled pack, without touching project-owned rules or skills.",
+      "confirmMessage": "Managed file ({{file}}) in \"{{name}}\" differs from the recorded state. Continuing will reset managed governance gates and local symlinks (and clean up any legacy managed copies) from the bundled pack, without touching project-owned rules or skills.",
       "confirmAction": "Force Overwrite"
     },
     "errors": {

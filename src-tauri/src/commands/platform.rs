@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
 use crate::config::get_app_config_dir;
+use crate::platform::device::random_token;
 use crate::platform::governance;
 use crate::platform::lock::{LockRole, ProcessLock};
+use crate::platform::mirror;
 use crate::platform::project;
 use crate::store::AppState;
 
@@ -269,6 +271,264 @@ pub(crate) fn detect_installed_skills_agents(
     out
 }
 
+fn convert_mdc_to_claude_rule(raw: &str) -> String {
+    let Some((frontmatter, body)) = crate::platform::agy_plugin::split_frontmatter(raw) else {
+        let trimmed = raw.trim_start_matches(['\r', '\n']);
+        return if trimmed.ends_with('\n') {
+            trimmed.to_owned()
+        } else {
+            format!("{trimmed}\n")
+        };
+    };
+    let mut globs: Option<String> = None;
+    for line in frontmatter.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed
+            .strip_prefix("globs:")
+            .or_else(|| trimmed.strip_prefix("glob:"))
+        {
+            let v = crate::platform::agy_plugin::unquote_yaml_scalar(val.trim());
+            if !v.is_empty() {
+                globs = Some(v);
+            }
+        }
+    }
+    let clean_body = body.trim_start_matches(['\r', '\n']);
+    let mut out = String::new();
+    if let Some(raw_globs) = globs {
+        let patterns: Vec<String> = raw_globs
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::platform::agy_plugin::quote_yaml_scalar)
+            .collect();
+        if !patterns.is_empty() {
+            out.push_str("---\npaths:\n");
+            for pat in patterns {
+                out.push_str("  - ");
+                out.push_str(&pat);
+                out.push('\n');
+            }
+            out.push_str("---\n\n");
+        }
+    }
+    out.push_str(clean_body);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn generate_claude_global_rules(platform_root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let rules_dir = platform_root.join("governance/rules");
+    if !rules_dir.is_dir() {
+        return Ok(BTreeMap::new());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(&rules_dir)
+        .map_err(|e| format!("read governance/rules: {e}"))?
+        .filter_map(|res| res.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("mdc"))
+        .collect();
+    entries.sort();
+    let mut out = BTreeMap::new();
+    for rule_path in entries {
+        let stem = rule_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("invalid rule filename: {}", rule_path.display()))?;
+        let raw = fs::read_to_string(&rule_path)
+            .map_err(|e| format!("read rule {}: {e}", rule_path.display()))?;
+        let converted = convert_mdc_to_claude_rule(&raw);
+        out.insert(format!("{stem}.md"), converted.into_bytes());
+    }
+    Ok(out)
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn ensure_real_dir_if_exists(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!("unsafe {label}: {}", path.display()));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("inspect {label} {}: {err}", path.display())),
+    }
+}
+
+fn is_claude_global_rules_synced(platform_root: &Path) -> bool {
+    let Ok(expected) = generate_claude_global_rules(platform_root) else {
+        return false;
+    };
+    let claude_dir = crate::config::get_home_dir().join(".claude");
+    let rules_root = claude_dir.join("rules");
+    let target = rules_root.join("cc-switch");
+    if is_symlink_path(&claude_dir) || is_symlink_path(&rules_root) || is_symlink_path(&target) {
+        return false;
+    }
+    if !target.is_dir() {
+        return false;
+    }
+    let Ok(read_dir) = fs::read_dir(&target) else {
+        return false;
+    };
+    let mut actual_count = 0usize;
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let Some(expected_bytes) = expected.get(name) else {
+            return false;
+        };
+        let Ok(actual_bytes) = fs::read(&path) else {
+            return false;
+        };
+        if &actual_bytes != expected_bytes {
+            return false;
+        }
+        actual_count += 1;
+    }
+    actual_count == expected.len()
+}
+
+fn sync_claude_global_rules_from(platform_root: &Path) -> Result<(), String> {
+    let files = generate_claude_global_rules(platform_root)?;
+    let claude_dir = crate::config::get_home_dir().join(".claude");
+    ensure_real_dir_if_exists(&claude_dir, "~/.claude")?;
+    let rules_root = claude_dir.join("rules");
+    ensure_real_dir_if_exists(&rules_root, "~/.claude/rules")?;
+    fs::create_dir_all(&rules_root).map_err(|e| format!("create ~/.claude/rules: {e}"))?;
+    let target = rules_root.join("cc-switch");
+    ensure_real_dir_if_exists(&target, "~/.claude/rules/cc-switch")?;
+
+    let token = random_token();
+    let staging = rules_root.join(format!(".cc-switch.tmp.{token}"));
+    let backup = rules_root.join(format!(".cc-switch.bak.{token}"));
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    let stage_result: Result<(), String> = (|| {
+        fs::create_dir_all(&staging)
+            .map_err(|e| format!("create ~/.claude/rules staging dir: {e}"))?;
+        for (name, bytes) in &files {
+            fs::write(staging.join(name), bytes)
+                .map_err(|e| format!("write ~/.claude/rules/cc-switch/{name}: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+
+    let had_target = target.exists();
+    if had_target {
+        if let Err(err) = fs::rename(&target, &backup) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("backup ~/.claude/rules/cc-switch: {err}"));
+        }
+    }
+    if let Err(err) = fs::rename(&staging, &target) {
+        if had_target {
+            let _ = fs::rename(&backup, &target);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("install ~/.claude/rules/cc-switch: {err}"));
+    }
+    if had_target {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    Ok(())
+}
+
+fn render_codex_global_agents_body(platform_root: &Path) -> Result<String, String> {
+    let constitution = fs::read_to_string(platform_root.join("governance/global/CLAUDE.md"))
+        .map_err(|e| format!("read bundled CLAUDE.md: {e}"))?;
+    let mut sections = vec![constitution.trim().to_owned()];
+
+    let rules_dir = platform_root.join("governance/rules");
+    if rules_dir.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&rules_dir)
+            .map_err(|e| format!("read governance/rules: {e}"))?
+            .filter_map(|res| res.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("mdc"))
+            .collect();
+        entries.sort();
+        for rule_path in entries {
+            let raw = fs::read_to_string(&rule_path)
+                .map_err(|e| format!("read rule {}: {e}", rule_path.display()))?;
+            let (always_apply, body) = match crate::platform::agy_plugin::split_frontmatter(&raw) {
+                Some((fm, body)) => {
+                    let is_always = fm.lines().any(|line| {
+                        line.trim()
+                            .strip_prefix("alwaysApply:")
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+                    });
+                    (is_always, body)
+                }
+                None => (true, raw.as_str()),
+            };
+            if always_apply {
+                let trimmed = body.trim();
+                if !trimmed.is_empty() {
+                    sections.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    Ok(sections.join("\n\n---\n\n"))
+}
+
+fn is_global_codex_md_synced(platform_root: &Path) -> bool {
+    let Ok(expected) = render_codex_global_agents_body(platform_root) else {
+        return false;
+    };
+    let target = crate::config::get_home_dir().join(".codex/AGENTS.md");
+    let Ok(actual) = fs::read_to_string(&target) else {
+        return false;
+    };
+    actual.contains(expected.trim())
+}
+
+fn sync_global_codex_md_from(platform_root: &Path) -> Result<(), String> {
+    const START: &str = "<!-- cc-switch-platform:managed:start -->";
+    const END: &str = "<!-- cc-switch-platform:managed:end -->";
+    let expected = render_codex_global_agents_body(platform_root)?;
+    let block = format!("{START}\n{}\n{END}", expected.trim());
+    let codex_dir = crate::config::get_home_dir().join(".codex");
+    fs::create_dir_all(&codex_dir).map_err(|e| format!("create ~/.codex: {e}"))?;
+    let target = codex_dir.join("AGENTS.md");
+    let next = match fs::read_to_string(&target) {
+        Ok(existing) => {
+            if let (Some(s), Some(e)) = (existing.find(START), existing.find(END)) {
+                let after = &existing[e + END.len()..];
+                format!("{}{}{}", &existing[..s], block, after)
+            } else {
+                format!("{block}\n\n{existing}")
+            }
+        }
+        Err(_) => format!("{block}\n"),
+    };
+    fs::write(&target, next).map_err(|e| format!("write ~/.codex/AGENTS.md: {e}"))
+}
+
 fn is_global_claude_md_synced(platform_root: &Path) -> bool {
     let Ok(expected) = fs::read_to_string(platform_root.join("governance/global/CLAUDE.md")) else {
         return false;
@@ -277,7 +537,7 @@ fn is_global_claude_md_synced(platform_root: &Path) -> bool {
     let Ok(actual) = fs::read_to_string(&target) else {
         return false;
     };
-    actual.contains(expected.trim())
+    actual.contains(expected.trim()) && is_claude_global_rules_synced(platform_root)
 }
 
 fn sync_global_claude_md_from(platform_root: &Path) -> Result<(), String> {
@@ -300,21 +560,27 @@ fn sync_global_claude_md_from(platform_root: &Path) -> Result<(), String> {
         }
         Err(_) => format!("{block}\n"),
     };
-    fs::write(&target, next).map_err(|e| format!("write ~/.claude/CLAUDE.md: {e}"))
+    fs::write(&target, next).map_err(|e| format!("write ~/.claude/CLAUDE.md: {e}"))?;
+    sync_claude_global_rules_from(platform_root)
 }
 
 pub(crate) fn is_global_governance_synced(
     platform_root: &Path,
     installed_agents: &[String],
 ) -> bool {
+    if !mirror::is_platform_mirror_synced(platform_root) {
+        return false;
+    }
     let has_claude = installed_agents.iter().any(|a| a == "claude");
     let has_agy = installed_agents.iter().any(|a| a == "antigravity");
-    if !has_claude && !has_agy {
+    let has_codex = installed_agents.iter().any(|a| a == "codex");
+    if !has_claude && !has_agy && !has_codex {
         return is_global_claude_md_synced(platform_root);
     }
     let claude_ok = !has_claude || is_global_claude_md_synced(platform_root);
     let agy_ok = !has_agy || crate::platform::agy_plugin::is_agy_plugin_synced(platform_root);
-    claude_ok && agy_ok
+    let codex_ok = !has_codex || is_global_codex_md_synced(platform_root);
+    claude_ok && agy_ok && codex_ok
 }
 
 pub(crate) fn sync_global_governance_from(
@@ -326,13 +592,18 @@ pub(crate) fn sync_global_governance_from(
     let _lock = ProcessLock::new(device_root.join("locks/platform.lock"), role)
         .acquire()
         .map_err(|_| "operation_lock_busy".to_owned())?;
+    mirror::sync_platform_mirror(platform_root)?;
     sync_global_claude_md_from(platform_root)?;
-    let agy_detected = detect_installed_skills_agents(active_agents)
-        .iter()
-        .any(|a| a == "antigravity")
+    let detected = detect_installed_skills_agents(active_agents);
+    let agy_detected = detected.iter().any(|a| a == "antigravity")
         || crate::agy_config::customizations_dir().exists();
     if agy_detected {
         crate::platform::agy_plugin::sync_agy_plugin(platform_root)?;
+    }
+    let codex_detected = detected.iter().any(|a| a == "codex")
+        || crate::config::get_home_dir().join(".codex").exists();
+    if codex_detected {
+        sync_global_codex_md_from(platform_root)?;
     }
     Ok(())
 }
@@ -437,40 +708,49 @@ pub async fn platform_install_bundled_skills(
 
     let sync_claude = report.in_use_agents.iter().any(|a| a == "claude");
     let sync_agy = report.in_use_agents.iter().any(|a| a == "antigravity");
-    if sync_claude || sync_agy {
-        let _ = tokio::task::spawn_blocking(move || {
-            let device_root = get_app_config_dir().join("platform/device");
-            let _lock = match ProcessLock::new(
-                device_root.join("locks/platform.lock"),
-                LockRole::Desktop,
-            )
-            .acquire()
-            {
-                Ok(lock) => lock,
-                Err(err) => {
-                    log::warn!(
-                        "failed to acquire platform lock for global governance sync after bundled skills install: {err:?}"
-                    );
-                    return;
-                }
-            };
-            if sync_claude {
-                if let Err(err) = sync_global_claude_md_from(&platform_root) {
-                    log::warn!(
-                        "failed to sync global CLAUDE.md after bundled skills install: {err}"
-                    );
-                }
+    let sync_codex = report.in_use_agents.iter().any(|a| a == "codex");
+    let _ = tokio::task::spawn_blocking(move || {
+        let device_root = get_app_config_dir().join("platform/device");
+        let _lock = match ProcessLock::new(
+            device_root.join("locks/platform.lock"),
+            LockRole::Desktop,
+        )
+        .acquire()
+        {
+            Ok(lock) => lock,
+            Err(err) => {
+                log::warn!(
+                    "failed to acquire platform lock for global governance sync after bundled skills install: {err:?}"
+                );
+                return;
             }
-            if sync_agy {
-                if let Err(err) = crate::platform::agy_plugin::sync_agy_plugin(&platform_root) {
-                    log::warn!(
-                        "failed to sync Antigravity platform plugin after bundled skills install: {err}"
-                    );
-                }
+        };
+        if let Err(err) = mirror::sync_platform_mirror(&platform_root) {
+            log::warn!("failed to sync local platform mirror after bundled skills install: {err}");
+        }
+        if sync_claude {
+            if let Err(err) = sync_global_claude_md_from(&platform_root) {
+                log::warn!(
+                    "failed to sync global CLAUDE.md after bundled skills install: {err}"
+                );
             }
-        })
-        .await;
-    }
+        }
+        if sync_agy {
+            if let Err(err) = crate::platform::agy_plugin::sync_agy_plugin(&platform_root) {
+                log::warn!(
+                    "failed to sync Antigravity platform plugin after bundled skills install: {err}"
+                );
+            }
+        }
+        if sync_codex {
+            if let Err(err) = sync_global_codex_md_from(&platform_root) {
+                log::warn!(
+                    "failed to sync global Codex AGENTS.md after bundled skills install: {err}"
+                );
+            }
+        }
+    })
+    .await;
 
     Ok(report)
 }
@@ -547,9 +827,13 @@ pub(crate) fn inspect_project_sync(
         .ok()
         .and_then(|raw| serde_json::from_str::<governance::ProjectLock>(&raw).ok())
         .map(|lock| lock.version);
+    let device_root = get_app_config_dir().join("platform/device");
+    let mirror_root = mirror::mirror_dir();
     let status = if !lock_path.is_file() {
         "not_applied"
-    } else if project::check_project(project_root, platform_root).is_ok() {
+    } else if project::check_project_local(project_root, platform_root, &device_root, &mirror_root)
+        .is_ok()
+    {
         "up_to_date"
     } else {
         "outdated"
@@ -586,6 +870,7 @@ pub(crate) fn apply_project_with_bundle(
         .acquire()
         .map_err(|_| "operation_lock_busy".to_owned())?;
 
+    let mirror_root = mirror::sync_platform_mirror(platform_root)?;
     let cc_switch_existed = project_root.join(".cc-switch").exists();
 
     let state_rollback =
@@ -604,10 +889,11 @@ pub(crate) fn apply_project_with_bundle(
         }
     };
 
-    if let Err(err) = project::apply_with_device_options(
+    if let Err(err) = project::apply_with_device_and_mirror_options(
         project_root,
         &governance_root,
         Some(&device_root),
+        &mirror_root,
         force,
     ) {
         project::restore_project_lock_safely(
@@ -750,11 +1036,18 @@ mod tests {
             serde_json::from_slice(&fs::read(project.join(PROJECT_LOCK_PATH)).unwrap()).unwrap();
         assert_eq!(lock_json, json!({ "version": applied.bundled_version }));
 
+        // Project AGENTS.md is untouched (no managed block inserted).
         let agents = fs::read_to_string(project.join("AGENTS.md")).unwrap();
-        assert!(agents.contains(project::MANAGED_START));
-        assert!(agents.contains("User project text."));
+        assert_eq!(agents, "User project text.\n");
+        assert!(!project.join(".cursor/rules/product-dev.mdc").exists());
+        assert!(project
+            .join(".cursor/rules/cc-switch-product-dev.mdc")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(
-            fs::read(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
+            fs::read(project.join(".cursor/rules/cc-switch-product-dev.mdc")).unwrap(),
             fs::read(platform.join("governance/rules/product-dev.mdc")).unwrap()
         );
         assert_eq!(
@@ -770,8 +1063,13 @@ mod tests {
             apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap();
         assert_eq!(again.status, "up_to_date");
 
-        // Drift in a managed output is reported as outdated and refuses to overwrite silently.
-        fs::write(project.join(".cursor/rules/product-dev.mdc"), b"edited\n").unwrap();
+        // Drift in a managed symlink output is reported as outdated and refuses to overwrite silently.
+        fs::remove_file(project.join(".cursor/rules/cc-switch-product-dev.mdc")).unwrap();
+        fs::write(
+            project.join(".cursor/rules/cc-switch-product-dev.mdc"),
+            b"edited\n",
+        )
+        .unwrap();
         assert_eq!(
             inspect_project_sync(&platform, &project).unwrap().status,
             "outdated"
@@ -779,7 +1077,7 @@ mod tests {
         let lock_before = fs::read(project.join(PROJECT_LOCK_PATH)).unwrap();
         assert_eq!(
             apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap_err(),
-            "managed_rule_modified:.cursor/rules/product-dev.mdc"
+            "managed_rule_modified:.cursor/rules/cc-switch-product-dev.mdc"
         );
         assert_eq!(
             fs::read(project.join(PROJECT_LOCK_PATH)).unwrap(),
@@ -801,6 +1099,7 @@ mod tests {
         fs::create_dir_all(project.join(".cc-switch/governance/global")).unwrap();
         fs::create_dir_all(project.join(".cc-switch/governance/scripts")).unwrap();
         fs::create_dir_all(project.join(".cursor/rules")).unwrap();
+        fs::create_dir_all(project.join(".agents/rules")).unwrap();
 
         // Legacy lock with extra digest and generator_contract fields.
         let old_lock = json!({
@@ -833,6 +1132,11 @@ mod tests {
         )
         .unwrap();
         fs::write(project.join(".cursor/rules/product-dev.mdc"), b"old rule\n").unwrap();
+        fs::write(
+            project.join(".agents/rules/product-dev.md"),
+            b"old agy rule\n",
+        )
+        .unwrap();
         fs::write(project.join(".cursor/rules/custom.mdc"), b"custom rule\n").unwrap();
         fs::write(
             project.join("AGENTS.md"),
@@ -859,8 +1163,11 @@ mod tests {
             upgraded.installed_version.as_deref(),
             Some(upgraded.bundled_version.as_str())
         );
+        // Legacy committed rules are removed; local symlinks are created.
+        assert!(!project.join(".cursor/rules/product-dev.mdc").exists());
+        assert!(!project.join(".agents/rules/product-dev.md").exists());
         assert_eq!(
-            fs::read(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
+            fs::read(project.join(".cursor/rules/cc-switch-product-dev.mdc")).unwrap(),
             fs::read(platform.join("governance/rules/product-dev.mdc")).unwrap()
         );
         assert_eq!(
@@ -874,8 +1181,7 @@ mod tests {
             .join(".cc-switch/governance/scripts/retired.py")
             .exists());
         let agents = fs::read_to_string(project.join("AGENTS.md")).unwrap();
-        assert!(agents.contains("# Project Notes\nKeep me."));
-        assert!(!agents.contains("# Old Managed"));
+        assert_eq!(agents, "# Project Notes\nKeep me.\n");
     }
 
     #[test]
@@ -891,7 +1197,7 @@ mod tests {
         fs::create_dir_all(project.join(".git")).unwrap();
         fs::create_dir_all(project.join(".cursor/rules")).unwrap();
         fs::write(
-            project.join(".cursor/rules/product-dev.mdc"),
+            project.join(".cursor/rules/cc-switch-product-dev.mdc"),
             b"foreign rule\n",
         )
         .unwrap();
@@ -899,9 +1205,12 @@ mod tests {
         let err =
             apply_project_with_bundle(&bundled_platform_root(), &project, false, LockRole::Desktop)
                 .unwrap_err();
-        assert_eq!(err, "foreign_rule_output:.cursor/rules/product-dev.mdc");
         assert_eq!(
-            fs::read_to_string(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
+            err,
+            "foreign_rule_output:.cursor/rules/cc-switch-product-dev.mdc"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join(".cursor/rules/cc-switch-product-dev.mdc")).unwrap(),
             "foreign rule\n"
         );
         assert!(!project.join(PROJECT_LOCK_PATH).exists());
@@ -990,21 +1299,20 @@ mod tests {
             b"older committed rule\n",
         )
         .unwrap();
-        fs::remove_dir_all(project.join(".agents/rules")).unwrap();
 
         let recovered =
             apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap();
         assert_eq!(recovered.status, "up_to_date");
+        assert!(!project.join(".cursor/rules/product-dev.mdc").exists());
         assert_eq!(
-            fs::read(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
+            fs::read(project.join(".cursor/rules/cc-switch-product-dev.mdc")).unwrap(),
             fs::read(platform.join("governance/rules/product-dev.mdc")).unwrap()
         );
-        assert!(project.join(".agents/rules/product-dev.md").is_file());
     }
 
     #[test]
     #[serial_test::serial]
-    fn one_click_project_apply_force_overwrites_drifted_rule_and_agents_block() {
+    fn one_click_project_apply_force_overwrites_drifted_symlink_and_governance() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         let _env = EnvVars::new()
@@ -1020,60 +1328,102 @@ mod tests {
             apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap();
         assert_eq!(applied.status, "up_to_date");
 
-        // Hand-edit managed rule and managed AGENTS.md block while keeping lock version unchanged.
+        // Tamper with managed symlink and governance script while keeping lock version unchanged.
+        fs::remove_file(project.join(".cursor/rules/cc-switch-product-dev.mdc")).unwrap();
         fs::write(
-            project.join(".cursor/rules/product-dev.mdc"),
+            project.join(".cursor/rules/cc-switch-product-dev.mdc"),
             b"manual edit\n",
         )
         .unwrap();
-        let agents = fs::read_to_string(project.join("AGENTS.md")).unwrap();
         fs::write(
-            project.join("AGENTS.md"),
-            agents.replace(
-                project::MANAGED_END,
-                "extra line\n<!-- cc-switch-platform:managed:end -->",
-            ),
+            project.join(".cc-switch/governance/scripts/preflight_common.py"),
+            b"# tampered\n",
         )
         .unwrap();
 
         assert_eq!(
             apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap_err(),
-            "managed_rule_modified:.cursor/rules/product-dev.mdc"
+            "managed_governance_modified:.cc-switch/governance/scripts/preflight_common.py"
         );
 
         let forced =
             apply_project_with_bundle(&platform, &project, true, LockRole::Desktop).unwrap();
         assert_eq!(forced.status, "up_to_date");
+        assert!(project
+            .join(".cursor/rules/cc-switch-product-dev.mdc")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(
-            fs::read(project.join(".cursor/rules/product-dev.mdc")).unwrap(),
-            fs::read(platform.join("governance/rules/product-dev.mdc")).unwrap()
+            fs::read(project.join(".cc-switch/governance/scripts/preflight_common.py")).unwrap(),
+            fs::read(platform.join("governance/scripts/preflight_common.py")).unwrap()
         );
-        let restored_agents = fs::read_to_string(project.join("AGENTS.md")).unwrap();
-        assert!(!restored_agents.contains("extra line"));
-        assert!(restored_agents.contains("User notes."));
+        assert_eq!(
+            fs::read_to_string(project.join("AGENTS.md")).unwrap(),
+            "User notes.\n"
+        );
     }
 
     #[test]
     #[serial_test::serial]
-    fn global_governance_sync_writes_claude_md_and_agy_plugin_when_present() {
+    fn global_governance_sync_writes_mirror_claude_rules_codex_and_agy_plugin() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
-        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(".claude/rules")).unwrap();
+        fs::write(home.join(".claude/rules/user-own.md"), b"user rule\n").unwrap();
         let _env = EnvVars::new()
             .set("HOME", &home)
             .set("USERPROFILE", &home)
             .set("CC_SWITCH_TEST_HOME", &home);
         let platform = bundled_platform_root();
 
-        let agents = vec!["claude".to_owned(), "antigravity".to_owned()];
+        let agents = vec![
+            "claude".to_owned(),
+            "antigravity".to_owned(),
+            "codex".to_owned(),
+        ];
         assert!(!is_global_governance_synced(&platform, &agents));
 
         let active_set: std::collections::HashSet<String> = agents.iter().cloned().collect();
         sync_global_governance_from(&platform, &active_set, LockRole::Desktop).unwrap();
+
+        // Mirror
+        assert!(home
+            .join(".cc-switch/platform/current/cursor-rules/cc-switch-constitution.mdc")
+            .is_file());
+        assert!(home
+            .join(".cc-switch/platform/current/catalog/xj-review/SKILL.md")
+            .is_file());
+        // Claude Code CLAUDE.md + rules/cc-switch/*.md (preserving user sibling rule)
         assert!(home.join(".claude/CLAUDE.md").is_file());
+        let claude_pd =
+            fs::read_to_string(home.join(".claude/rules/cc-switch/product-dev.md")).unwrap();
+        assert!(claude_pd.starts_with("# 产品研发工作流"));
+        assert!(!claude_pd.contains("alwaysApply"));
+        assert_eq!(
+            fs::read_to_string(home.join(".claude/rules/user-own.md")).unwrap(),
+            "user rule\n"
+        );
+        // Antigravity plugin
         assert!(home
             .join(".gemini/config/plugins/cc-switch-platform/plugin.json")
             .is_file());
+        // Codex AGENTS.md
+        let codex_agents = fs::read_to_string(home.join(".codex/AGENTS.md")).unwrap();
+        assert!(codex_agents.contains("# 全局工作宪法"));
+        assert!(codex_agents.contains("# 产品研发工作流"));
+        assert!(codex_agents.contains("# 验证纪律"));
+
         assert!(is_global_governance_synced(&platform, &agents));
+
+        // Tampering with Claude rules or mirror breaks is_global_governance_synced
+        fs::write(
+            home.join(".claude/rules/cc-switch/product-dev.md"),
+            b"drift",
+        )
+        .unwrap();
+        assert!(!is_global_governance_synced(&platform, &agents));
     }
 }

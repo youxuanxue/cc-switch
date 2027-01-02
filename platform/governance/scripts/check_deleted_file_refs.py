@@ -115,7 +115,7 @@ def find_repo_doc_and_ci_files(repo_root: pathlib.Path) -> list[pathlib.Path]:
     for p in sorted(candidates):
         if ".git/" in str(p) or "node_modules/" in str(p) or ".venv" in str(p):
             continue
-        if p.name == "CHANGELOG.md" or p in seen or not p.is_file():
+        if p.name == "CHANGELOG.md" or p in seen or p.is_symlink() or not p.is_file():
             continue
         seen.add(p)
         out.append(p)
@@ -204,6 +204,9 @@ def _self_test() -> int:
         rules = root / ".cursor" / "rules"
         rules.mkdir(parents=True)
         (rules / "sample.mdc").write_text("rule\n", encoding="utf-8")
+        external_rule = root / "external-platform-rule.mdc"
+        external_rule.write_text("Run `sample/old_tool.py`.\n", encoding="utf-8")
+        (rules / "cc-switch-product-dev.mdc").symlink_to(external_rule)
 
         discovered = {p.relative_to(root).as_posix() for p in find_repo_doc_and_ci_files(root)}
         expected_discovered = {
