@@ -1,6 +1,8 @@
 //! Read Antigravity's exported transcript. The conversation store is written only by
-//! [`delete_session`], which removes a CLI conversation the way agy's own picker does.
+//! [`delete_session`], which removes a CLI conversation the way agy's own picker does,
+//! or delegates Antigravity Desktop deletion to the running local `ConversationService`.
 use super::{
+    agy_daemon::{self, ConversationLookup, DeleteRpcOutcome, DesktopDaemonCache},
     blocks::{self, assign_turn_ids, ToolSource},
     utils::{for_each_jsonl_value, parse_timestamp_to_ms, truncate_summary, JsonlSpan},
 };
@@ -391,6 +393,7 @@ fn valid_session_id(id: &str) -> bool {
 
 fn scan_root(root: &Path, resume: &ResumeMode) -> Vec<SessionMeta> {
     let base = root.parent().unwrap_or(root);
+    let is_desktop = base.file_name().and_then(|n| n.to_str()) == Some("antigravity");
     let conv_dir = base.join("conversations");
     let canonical_root = root.canonicalize().ok();
     let canonical_base = base.canonicalize().ok();
@@ -431,6 +434,7 @@ fn scan_root(root: &Path, resume: &ResumeMode) -> Vec<SessionMeta> {
             last_active_at: None,
             source_path: None,
             resume_command: resume.command(&id),
+            archived: None,
         });
         let mut has_user_input = false;
         // Avoid parsing every transcript on list refresh when agy's own index is complete.
@@ -459,6 +463,9 @@ fn scan_root(root: &Path, resume: &ResumeMode) -> Vec<SessionMeta> {
             meta.title = Some(fallback_session_title(meta.project_dir.as_deref(), &id));
         }
         meta.source_path = Some(path.to_string_lossy().into_owned());
+        if is_desktop {
+            meta.archived = Some(is_desktop_session_archived(base, &meta.session_id));
+        }
         sessions.push(meta);
     }
     // A binary-only conversation can still be found and resumed, but has no readable transcript.
@@ -468,6 +475,9 @@ fn scan_root(root: &Path, resume: &ResumeMode) -> Vec<SessionMeta> {
                 meta.project_dir.as_deref(),
                 &meta.session_id,
             ));
+        }
+        if is_desktop {
+            meta.archived = Some(is_desktop_session_archived(base, &meta.session_id));
         }
         sessions.push(meta);
     }
@@ -809,6 +819,7 @@ fn read_summaries(
                 last_active_at,
                 source_path: None,
                 resume_command: resume.command(&id),
+                archived: None,
             },
         );
     }
@@ -1587,15 +1598,307 @@ fn agy_tool_call(
     }
 }
 
-/// Delete a CLI conversation the way agy's picker (`/resume`, F4) does: its row in
-/// `conversation_summaries.db` (list + full-text search), its entry in
-/// `jetbox_summaries_proto.pb`, then `conversations/<id>.db`, `brain/<id>/` and the annotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgyAppKind {
+    Cli,
+    Desktop,
+}
+
+pub(crate) fn managed_app_dir_from_path(path: &Path) -> Option<(PathBuf, AgyAppKind)> {
+    if path.file_name().and_then(|n| n.to_str()) != Some("transcript_full.jsonl") {
+        return None;
+    }
+    let logs = path.parent()?;
+    if logs.file_name().and_then(|n| n.to_str()) != Some("logs") {
+        return None;
+    }
+    let system_generated = logs.parent()?;
+    if system_generated.file_name().and_then(|n| n.to_str()) != Some(".system_generated") {
+        return None;
+    }
+    let session_dir = system_generated.parent()?;
+    let id = session_dir.file_name().and_then(|n| n.to_str())?;
+    if !valid_session_id(id) {
+        return None;
+    }
+    let brain = session_dir.parent()?;
+    if brain.file_name().and_then(|n| n.to_str()) != Some("brain") {
+        return None;
+    }
+    let app_dir = brain.parent()?;
+    let kind = match app_dir.file_name().and_then(|n| n.to_str()) {
+        Some("antigravity-cli") => AgyAppKind::Cli,
+        Some("antigravity") => AgyAppKind::Desktop,
+        _ => return None,
+    };
+    Some((app_dir.to_path_buf(), kind))
+}
+
+pub(crate) fn managed_app_dir(path: &Path, session_id: &str) -> Option<(PathBuf, AgyAppKind)> {
+    if !valid_session_id(session_id) {
+        return None;
+    }
+    let (app_dir, kind) = managed_app_dir_from_path(path)?;
+    let expected = app_dir
+        .join("brain")
+        .join(session_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    (path == expected).then_some((app_dir, kind))
+}
+
+#[allow(clippy::incompatible_msrv)]
+pub(crate) fn is_presence_locked(app_dir: &Path, session_id: &str) -> Result<bool, String> {
+    let presence = app_dir.join("presence").join(format!("{session_id}.lock"));
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&presence)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "Cannot check whether Antigravity is using this session: {e}"
+            ))
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(e)) => Err(format!(
+            "Cannot check whether Antigravity is using this session: {e}"
+        )),
+    }
+}
+
+/// True when Antigravity Desktop's `<app_dir>/annotations/<session_id>.pbtxt` explicitly records
+/// `archived: true` outside of quoted string literals. Missing or unreadable files fail closed
+/// (`false`), protecting unarchived sidebar conversations.
+pub(crate) fn is_desktop_session_archived(app_dir: &Path, session_id: &str) -> bool {
+    if !valid_session_id(session_id) {
+        return false;
+    }
+    let path = app_dir
+        .join("annotations")
+        .join(format!("{session_id}.pbtxt"));
+    fs::read_to_string(&path).is_ok_and(|content| pbtxt_has_archived_true(&content))
+}
+
+fn pbtxt_has_archived_true(content: &str) -> bool {
+    // Extract only top-level (depth == 0) non-string, non-comment bytes so that:
+    // - multi-byte UTF-8 outside quotes never triggers a char-boundary slice panic
+    // - `"archived:true"`, `'archived:true'`, `# archived: true`, and nested blocks
+    //   (`sub { archived: true }` / `sub < archived: true >`) never false-positive.
+    let bytes = content.as_bytes();
+    let mut top_level = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut depth: usize = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth == 0 {
+                    top_level.push(b' ');
+                }
+            }
+            b'#' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if depth == 0 {
+                    top_level.push(b' ');
+                }
+            }
+            b'{' | b'<' => {
+                depth += 1;
+                if depth == 1 {
+                    top_level.push(b' ');
+                }
+                i += 1;
+            }
+            b'}' | b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    top_level.push(b' ');
+                }
+                i += 1;
+            }
+            b => {
+                if depth == 0 {
+                    top_level.push(b);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let mut pos = 0;
+    while pos < top_level.len() {
+        if top_level[pos..].starts_with(b"archived") {
+            let prev_ok = pos == 0
+                || !(top_level[pos - 1].is_ascii_alphanumeric() || top_level[pos - 1] == b'_');
+            let mut j = pos + b"archived".len();
+            while j < top_level.len() && top_level[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if prev_ok && j < top_level.len() && top_level[j] == b':' {
+                j += 1;
+                while j < top_level.len() && top_level[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if top_level[j..].starts_with(b"true") {
+                    let end = j + b"true".len();
+                    let next_ok = end == top_level.len()
+                        || !(top_level[end].is_ascii_alphanumeric() || top_level[end] == b'_');
+                    if next_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+#[derive(Default)]
+pub(crate) struct AgyLiveSnapshot {
+    desktop_protected: HashMap<PathBuf, HashSet<String>>,
+}
+
+impl AgyLiveSnapshot {
+    pub(crate) fn load_for_probes(
+        probes: &[crate::session_manager::SessionLiveProbe],
+    ) -> Result<Self, String> {
+        let mut desktop_protected = HashMap::new();
+        let mut desktop_dirs = HashSet::new();
+        for probe in probes {
+            if probe.provider_id != "agy" {
+                continue;
+            }
+            let Some(source_path) = probe.source_path.as_deref() else {
+                continue;
+            };
+            if let Some((app_dir, AgyAppKind::Desktop)) =
+                managed_app_dir(Path::new(source_path), &probe.session_id)
+            {
+                let key = app_dir.canonicalize().unwrap_or(app_dir);
+                desktop_dirs.insert(key);
+            }
+        }
+        for app_dir in desktop_dirs {
+            if let Some(daemon) = agy_daemon::discover_daemon(&app_dir)? {
+                let protected = daemon.list_protected_conversation_ids()?;
+                desktop_protected.insert(app_dir, protected);
+            }
+        }
+        Ok(Self { desktop_protected })
+    }
+
+    pub(crate) fn is_session_live(
+        &self,
+        session_id: &str,
+        source_path: Option<&str>,
+    ) -> Result<bool, String> {
+        let Some(source_path) = source_path else {
+            return Ok(false);
+        };
+        let Some((app_dir, kind)) = managed_app_dir(Path::new(source_path), session_id) else {
+            return Ok(false);
+        };
+        if is_presence_locked(&app_dir, session_id)? {
+            return Ok(true);
+        }
+        if kind == AgyAppKind::Desktop {
+            if !is_desktop_session_archived(&app_dir, session_id) {
+                return Ok(true);
+            }
+            let key = app_dir.canonicalize().unwrap_or(app_dir);
+            if self
+                .desktop_protected
+                .get(&key)
+                .is_some_and(|protected| protected.contains(session_id))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub(crate) fn is_session_live_single(
+    session_id: &str,
+    source_path: Option<&str>,
+    daemons: &mut DesktopDaemonCache,
+) -> Result<bool, String> {
+    let Some(source_path) = source_path else {
+        return Ok(false);
+    };
+    let Some((app_dir, kind)) = managed_app_dir(Path::new(source_path), session_id) else {
+        return Ok(false);
+    };
+    if is_presence_locked(&app_dir, session_id)? {
+        return Ok(true);
+    }
+    if kind == AgyAppKind::Desktop {
+        if !is_desktop_session_archived(&app_dir, session_id) {
+            return Ok(true);
+        }
+        if let Some(daemon) = daemons.get_or_discover(&app_dir)? {
+            if matches!(
+                daemon.get_conversation_state(session_id)?,
+                ConversationLookup::Found { is_idle: false, .. }
+                    | ConversationLookup::Found {
+                        archived: false,
+                        ..
+                    }
+            ) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Default)]
+pub(crate) struct AgyDeleteContext {
+    pub(crate) daemons: DesktopDaemonCache,
+}
+
+/// Delete a CLI conversation the way agy's picker (`/resume`, F4) does, or delete an
+/// Antigravity Desktop conversation via its running local `ConversationService`.
 ///
-/// The jetbox file is the source agy rebuilds the summaries table from, so dropping only the
-/// table rows would bring the conversation back on the next start. It is changed first in
-/// memory and checked to be the known map layout; anything else is refused before writing.
-/// IDE conversations (`~/.gemini/antigravity`) keep their index elsewhere and stay read-only.
+/// For CLI (`antigravity-cli`), this removes its row in `conversation_summaries.db`, its entry in
+/// `jetbox_summaries_proto.pb`, then `conversations/<id>.db`, `brain/<id>/` and the annotation.
+/// For Desktop (`antigravity`), this checks `presence/<id>.lock` and delegates deletion to the
+/// running Desktop daemon so in-memory state, `agyhub_summaries_proto.pb`, and child runs stay
+/// consistent. Standalone IDE/ACP/Orca conversations stay read-only.
+#[cfg(test)]
 pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
+    delete_session_with_context(root, path, session_id, &mut AgyDeleteContext::default())
+}
+
+pub(crate) fn delete_session_with_context(
+    root: &Path,
+    path: &Path,
+    session_id: &str,
+    ctx: &mut AgyDeleteContext,
+) -> Result<bool, String> {
     if !valid_session_id(session_id) {
         return Err("Invalid Antigravity session ID".into());
     }
@@ -1613,12 +1916,90 @@ pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool
     let app_dir = root
         .parent()
         .filter(|_| root.file_name().is_some_and(|name| name == "brain"))
-        .filter(|dir| {
-            dir.file_name()
-                .is_some_and(|name| name == "antigravity-cli")
-        })
         .ok_or("Delete this session in Antigravity to keep its index and summaries consistent")?;
 
+    match app_dir.file_name().and_then(|name| name.to_str()) {
+        Some("antigravity-cli") => delete_cli_session(app_dir, root, session_id),
+        Some("antigravity") => delete_desktop_session(app_dir, path, session_id, ctx),
+        _ => Err(
+            "Delete this session in Antigravity to keep its index and summaries consistent".into(),
+        ),
+    }
+}
+
+fn delete_desktop_session(
+    app_dir: &Path,
+    path: &Path,
+    session_id: &str,
+    ctx: &mut AgyDeleteContext,
+) -> Result<bool, String> {
+    if is_presence_locked(app_dir, session_id)? {
+        return Err(
+            "This conversation is open in Antigravity. Close it there before deleting".into(),
+        );
+    }
+    if !is_desktop_session_archived(app_dir, session_id) {
+        return Err("Archive this conversation in Antigravity before deleting".into());
+    }
+    let Some(daemon) = ctx.daemons.get_or_discover(app_dir)? else {
+        return Err(
+            "Antigravity Desktop is not running. Open Antigravity to delete desktop sessions"
+                .into(),
+        );
+    };
+
+    let conversation = app_dir
+        .join("conversations")
+        .join(format!("{session_id}.db"));
+    let cache_key = trajectory_cache_key(&conversation);
+
+    match daemon.get_conversation_state(session_id)? {
+        ConversationLookup::Found {
+            archived: false, ..
+        } => {
+            return Err("Archive this conversation in Antigravity before deleting".into());
+        }
+        ConversationLookup::Found { is_idle: false, .. } => {
+            return Err(
+                "This conversation is running in Antigravity. Wait for it to finish before deleting"
+                    .into(),
+            );
+        }
+        ConversationLookup::NotFound => {
+            if !path.exists() {
+                TRAJECTORY_CACHE.lock_recover().remove(&cache_key);
+                return Ok(true);
+            }
+            return Err(
+                "Antigravity did not recognize this conversation; delete it in Antigravity".into(),
+            );
+        }
+        ConversationLookup::Found {
+            is_idle: true,
+            archived: true,
+        } => {}
+    }
+
+    match daemon.delete_conversation(session_id)? {
+        DeleteRpcOutcome::Deleted => {
+            TRAJECTORY_CACHE.lock_recover().remove(&cache_key);
+            Ok(true)
+        }
+        DeleteRpcOutcome::NotFound => {
+            if !path.exists() {
+                TRAJECTORY_CACHE.lock_recover().remove(&cache_key);
+                Ok(true)
+            } else {
+                Err(
+                    "Antigravity did not recognize this conversation; delete it in Antigravity"
+                        .into(),
+                )
+            }
+        }
+    }
+}
+
+fn delete_cli_session(app_dir: &Path, root: &Path, session_id: &str) -> Result<bool, String> {
     // agy holds this lock while the conversation is open; keep it until the files are gone.
     let presence = app_dir.join("presence").join(format!("{session_id}.lock"));
     let presence_lock = lock_presence(&presence)?;
@@ -3147,12 +3528,266 @@ mod tests {
         assert_eq!(fixture.rows("conversation_summaries", "aaa-1"), 1);
 
         let desktop = AgyFixture::new("antigravity", &["aaa-1"]);
-        assert!(desktop.delete("aaa-1").is_err());
+        // Unarchived desktop session is refused before checking daemon.
+        let unarchived_err = desktop.delete("aaa-1").unwrap_err();
+        assert!(
+            unarchived_err.contains("Archive this conversation"),
+            "{unarchived_err}"
+        );
+        assert_eq!(desktop.traces("aaa-1").len(), 4);
+
+        // Once archived on disk, offline desktop refuses cleanly without touching files.
+        fs::write(
+            desktop.app.join("annotations/aaa-1.pbtxt"),
+            "title:\"Archived\"  archived:true",
+        )
+        .unwrap();
+        let desktop_err = desktop.delete("aaa-1").unwrap_err();
+        assert!(desktop_err.contains("not running"), "{desktop_err}");
         assert_eq!(desktop.traces("aaa-1").len(), 4);
 
         let ide = AgyFixture::new("antigravity-ide", &["aaa-1"]);
-        assert!(ide.delete("aaa-1").is_err());
+        assert!(ide
+            .delete("aaa-1")
+            .unwrap_err()
+            .contains("Delete this session in Antigravity"));
         assert_eq!(ide.traces("aaa-1").len(), 4);
+    }
+
+    #[test]
+    fn pbtxt_archived_parser_ignores_quoted_titles_and_matches_field() {
+        assert!(pbtxt_has_archived_true(
+            r#"title:"Normal"  archived:true  plan_execute:true"#
+        ));
+        assert!(pbtxt_has_archived_true(
+            "title:\"Normal\"\narchived: true\n"
+        ));
+        assert!(pbtxt_has_archived_true(
+            "nested { x: 1 }  # 中文注释\narchived: true"
+        ));
+        assert!(!pbtxt_has_archived_true(
+            r#"title:"Fix archived:true bug"  plan_execute:true"#
+        ));
+        assert!(!pbtxt_has_archived_true(
+            r#"title:"Escaped \" archived:true \" quote""#
+        ));
+        assert!(!pbtxt_has_archived_true(
+            "title:'Single archived:true quote'"
+        ));
+        assert!(!pbtxt_has_archived_true(
+            "title:\"Normal\"\n# archived: true\nplan_execute:true"
+        ));
+        assert!(!pbtxt_has_archived_true(
+            "title:\"Normal\"  nested { archived: true }"
+        ));
+        assert!(!pbtxt_has_archived_true(
+            "title:\"Normal\"  nested < archived: true >"
+        ));
+        assert!(!pbtxt_has_archived_true(
+            "# 中文注释 archived: true\n'中文'\n中文: 1"
+        ));
+        assert!(!pbtxt_has_archived_true(
+            r#"title:"Normal"  archived:false"#
+        ));
+        assert!(!pbtxt_has_archived_true(
+            r#"title:"Normal"  archived_at:true"#
+        ));
+    }
+
+    #[test]
+    fn scan_root_populates_archived_flag_for_desktop_only() {
+        if crate::config::sqlite_unsupported_in_temp_dir() {
+            return;
+        }
+        let desktop = AgyFixture::new("antigravity", &["arch-1", "active-1"]);
+        fs::remove_file(desktop.app.join("conversation_summaries.db")).unwrap();
+        for id in ["arch-1", "active-1"] {
+            write_jsonl(
+                &desktop
+                    .app
+                    .join("brain")
+                    .join(id)
+                    .join(".system_generated/logs/transcript_full.jsonl"),
+                &[json!({"step_index": 0, "type": "USER_INPUT", "content": "hello"})],
+            );
+        }
+        fs::write(
+            desktop.app.join("annotations/arch-1.pbtxt"),
+            "title:\"Arch\"  archived:true",
+        )
+        .unwrap();
+        let mut sessions = scan_root(&desktop.app.join("brain"), &ResumeMode::Unsupported);
+        sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].session_id, "active-1");
+        assert_eq!(sessions[0].archived, Some(false));
+        assert_eq!(sessions[1].session_id, "arch-1");
+        assert_eq!(sessions[1].archived, Some(true));
+
+        let cli = AgyFixture::new("antigravity-cli", &["cli-1"]);
+        fs::remove_file(cli.app.join("conversation_summaries.db")).unwrap();
+        write_jsonl(
+            &cli.app
+                .join("brain/cli-1/.system_generated/logs/transcript_full.jsonl"),
+            &[json!({"step_index": 0, "type": "USER_INPUT", "content": "hello"})],
+        );
+        let cli_sessions = scan_root(&cli.app.join("brain"), &ResumeMode::Default);
+        assert_eq!(cli_sessions.len(), 1);
+        assert_eq!(cli_sessions[0].archived, None);
+    }
+
+    #[test]
+    fn agy_desktop_delete_calls_daemon_for_archived_idle_and_evicts_cache() {
+        if crate::config::sqlite_unsupported_in_temp_dir() {
+            return;
+        }
+        let fixture = AgyFixture::new("antigravity", &["idle-1"]);
+        fs::write(
+            fixture.app.join("annotations/idle-1.pbtxt"),
+            "title:\"Archived\"  archived:true",
+        )
+        .unwrap();
+        let conv_db = fixture
+            .app
+            .join("conversations/idle-1.db")
+            .canonicalize()
+            .unwrap();
+        let brain_dir = fixture.app.join("brain/idle-1");
+        let conv_db_for_server = conv_db.clone();
+        let brain_for_server = brain_dir.clone();
+
+        TRAJECTORY_CACHE
+            .lock_recover()
+            .insert(conv_db.clone(), (db_stamp(&conv_db).unwrap(), false));
+
+        let server =
+            agy_daemon::test_support::MockDaemonServer::start("desktop-tok", move |req| match req
+                .path
+                .as_str()
+            {
+                "/product.v1.ConversationService/ListConversations" => {
+                    (200, json!({ "conversations": [] }).to_string())
+                }
+                "/product.v1.ConversationService/GetConversation" => (
+                    200,
+                    json!({
+                        "id": "idle-1",
+                        "annotations": { "archived": true },
+                        "state": { "runState": "RUN_STATE_IDLE" }
+                    })
+                    .to_string(),
+                ),
+                "/product.v1.ConversationService/DeleteConversation" => {
+                    let _ = fs::remove_dir_all(&brain_for_server);
+                    let _ = fs::remove_file(&conv_db_for_server);
+                    (200, "{}".to_string())
+                }
+                _ => (404, "{}".to_string()),
+            });
+        server.write_hub_file(&fixture.app);
+
+        assert_eq!(fixture.delete("idle-1"), Ok(true));
+        assert!(!brain_dir.exists());
+        assert!(!TRAJECTORY_CACHE.lock_recover().contains_key(&conv_db));
+        assert!(server
+            .recorded_paths()
+            .iter()
+            .any(|p| p == "/product.v1.ConversationService/DeleteConversation"));
+    }
+
+    #[test]
+    fn agy_desktop_delete_refuses_unarchived_open_running_and_unrecognized_conversations() {
+        if crate::config::sqlite_unsupported_in_temp_dir() {
+            return;
+        }
+        let fixture = AgyFixture::new(
+            "antigravity",
+            &[
+                "unarchived-disk",
+                "unarchived-live",
+                "open-1",
+                "run-1",
+                "missing-1",
+            ],
+        );
+        for id in ["unarchived-live", "open-1", "run-1", "missing-1"] {
+            fs::write(
+                fixture.app.join("annotations").join(format!("{id}.pbtxt")),
+                "title:\"Archived\"  archived:true",
+            )
+            .unwrap();
+        }
+        let server = agy_daemon::test_support::MockDaemonServer::start("desktop-tok", |req| {
+            match req.path.as_str() {
+                "/product.v1.ConversationService/ListConversations" => {
+                    (200, json!({ "conversations": [] }).to_string())
+                }
+                "/product.v1.ConversationService/GetConversation" => {
+                    match req.body.get("conversationId").and_then(Value::as_str) {
+                        Some("unarchived-live") => (
+                            200,
+                            json!({
+                                "id": "unarchived-live",
+                                "annotations": { "archived": false },
+                                "state": { "runState": "RUN_STATE_IDLE" }
+                            })
+                            .to_string(),
+                        ),
+                        Some("run-1") => (
+                            200,
+                            json!({
+                                "id": "run-1",
+                                "annotations": { "archived": true },
+                                "state": { "runState": "RUN_STATE_RUNNING" }
+                            })
+                            .to_string(),
+                        ),
+                        Some("missing-1") => (404, json!({ "code": "not_found" }).to_string()),
+                        _ => (
+                            200,
+                            json!({
+                                "id": "open-1",
+                                "annotations": { "archived": true },
+                                "state": { "runState": "RUN_STATE_IDLE" }
+                            })
+                            .to_string(),
+                        ),
+                    }
+                }
+                "/product.v1.ConversationService/DeleteConversation" => (200, "{}".to_string()),
+                _ => (404, "{}".to_string()),
+            }
+        });
+        server.write_hub_file(&fixture.app);
+
+        // 1. Unarchived on disk must refuse before calling DeleteConversation.
+        let err = fixture.delete("unarchived-disk").unwrap_err();
+        assert!(err.contains("Archive this conversation"), "{err}");
+
+        // 2. Archived on disk but unarchived in live daemon must refuse.
+        let err = fixture.delete("unarchived-live").unwrap_err();
+        assert!(err.contains("Archive this conversation"), "{err}");
+
+        // 3. Open presence lock must refuse before calling DeleteConversation.
+        let held = fs::File::open(fixture.app.join("presence/open-1.lock")).unwrap();
+        held.lock().unwrap();
+        let err = fixture.delete("open-1").unwrap_err();
+        assert!(err.contains("open in Antigravity"), "{err}");
+        drop(held);
+
+        // 4. Running conversation must refuse before calling DeleteConversation.
+        let err = fixture.delete("run-1").unwrap_err();
+        assert!(err.contains("running in Antigravity"), "{err}");
+
+        // 5. 404 while transcript still exists on disk must refuse.
+        let err = fixture.delete("missing-1").unwrap_err();
+        assert!(err.contains("did not recognize"), "{err}");
+
+        // DeleteConversation must never have been invoked for any of the five.
+        assert!(!server
+            .recorded_paths()
+            .iter()
+            .any(|p| p == "/product.v1.ConversationService/DeleteConversation"));
     }
 
     #[test]

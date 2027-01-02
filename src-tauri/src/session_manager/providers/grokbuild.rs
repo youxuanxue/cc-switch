@@ -248,6 +248,7 @@ fn parse_summary_with_status(path: &Path, status: &mut ScanStatus) -> Option<Ses
         last_active_at,
         source_path: Some(path.to_string_lossy().to_string()),
         resume_command: Some(format!("grok --resume {session_id}")),
+        archived: None,
     })
 }
 

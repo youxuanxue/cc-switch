@@ -170,39 +170,64 @@ describe("session utils", () => {
     );
   });
 
-  it("lets Antigravity CLI sessions be deleted but keeps IDE, ACP, and index-only ones native", () => {
-    const agy = (sourcePath?: string): SessionMeta => ({
+  it("lets Antigravity CLI and archived Desktop sessions be deleted while keeping unarchived Desktop, IDE, ACP, and index-only ones protected", () => {
+    const agy = (sourcePath?: string, archived?: boolean): SessionMeta => ({
       providerId: "agy",
       sessionId: "aaa-1",
       sourcePath,
+      archived,
     });
     const log = ".system_generated/logs/transcript_full.jsonl";
     const cli = agy(`/home/u/.gemini/antigravity-cli/brain/aaa-1/${log}`);
     const keyCard = agy(
       `C:\\Users\\u\\.cc-switch\\agy\\p\\antigravity-cli\\brain\\aaa-1\\${log}`,
     );
-    const desktop = agy(`/home/u/.gemini/antigravity/brain/aaa-1/${log}`);
-    const ide = agy(`/home/u/.gemini/antigravity-ide/brain/aaa-1/${log}`);
-    const acp = agy(`/home/u/.gemini/antigravity-acp/brain/aaa-1/${log}`);
+    const desktopArchived = agy(
+      `/home/u/.gemini/antigravity/brain/aaa-1/${log}`,
+      true,
+    );
+    const desktopWinArchived = agy(
+      `C:\\Users\\u\\.gemini\\antigravity\\brain\\aaa-1\\${log}`,
+      true,
+    );
+    const desktopUnarchived = agy(
+      `/home/u/.gemini/antigravity/brain/aaa-1/${log}`,
+      false,
+    );
+    const desktopUnknownArchive = agy(
+      `/home/u/.gemini/antigravity/brain/aaa-1/${log}`,
+    );
+    const ide = agy(`/home/u/.gemini/antigravity-ide/brain/aaa-1/${log}`, true);
+    const acp = agy(`/home/u/.gemini/antigravity-acp/brain/aaa-1/${log}`, true);
     const t3Acp = agy(
       `/home/u/.t3/userdata/providers/antigravity/abc123/antigravity-acp/brain/aaa-1/${log}`,
+      true,
     );
     const t3AcpWin = agy(
       `C:\\Users\\u\\.t3\\userdata\\providers\\antigravity\\abc123\\antigravity-acp\\brain\\aaa-1\\${log}`,
+      true,
     );
     const orcaWin = agy(
       `C:\\Users\\u\\AppData\\Roaming\\orca\\agy-sessions\\0123456789abcdef0123456789abcdef\\brain\\aaa-1\\${log}`,
+      true,
     );
-    const indexOnly = agy();
+    const indexOnly = agy(undefined, true);
 
-    expect(isSessionDeletable(cli)).toBe(true);
-    expect(isSessionDeletable(keyCard)).toBe(true);
-    expect(nativeSessionDeleteHint(cli)).toBeUndefined();
-    expect(isSessionBulkDeletable(cli)).toBe(false);
+    for (const session of [cli, keyCard, desktopArchived, desktopWinArchived]) {
+      expect(isSessionDeletable(session)).toBe(true);
+      expect(isSessionBulkDeletable(session)).toBe(true);
+      expect(nativeSessionDeleteHint(session)).toBeUndefined();
+    }
+    for (const session of [desktopUnarchived, desktopUnknownArchive]) {
+      expect(isSessionDeletable(session)).toBe(false);
+      expect(isSessionBulkDeletable(session)).toBe(false);
+      expect(nativeSessionDeleteHint(session)).toBe(
+        "sessionManager.agyUnarchivedDeleteHint",
+      );
+    }
     for (const session of [
       { ...cli, sessionId: "different-conversation" },
       agy("/tmp/antigravity-cli/brain/aaa-1/not-a-transcript"),
-      desktop,
       ide,
       acp,
       t3Acp,
@@ -211,6 +236,7 @@ describe("session utils", () => {
       indexOnly,
     ]) {
       expect(isSessionDeletable(session)).toBe(false);
+      expect(isSessionBulkDeletable(session)).toBe(false);
       expect(nativeSessionDeleteHint(session)).toBe(
         "sessionManager.agyDeleteHint",
       );
@@ -253,7 +279,7 @@ describe("session utils", () => {
   });
 
   it.each(["stale", "inactive"] as const)(
-    "excludes individual-only and native-only sessions from %s cleanup",
+    "excludes native-only sessions while including Antigravity CLI and Desktop in %s cleanup",
     (mode) => {
       const native = [
         "copilot",
@@ -280,6 +306,30 @@ describe("session utils", () => {
           "/tmp/antigravity-cli/brain/s/.system_generated/logs/transcript_full.jsonl",
         lastActiveAt: 1,
       };
+      const desktop = {
+        providerId: "agy",
+        sessionId: "d",
+        sourcePath:
+          "/tmp/antigravity/brain/d/.system_generated/logs/transcript_full.jsonl",
+        lastActiveAt: 1,
+        archived: true,
+      };
+      const desktopUnarchived = {
+        providerId: "agy",
+        sessionId: "du",
+        sourcePath:
+          "/tmp/antigravity/brain/du/.system_generated/logs/transcript_full.jsonl",
+        lastActiveAt: 1,
+        archived: false,
+      };
+      const ide = {
+        providerId: "agy",
+        sessionId: "i",
+        sourcePath:
+          "/tmp/antigravity-ide/brain/i/.system_generated/logs/transcript_full.jsonl",
+        lastActiveAt: 1,
+        archived: true,
+      };
       const codex = {
         providerId: "codex",
         sessionId: "available",
@@ -287,10 +337,14 @@ describe("session utils", () => {
         lastActiveAt: 1,
       };
       expect(
-        summarizeCleanupCandidates([...native, cli, codex], mode, 1),
+        summarizeCleanupCandidates(
+          [...native, cli, desktop, desktopUnarchived, ide, codex],
+          mode,
+          1,
+        ),
       ).toEqual({
-        candidates: [codex],
-        skippedNotDeletable: native.length + 1,
+        candidates: [cli, desktop, codex],
+        skippedNotDeletable: native.length + 2,
       });
     },
   );

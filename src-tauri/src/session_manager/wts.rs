@@ -640,6 +640,7 @@ mod tests {
             last_active_at: None,
             source_path: None,
             resume_command: None,
+            archived: None,
         }];
 
         let result = super::classify_stale_registered_wts_worktrees_in(root.path(), &sessions)
@@ -725,6 +726,7 @@ mod tests {
                 last_active_at: None,
                 source_path: None,
                 resume_command: None,
+                archived: None,
             },
             SessionMeta {
                 provider_id: "codex".to_string(),
@@ -736,6 +738,7 @@ mod tests {
                 last_active_at: None,
                 source_path: None,
                 resume_command: None,
+                archived: None,
             },
         ];
 
@@ -816,6 +819,7 @@ mod tests {
             last_active_at: None,
             source_path: None,
             resume_command: None,
+            archived: None,
         }];
         let path = active
             .canonicalize()

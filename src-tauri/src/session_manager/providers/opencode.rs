@@ -238,6 +238,7 @@ fn parse_sqlite_session_row(
         last_active_at: Some(updated),
         source_path: Some(format!("sqlite:{db_display}:{session_id}")),
         resume_command: Some(format!("opencode -s {session_id}")),
+        archived: None,
     })
 }
 
@@ -947,6 +948,7 @@ fn parse_session_with_status(
         last_active_at: updated_at.or(created_at),
         source_path: Some(source_path),
         resume_command: Some(format!("opencode -s {session_id}")),
+        archived: None,
     })
 }
 

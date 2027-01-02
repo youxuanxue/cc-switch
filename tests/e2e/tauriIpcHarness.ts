@@ -30,6 +30,7 @@ interface SessionFixture {
   lastActiveAt?: number;
   sourcePath?: string;
   resumeCommand?: string;
+  archived?: boolean;
 }
 
 interface SessionMessageFixture {

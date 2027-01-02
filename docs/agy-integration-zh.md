@@ -69,13 +69,16 @@ Skills 复用既有 SSOT、下载、链接/复制和备份机制，新增独立�
 
 ## 会话和 Token 语义
 
-会话同时扫描 CLI 的 `~/.gemini/antigravity-cli/brain` 与 Antigravity IDE 的 `~/.gemini/antigravity/brain`（布局相同，各自带同级 `conversation_summaries.db`）；缺失的目录会被忽略，同一会话 ID 只计一次。
+会话同时扫描 CLI 的 `~/.gemini/antigravity-cli/brain` 与 Antigravity 桌面端的 `~/.gemini/antigravity/brain`（以及独立 IDE / ACP / T3 Code / Orca 根目录，布局相同，各自带同级 `conversation_summaries.db`）；缺失的目录会被忽略，同一会话 ID 只计一次。桌面端会话额外读取 `annotations/<id>.pbtxt` 标记归档状态（`archived`）。
 
 会话列表以只读方式打开 SQLite，读取 `conversation_summaries` 的标题、预览、工作目录和时间。列表优先使用索引，避免每次刷新都解析所有正文；没有索引时回退解析 JSONL。只有二进制记录、没有可读日志的会话仍可展示摘要和恢复命令，不伪造正文。
 
 JSONL 按 `step_index` 排序，同步骤重复写入取最后一条，容忍尾部未写完的数据。当前已实测 `USER_INPUT`、`PLANNER_RESPONSE`，其他步骤保留文本供预览。路径归属经过校验，目录中的链接不能将会话读取引向根目录外。
 
-恢复命令为 `agy --conversation=<id>`。CCS 不删除 agy 会话，因为正文、二进制存储和摘要索引需由 agy 一起维护；界面和后端均明确要求在原应用中删除。
+恢复命令为 `agy --conversation=<id>`（仅 CLI / 私有目录会话支持）。删除与清理策略按来源区分：
+- **CLI 会话**（`antigravity-cli/brain`）：检查 `presence/<id>.lock` 未占用后，同步清理 `conversation_summaries.db`、`jetbox_summaries_proto.pb`、`conversations/<id>.db`、`brain/<id>/` 与 `annotations/<id>.pbtxt`。
+- **桌面端会话**（`antigravity/brain`）：仅**已归档（`archived: true`）且空闲未打开**的会话允许在 CCS 中删除或清理；后端通过本地运行的 Antigravity `ConversationService/DeleteConversation` 原生删除，桌面端未运行时拒绝离线改写；**未归档**的桌面端会话（仍在 Antigravity 左侧栏）受前端、活跃态探测与后端删除三重保护，必须先在 Antigravity 中归档。
+- **IDE / ACP / T3 Code / Orca / 纯索引会话**：保持只读，界面和后端均要求在原应用中删除。
 
 Token 用量只导入完成的模型响应。实测使用本地模拟 Gemini SSE 响应：输入总量 100、缓存 20、回答 5、思考 7，agy 导出的结果为：
 

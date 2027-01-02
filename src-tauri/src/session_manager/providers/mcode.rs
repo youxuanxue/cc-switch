@@ -71,6 +71,7 @@ fn scan(conn: &Connection, data_dir: &Path) -> rusqlite::Result<Vec<SessionMeta>
             project_dir: row.get(2)?,
             created_at: row.get(3)?,
             last_active_at: row.get(4)?,
+            archived: None,
         })
     })?;
     rows.collect()

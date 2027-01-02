@@ -267,6 +267,7 @@ fn scan_sessions_in(root: &Path, status: &mut ScanStatus) -> Result<Vec<SessionM
                 last_active_at: record.updated_at_ms,
                 source_path: delete_target_path(&record.metadata_path, status),
                 resume_command: None,
+                archived: None,
             })
             .collect()
     })

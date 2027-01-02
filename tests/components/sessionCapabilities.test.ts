@@ -201,4 +201,68 @@ describe("inactive session cleanup", () => {
     expect(targets.map((item) => item.sessionId)).toEqual(["idle"]);
     expect(skippedLive).toBe(1);
   });
+
+  it.each(["stale", "inactive"] as const)(
+    "includes archived Antigravity Desktop and CLI transcripts in %s cleanup while skipping unarchived Desktop, IDE/ACP, and live ones",
+    (mode) => {
+      const log = ".system_generated/logs/transcript_full.jsonl";
+      const desktopIdle = session({
+        providerId: "agy",
+        sessionId: "desk-idle",
+        sourcePath: `/Users/me/.gemini/antigravity/brain/desk-idle/${log}`,
+        lastActiveAt: NOW - 40 * MS_PER_DAY,
+        archived: true,
+      });
+      const desktopUnarchived = session({
+        providerId: "agy",
+        sessionId: "desk-unarchived",
+        sourcePath: `/Users/me/.gemini/antigravity/brain/desk-unarchived/${log}`,
+        lastActiveAt: NOW - 40 * MS_PER_DAY,
+        archived: false,
+      });
+      const desktopLive = session({
+        providerId: "agy",
+        sessionId: "desk-live",
+        sourcePath: `/Users/me/.gemini/antigravity/brain/desk-live/${log}`,
+        lastActiveAt: NOW - 40 * MS_PER_DAY,
+        archived: true,
+      });
+      const cliIdle = session({
+        providerId: "agy",
+        sessionId: "cli-idle",
+        sourcePath: `/Users/me/.gemini/antigravity-cli/brain/cli-idle/${log}`,
+        lastActiveAt: NOW - 40 * MS_PER_DAY,
+      });
+      const ideOnly = session({
+        providerId: "agy",
+        sessionId: "ide-1",
+        sourcePath: `/Users/me/.gemini/antigravity-ide/brain/ide-1/${log}`,
+        lastActiveAt: NOW - 40 * MS_PER_DAY,
+        archived: true,
+      });
+
+      const { candidates, skippedNotDeletable } = summarizeCleanupCandidates(
+        [desktopIdle, desktopUnarchived, desktopLive, cliIdle, ideOnly],
+        mode,
+        30,
+        NOW,
+      );
+      expect(candidates.map((item) => item.sessionId)).toEqual([
+        "desk-idle",
+        "desk-live",
+        "cli-idle",
+      ]);
+      expect(skippedNotDeletable).toBe(2);
+
+      const { targets, skippedLive } = excludeLiveSessions(
+        candidates,
+        new Set([getSessionLiveKey(desktopLive)]),
+      );
+      expect(targets.map((item) => item.sessionId)).toEqual([
+        "desk-idle",
+        "cli-idle",
+      ]);
+      expect(skippedLive).toBe(1);
+    },
+  );
 });

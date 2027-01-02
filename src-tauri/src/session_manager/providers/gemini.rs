@@ -552,6 +552,7 @@ fn parse_session_with_status(path: &Path, status: &mut ScanStatus) -> Option<Ses
         last_active_at: last_active_at.or(created_at),
         source_path: Some(source_path),
         resume_command: Some(format!("gemini --resume {session_id}")),
+        archived: None,
     })
 }
 

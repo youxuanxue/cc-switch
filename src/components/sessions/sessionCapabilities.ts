@@ -30,15 +30,20 @@ export function sessionMessageSourcePath(
 export function nativeSessionDeleteHint(session: SessionMeta) {
   switch (session.providerId) {
     case "agy": {
-      // Only an exported CLI transcript has a matching native index deletion path.
-      const cliId = session.sourcePath
-        ?.replace(/\\/g, "/")
-        .match(
-          /\/antigravity-cli\/brain\/([^/]+)\/\.system_generated\/logs\/transcript_full\.jsonl$/,
-        )?.[1];
-      return cliId === session.sessionId
-        ? undefined
-        : "sessionManager.agyDeleteHint";
+      // Exported CLI transcripts and archived Desktop transcripts have verified deletion paths
+      // (CLI index cleanup and Desktop ConversationService/DeleteConversation).
+      // Unarchived Desktop conversations remain active on Antigravity's sidebar and stay protected.
+      const normalized = session.sourcePath?.replace(/\\/g, "/");
+      const match = normalized?.match(
+        /\/(antigravity-cli|antigravity)\/brain\/([^/]+)\/\.system_generated\/logs\/transcript_full\.jsonl$/,
+      );
+      if (!match || match[2] !== session.sessionId) {
+        return "sessionManager.agyDeleteHint";
+      }
+      if (match[1] === "antigravity" && session.archived !== true) {
+        return "sessionManager.agyUnarchivedDeleteHint";
+      }
+      return undefined;
     }
     case "mcode":
       return "sessionManager.mcodeDeleteHint";
@@ -74,9 +79,8 @@ export function isSessionDeletable(session: SessionMeta): boolean {
   return true;
 }
 
-/** Even CLI Antigravity sessions require an explicit individual confirmation. */
 export function isSessionBulkDeletable(session: SessionMeta): boolean {
-  return session.providerId !== "agy" && isSessionDeletable(session);
+  return isSessionDeletable(session);
 }
 
 export function normalizeStaleCleanupDays(days: number): number | null {

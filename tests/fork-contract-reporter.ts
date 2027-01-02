@@ -5,6 +5,7 @@ export const REQUIRED_FORK_CONTRACTS = [
   "@fork-session-actions",
   "@fork-session-empty-cleanup",
   "@fork-session-live-cleanup",
+  "@fork-session-agy-desktop-cleanup",
   "@fork-session-cleanup-probe-failure",
   "@fork-session-projects",
   "@fork-session-cursor-resume",

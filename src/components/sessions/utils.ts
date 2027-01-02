@@ -158,10 +158,11 @@ export const getSessionTime = (session: SessionMeta) =>
 export const sortSessionsByTime = (sessions: SessionMeta[]) =>
   [...sessions].sort((a, b) => getSessionTime(b) - getSessionTime(a));
 
-/** Codex / Grok Build 把归档的会话放在 archived_sessions 目录下。 */
+/** Codex / Grok Build 把归档的会话放在 archived_sessions 目录下；Antigravity 桌面端由后端读取 annotations 标记。 */
 export const isArchivedSession = (session: SessionMeta) =>
-  (session.providerId === "codex" || session.providerId === "grokbuild") &&
-  /[\\/]archived_sessions[\\/]/.test(session.sourcePath ?? "");
+  session.archived === true ||
+  ((session.providerId === "codex" || session.providerId === "grokbuild") &&
+    /[\\/]archived_sessions[\\/]/.test(session.sourcePath ?? ""));
 
 export const normalizeProjectDir = (projectDir?: string | null) => {
   const trimmed = projectDir?.trim().replace(/[\\/]+$/, "") || "";

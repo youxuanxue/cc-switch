@@ -1102,12 +1102,14 @@ describe("SessionReader", () => {
     ).toBeInTheDocument();
   });
 
-  it("Antigravity 桌面版会话禁用终端恢复并在更多菜单显示原生删除提示", async () => {
+  it("Antigravity 已归档桌面版会话禁用终端恢复但允许删除", async () => {
     const user = userEvent.setup();
     renderReader("agy", [msg("user", [text("桌面版测试")], { turnId: "t1" })], {
+      sessionId: "desktop-1",
       sourcePath:
         "/Users/me/.gemini/antigravity/brain/desktop-1/.system_generated/logs/transcript_full.jsonl",
       resumeCommand: undefined,
+      archived: true,
     });
 
     // 桌面版会话不提供有效的终端恢复命令，按钮标为不可用并挂载桌面继续提示
@@ -1117,7 +1119,44 @@ describe("SessionReader", () => {
       "请在 Antigravity 桌面应用中继续此会话",
     );
 
-    // 更多菜单里「删除…」禁用并展示 Antigravity 原生删除提示
+    // 更多菜单里「删除…」可用，不再展示仅原生删除提示
+    await user.click(screen.getByRole("button", { name: /更多操作/ }));
+    expect(
+      await screen.findByRole("menuitem", { name: "删除…" }),
+    ).not.toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.queryByText("sessionManager.agyDeleteHint"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("Antigravity 未归档桌面版会话禁用删除并提示先归档", async () => {
+    const user = userEvent.setup();
+    renderReader("agy", [msg("user", [text("未归档测试")], { turnId: "t1" })], {
+      sessionId: "desktop-2",
+      sourcePath:
+        "/Users/me/.gemini/antigravity/brain/desktop-2/.system_generated/logs/transcript_full.jsonl",
+      resumeCommand: undefined,
+      archived: false,
+    });
+
+    await user.click(screen.getByRole("button", { name: /更多操作/ }));
+    expect(
+      await screen.findByRole("menuitem", { name: "删除…" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      await screen.findByText("sessionManager.agyUnarchivedDeleteHint"),
+    ).toBeInTheDocument();
+  });
+
+  it("Antigravity IDE 会话保持原生删除提示并禁用删除菜单", async () => {
+    const user = userEvent.setup();
+    renderReader("agy", [msg("user", [text("IDE 测试")], { turnId: "t1" })], {
+      sessionId: "ide-1",
+      sourcePath:
+        "/Users/me/.gemini/antigravity-ide/brain/ide-1/.system_generated/logs/transcript_full.jsonl",
+      resumeCommand: undefined,
+    });
+
     await user.click(screen.getByRole("button", { name: /更多操作/ }));
     expect(
       await screen.findByRole("menuitem", { name: "删除…" }),
