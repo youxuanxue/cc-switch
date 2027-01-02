@@ -1583,7 +1583,11 @@
       "detachedHead": "detached HEAD (dal silinmez)",
       "confirm": "Temizliği onayla",
       "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
-      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."
+      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches.",
+      "filterScopeNotice": "Geçerli liste filtreleri ({{filter}}) yalnızca boşta oturumlara uygulanır; worktree'ler ve önbellekler seçili proje kapsamına göre taranır.",
+      "directoriesCooldownHint": "(>24 sa boşta)",
+      "protectRecentInactive": "Son 1 saat içinde etkin olan oturumları koru",
+      "protectedRecent": "Son 1 saat içinde etkin olan {{count}} oturum korunuyor"
     },
     "searchPlaceholder": "Başlıkları, klasörleri, ilk/son mesajları veya oturum kimliklerini arayın",
     "searchPlaceholderContent": "Başlıkları, klasörleri, mesaj metnini veya oturum kimliklerini arayın",

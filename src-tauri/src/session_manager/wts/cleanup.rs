@@ -125,12 +125,39 @@ fn ancestor(repo: &Path, commit: &str, base: &str) -> bool {
     output(repo, &["merge-base", "--is-ancestor", commit, base]).is_some()
 }
 
+fn is_hex_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_compare_ancestor(compare: &serde_json::Value) -> bool {
+    match compare["status"].as_str() {
+        Some("identical") => matches!(compare["behind_by"].as_u64(), None | Some(0)),
+        Some("ahead") => compare["behind_by"].as_u64() == Some(0),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
 fn merged_pr(pr: &serde_json::Value, head: &str, base: &str) -> Option<String> {
+    merged_pr_for_project(pr, head, base, None)
+}
+
+fn merged_pr_for_project(
+    pr: &serde_json::Value,
+    head: &str,
+    base: &str,
+    project: Option<&str>,
+) -> Option<String> {
     if pr["head"]["sha"] != head || pr["base"]["ref"] != base || !pr["merged_at"].is_string() {
         return None;
     }
+    if let (Some(expected), Some(actual)) = (project, pr["base"]["repo"]["full_name"].as_str()) {
+        if !actual.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+    }
     let sha = pr["merge_commit_sha"].as_str()?;
-    (sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit())).then(|| sha.to_owned())
+    is_hex_sha(sha).then(|| sha.to_owned())
 }
 
 #[test]
@@ -142,7 +169,181 @@ fn squash_requires_exact_final_head_and_merged_base() {
     assert_eq!(merged_pr(&pr, "abc", "other"), None);
 }
 
+#[test]
+fn compare_ancestor_requires_identical_or_ahead_with_zero_behind() {
+    assert!(is_compare_ancestor(
+        &serde_json::json!({"status": "identical", "ahead_by": 0, "behind_by": 0})
+    ));
+    assert!(is_compare_ancestor(
+        &serde_json::json!({"status": "identical"})
+    ));
+    assert!(is_compare_ancestor(
+        &serde_json::json!({"status": "ahead", "ahead_by": 3, "behind_by": 0})
+    ));
+    assert!(!is_compare_ancestor(
+        &serde_json::json!({"status": "ahead", "ahead_by": 3, "behind_by": 1})
+    ));
+    assert!(!is_compare_ancestor(
+        &serde_json::json!({"status": "behind", "ahead_by": 0, "behind_by": 2})
+    ));
+    assert!(!is_compare_ancestor(
+        &serde_json::json!({"status": "diverged", "ahead_by": 1, "behind_by": 1})
+    ));
+    assert!(!is_compare_ancestor(&serde_json::json!({})));
+}
+
+#[test]
+fn merged_pr_rejects_mismatched_base_repo_full_name() {
+    let sha = "a".repeat(40);
+    let fork_pr = serde_json::json!({
+        "head": {"sha": "1".repeat(40)},
+        "base": {"ref": "main", "repo": {"full_name": "other/fork"}},
+        "merged_at": "2027-01-02T00:00:00Z",
+        "merge_commit_sha": sha,
+    });
+    assert_eq!(
+        merged_pr_for_project(&fork_pr, &"1".repeat(40), "main", Some("owner/repo")),
+        None
+    );
+    assert_eq!(
+        merged_pr_for_project(&fork_pr, &"1".repeat(40), "main", Some("OTHER/FORK")),
+        Some(sha)
+    );
+}
+
+#[test]
+fn merged_with_handles_stale_local_origin_main_via_remote_compare() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir(&repo).expect("repo dir");
+    let git = |args: &[&str]| {
+        let out = run_git(&repo, args).expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/repo.git",
+    ]);
+    fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-m", "base"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+    // Simulate a stale local refs/remotes/origin/main pointing at base_sha.
+    git(&["update-ref", "refs/remotes/origin/main", &base_sha]);
+
+    // Create a feature commit ahead of stale local origin/main.
+    git(&["checkout", "-b", "feat/work"]);
+    fs::write(repo.join("feat.txt"), "work\n").unwrap();
+    git(&["add", "feat.txt"]);
+    git(&["commit", "-m", "feat"]);
+    let head_sha = git(&["rev-parse", "HEAD"]);
+    let merge_sha = "b".repeat(40);
+
+    // 1. Squash-merged PR when local origin/main is stale: remote compare confirms merge_sha is on main.
+    let pr = serde_json::json!([{
+        "head": {"sha": head_sha},
+        "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+        "merged_at": "2027-01-02T00:00:00Z",
+        "merge_commit_sha": merge_sha,
+    }]);
+    assert!(merged_with(
+        &repo,
+        &head_sha,
+        |_, _| Some(pr.as_array().unwrap().clone()),
+        |project, commit, base| project == "owner/repo" && commit == merge_sha && base == "main",
+    ));
+
+    // 2. Squash-merged PR whose merge commit was force-pushed away: remote compare returns false.
+    assert!(!merged_with(
+        &repo,
+        &head_sha,
+        |_, _| Some(pr.as_array().unwrap().clone()),
+        |_, _, _| false,
+    ));
+
+    // 3. Regular fast-forward / merge commit with no PR metadata when local origin/main is stale.
+    assert!(merged_with(
+        &repo,
+        &head_sha,
+        |_, _| Some(vec![]),
+        |project, commit, base| project == "owner/repo" && commit == head_sha && base == "main",
+    ));
+
+    // 4. Unmerged commit when both PR lookup and compare return false / fail.
+    assert!(!merged_with(&repo, &head_sha, |_, _| None, |_, _, _| false));
+
+    // 5. Fork PR with mismatched base repo is rejected even if remote compare would say true for merge_sha.
+    let fork_pr = serde_json::json!([{
+        "head": {"sha": head_sha},
+        "base": {"ref": "main", "repo": {"full_name": "someone/fork"}},
+        "merged_at": "2027-01-02T00:00:00Z",
+        "merge_commit_sha": merge_sha,
+    }]);
+    assert!(!merged_with(
+        &repo,
+        &head_sha,
+        |_, _| Some(fork_pr.as_array().unwrap().clone()),
+        |_, commit, _| commit == merge_sha,
+    ));
+}
+
+fn gh_api_json(endpoint: &str) -> Option<serde_json::Value> {
+    let result = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            tokio::process::Command::new("gh")
+                .kill_on_drop(true)
+                .env("GH_PROMPT_DISABLED", "1")
+                .args(["api", "--hostname", "github.com", endpoint])
+                .output(),
+        )
+        .await
+    });
+    let Ok(Ok(result)) = result else { return None };
+    if !result.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<serde_json::Value>(&result.stdout).ok()
+}
+
+fn gh_fetch_commit_prs(project: &str, head: &str) -> Option<Vec<serde_json::Value>> {
+    if !is_hex_sha(head) {
+        return None;
+    }
+    gh_api_json(&format!("repos/{project}/commits/{head}/pulls"))?
+        .as_array()
+        .cloned()
+}
+
+fn gh_is_ancestor(project: &str, commit: &str, base_branch: &str) -> bool {
+    if !is_hex_sha(commit) || !matches!(base_branch, "main" | "master") {
+        return false;
+    }
+    gh_api_json(&format!("repos/{project}/compare/{commit}...{base_branch}"))
+        .is_some_and(|compare| is_compare_ancestor(&compare))
+}
+
 fn merged(repo: &Path, head: &str) -> bool {
+    merged_with(repo, head, gh_fetch_commit_prs, gh_is_ancestor)
+}
+
+fn merged_with(
+    repo: &Path,
+    head: &str,
+    mut fetch_prs: impl FnMut(&str, &str) -> Option<Vec<serde_json::Value>>,
+    mut check_remote_ancestor: impl FnMut(&str, &str, &str) -> bool,
+) -> bool {
     let origin = output(repo, &["remote", "get-url", "origin"]);
     let base = ["main", "master"].into_iter().find_map(|name| {
         let reference = if origin.is_some() {
@@ -157,6 +358,9 @@ fn merged(repo: &Path, head: &str) -> bool {
     };
     if ancestor(repo, head, &base) {
         return true;
+    }
+    if !is_hex_sha(head) {
+        return false;
     }
     let Some(url) = origin else { return false };
     let Some(project) = [
@@ -176,32 +380,16 @@ fn merged(repo: &Path, head: &str) -> bool {
     {
         return false;
     }
-    let result = tauri::async_runtime::block_on(async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(6),
-            tokio::process::Command::new("gh")
-                .kill_on_drop(true)
-                .env("GH_PROMPT_DISABLED", "1")
-                .args([
-                    "api",
-                    "--hostname",
-                    "github.com",
-                    &format!("repos/{project}/commits/{head}/pulls"),
-                ])
-                .output(),
-        )
-        .await
-    });
-    let Ok(Ok(result)) = result else { return false };
-    if !result.status.success() {
-        return false;
+    if let Some(prs) = fetch_prs(project, head) {
+        if prs
+            .iter()
+            .filter_map(|pr| merged_pr_for_project(pr, head, name, Some(project)))
+            .any(|sha| ancestor(repo, &sha, &base) || check_remote_ancestor(project, &sha, name))
+        {
+            return true;
+        }
     }
-    let Ok(prs) = serde_json::from_slice::<Vec<serde_json::Value>>(&result.stdout) else {
-        return false;
-    };
-    prs.iter()
-        .filter_map(|pr| merged_pr(pr, head, name))
-        .any(|sha| ancestor(repo, &sha, &base))
+    check_remote_ancestor(project, head, name)
 }
 
 fn busy_git(path: &Path, repo: &Path) -> bool {

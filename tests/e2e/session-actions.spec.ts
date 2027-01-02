@@ -1,13 +1,15 @@
 import { expect, test } from "@playwright/test";
 import { getRecordedInvokes, installTauriIpcHarness } from "./tauriIpcHarness";
 
+const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
+
 const cleanupSessions = ["Idle", "Live"].map((title) => ({
   providerId: "codex",
   sessionId: title,
   title,
   projectDir: "/work/acme/app",
   sourcePath: `/tmp/${title}.jsonl`,
-  lastActiveAt: Date.now(),
+  lastActiveAt: Date.now() - TWO_HOURS_MS,
 }));
 
 test("cleanup scopes the whole batch to the selected Git repository", async ({
@@ -286,6 +288,14 @@ test(
       sessions: [
         ...cleanupSessions,
         {
+          providerId: "codex",
+          sessionId: "JustEnded",
+          title: "JustEnded",
+          projectDir: "/work/acme/app",
+          sourcePath: "/tmp/JustEnded.jsonl",
+          lastActiveAt: Date.now(),
+        },
+        {
           providerId: "agy",
           sessionId: "native-only",
           title: "Antigravity transcript",
@@ -303,6 +313,7 @@ test(
     const cleanup = page.getByRole("dialog", { name: "清理" });
     await cleanup.getByRole("tab", { name: "全部未活跃" }).click();
     await expect(cleanup).toContainText("保留 1 个活跃会话、1 个不可删会话");
+    await expect(cleanup).toContainText("已保留 1 个最近 1 小时内活跃的会话");
     expect(
       (await getRecordedInvokes(page)).filter((call) =>
         call.command.startsWith("delete_session"),
@@ -318,6 +329,9 @@ test(
     await expect(
       list.getByRole("button", { name: "Idle", exact: true }),
     ).toHaveCount(0);
+    await expect(
+      list.getByRole("button", { name: "JustEnded", exact: true }),
+    ).toBeVisible();
     await expect(
       list.getByRole("button", { name: "Live", exact: true }),
     ).toBeVisible();
@@ -496,7 +510,7 @@ test(
           title: "Desktop Archived Idle",
           projectDir: "/work/acme/app",
           sourcePath: `/Users/me/.gemini/antigravity/brain/desk-idle/${log}`,
-          lastActiveAt: Date.now(),
+          lastActiveAt: Date.now() - TWO_HOURS_MS,
           archived: true,
         },
         {
@@ -505,7 +519,7 @@ test(
           title: "Desktop Sidebar Active",
           projectDir: "/work/acme/app",
           sourcePath: `/Users/me/.gemini/antigravity/brain/desk-unarchived/${log}`,
-          lastActiveAt: Date.now(),
+          lastActiveAt: Date.now() - TWO_HOURS_MS,
           archived: false,
         },
         {
@@ -514,7 +528,7 @@ test(
           title: "Desktop Archived Live",
           projectDir: "/work/acme/app",
           sourcePath: `/Users/me/.gemini/antigravity/brain/desk-live/${log}`,
-          lastActiveAt: Date.now(),
+          lastActiveAt: Date.now() - TWO_HOURS_MS,
           archived: true,
         },
         {
@@ -523,7 +537,7 @@ test(
           title: "IDE Native",
           projectDir: "/work/acme/app",
           sourcePath: `/Users/me/.gemini/antigravity-ide/brain/ide-only/${log}`,
-          lastActiveAt: Date.now(),
+          lastActiveAt: Date.now() - TWO_HOURS_MS,
           archived: true,
         },
       ],
@@ -565,7 +579,7 @@ test(
           projectDir: "/work/acme/app",
           sourcePath:
             "/Users/me/.workbuddy/projects/work-acme-app/wb-arch.jsonl",
-          lastActiveAt: Date.now(),
+          lastActiveAt: Date.now() - TWO_HOURS_MS,
           archived: true,
         },
         {
@@ -575,7 +589,7 @@ test(
           projectDir: "/work/acme/app",
           sourcePath:
             "/Users/me/.workbuddy/projects/work-acme-app/wb-open.jsonl",
-          lastActiveAt: Date.now(),
+          lastActiveAt: Date.now() - TWO_HOURS_MS,
           archived: false,
         },
         {
@@ -585,7 +599,7 @@ test(
           projectDir: "/work/acme/app/.codebuddy/worktrees/cb-task",
           sourcePath:
             "/Users/me/.codebuddy/projects/work-acme-app/cb-idle.jsonl",
-          lastActiveAt: Date.now(),
+          lastActiveAt: Date.now() - TWO_HOURS_MS,
         },
         {
           providerId: "codebuddy",
@@ -594,7 +608,7 @@ test(
           projectDir: "/work/acme/app",
           sourcePath:
             "/Users/me/.codebuddy/projects/work-acme-app/cb-live.jsonl",
-          lastActiveAt: Date.now(),
+          lastActiveAt: Date.now() - TWO_HOURS_MS,
         },
       ],
       worktrees: {

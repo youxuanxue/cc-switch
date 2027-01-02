@@ -314,4 +314,102 @@ describe("SessionManagerPruneDialogs build cache option", () => {
       );
     });
   });
+
+  it("shows filter scope notice, worktree 24h cooldown hint, and default 1h recent-session protection in inactive mode", async () => {
+    const user = userEvent.setup();
+    const now = 1_700_000_000_000;
+    vi.mocked(
+      sessionsApi.classifyStaleRegisteredWtsWorktrees,
+    ).mockResolvedValue({
+      removable: [
+        {
+          head: "aaa",
+          path: "/work/app-wt-old",
+          repoPath: "/work/app",
+          branch: "feat/old",
+        },
+      ],
+      skipped: [],
+    });
+    vi.mocked(sessionsApi.classifyLiveStates).mockImplementation(
+      async (items) =>
+        items.map((item) => ({
+          providerId: item.providerId,
+          sessionId: item.sessionId,
+          isLive: false,
+        })),
+    );
+
+    const execute = vi.fn().mockResolvedValue({
+      sessions: 2,
+      removed: 0,
+      branchesRemoved: 0,
+      storage: 0,
+      buildCacheReclaimedBytes: 0,
+      errors: [],
+    });
+    const prune = {
+      staleCleanupOpen: true,
+      setStaleCleanupOpen: vi.fn(),
+      staleCleanupDays: 30,
+      setStaleCleanupDays: vi.fn(),
+      openStaleCleanup: vi.fn(),
+      execute,
+    };
+
+    render(
+      <SessionManagerPruneDialogs
+        sessions={[
+          {
+            providerId: "codex",
+            sessionId: "recent-session",
+            title: "Recent Session",
+            projectDir: "/work/app",
+            sourcePath: "/tmp/recent.jsonl",
+            lastActiveAt: now - 10 * 60 * 1000,
+          },
+          {
+            providerId: "codex",
+            sessionId: "older-session",
+            title: "Older Session",
+            projectDir: "/work/app",
+            sourcePath: "/tmp/older.jsonl",
+            lastActiveAt: now - 3 * 60 * 60 * 1000,
+          },
+        ]}
+        currentDir="/work/app"
+        filterSummary="Codex · “demo”"
+        prune={prune}
+        now={now}
+        onDeleted={vi.fn()}
+      />,
+    );
+
+    expect(
+      await screen.findByText(/当前列表筛选（Codex · “demo”）仅作用于闲置会话/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("（静置超 24 小时）")).toBeInTheDocument();
+
+    // Switch to inactive mode: recent-session is protected by default (1h cooldown).
+    await user.click(
+      screen.getByRole("tab", { name: "sessionManager.cleanupModeInactive" }),
+    );
+    const protectRecent = screen.getByRole("checkbox", {
+      name: "保留最近 1 小时内活跃的会话",
+    });
+    expect(protectRecent).toBeChecked();
+    expect(
+      await screen.findByText("已保留 1 个最近 1 小时内活跃的会话"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "闲置会话 1" })).toBeChecked();
+
+    // Uncheck protection: both sessions become eligible.
+    await user.click(protectRecent);
+    expect(
+      await screen.findByRole("checkbox", { name: "闲置会话 2" }),
+    ).toBeChecked();
+    expect(
+      screen.queryByText("已保留 1 个最近 1 小时内活跃的会话"),
+    ).not.toBeInTheDocument();
+  });
 });

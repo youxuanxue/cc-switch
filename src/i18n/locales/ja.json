@@ -1651,7 +1651,11 @@
       "detachedHead": "detached HEAD（ブランチ削除なし）",
       "confirm": "整理を実行",
       "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
-      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."
+      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches.",
+      "filterScopeNotice": "現在のリスト絞り込み（{{filter}}）は未使用セッションのみに適用されます。作業ディレクトリとキャッシュは選択した対象範囲でスキャンされます。",
+      "directoriesCooldownHint": "（24時間以上未使用）",
+      "protectRecentInactive": "直近1時間以内に使用したセッションを保持",
+      "protectedRecent": "直近1時間以内に使用したセッション {{count}} 件を保持"
     },
     "searchPlaceholder": "タイトル・ディレクトリ・最初と最後のメッセージ・セッション ID で検索",
     "searchPlaceholderContent": "タイトル・ディレクトリ・メッセージ本文・セッション ID で検索",

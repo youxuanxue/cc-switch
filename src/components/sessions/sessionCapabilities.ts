@@ -2,6 +2,7 @@ import { isCursorCapabilitySupported } from "@/config/cursorCapabilities";
 import type { SessionMeta } from "@/types";
 
 export const MS_PER_DAY = 86_400_000;
+export const INACTIVE_CLEANUP_COOLDOWN_MS = 60 * 60 * 1000;
 export const STALE_CLEANUP_MIN_DAYS = 1;
 export const STALE_CLEANUP_MAX_DAYS = 3650;
 export const STALE_CLEANUP_DEFAULT_DAYS = 30;
@@ -126,27 +127,50 @@ export function sessionLiveProbeSourcePath(
   return sessionMessageSourcePath(session) ?? session.sourcePath ?? undefined;
 }
 
+export interface CleanupCandidateOptions {
+  inactiveCooldownMs?: number;
+}
+
 export function summarizeCleanupCandidates(
   sessions: SessionMeta[],
   mode: SessionCleanupMode,
   days: number,
   now = Date.now(),
-): { candidates: SessionMeta[]; skippedNotDeletable: number } {
+  options?: CleanupCandidateOptions,
+): {
+  candidates: SessionMeta[];
+  skippedNotDeletable: number;
+  skippedRecent: number;
+} {
   if (mode === "inactive") {
+    const cooldownMs = Math.max(0, options?.inactiveCooldownMs ?? 0);
+    const cutoff = cooldownMs > 0 ? now - cooldownMs : null;
     const candidates: SessionMeta[] = [];
     let skippedNotDeletable = 0;
+    let skippedRecent = 0;
     for (const session of sessions) {
-      if (isSessionBulkDeletable(session)) {
-        candidates.push(session);
-      } else {
+      if (!isSessionBulkDeletable(session)) {
         skippedNotDeletable += 1;
+        continue;
       }
+      if (cutoff !== null) {
+        const activityAt = getSessionActivityAt(session);
+        if (activityAt !== undefined && activityAt > cutoff) {
+          skippedRecent += 1;
+          continue;
+        }
+      }
+      candidates.push(session);
     }
-    return { candidates, skippedNotDeletable };
+    return { candidates, skippedNotDeletable, skippedRecent };
   }
 
   const { targets, skipped } = summarizeStaleCleanup(sessions, days, now);
-  return { candidates: targets, skippedNotDeletable: skipped };
+  return {
+    candidates: targets,
+    skippedNotDeletable: skipped,
+    skippedRecent: 0,
+  };
 }
 
 export function excludeLiveSessions(

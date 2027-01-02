@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  INACTIVE_CLEANUP_COOLDOWN_MS,
   MS_PER_DAY,
   excludeLiveSessions,
   getSessionActivityAt,
@@ -154,6 +155,7 @@ describe("native-only session deletion", () => {
       ).toEqual({
         candidates: [deletable],
         skippedNotDeletable: nativeOnly.length,
+        skippedRecent: 0,
       });
     },
   );
@@ -320,4 +322,48 @@ describe("inactive session cleanup", () => {
       expect(skippedLive).toBe(1);
     },
   );
+
+  it("protects recently active deletable sessions in inactive mode when inactiveCooldownMs is set", () => {
+    const recent = session({
+      sessionId: "just-ended",
+      sourcePath: "/tmp/just-ended.jsonl",
+      lastActiveAt: NOW - 10 * 60 * 1000,
+    });
+    const older = session({
+      sessionId: "two-hours-ago",
+      sourcePath: "/tmp/older.jsonl",
+      lastActiveAt: NOW - 2 * INACTIVE_CLEANUP_COOLDOWN_MS,
+    });
+    const nonDeletable = session({
+      sessionId: "no-source",
+      lastActiveAt: NOW - 5 * 60 * 1000,
+    });
+
+    const protectedResult = summarizeCleanupCandidates(
+      [recent, older, nonDeletable],
+      "inactive",
+      30,
+      NOW,
+      { inactiveCooldownMs: INACTIVE_CLEANUP_COOLDOWN_MS },
+    );
+    expect(protectedResult.candidates.map((s) => s.sessionId)).toEqual([
+      "two-hours-ago",
+    ]);
+    expect(protectedResult.skippedRecent).toBe(1);
+    expect(protectedResult.skippedNotDeletable).toBe(1);
+
+    const unprotectedResult = summarizeCleanupCandidates(
+      [recent, older, nonDeletable],
+      "inactive",
+      30,
+      NOW,
+      { inactiveCooldownMs: 0 },
+    );
+    expect(unprotectedResult.candidates.map((s) => s.sessionId)).toEqual([
+      "just-ended",
+      "two-hours-ago",
+    ]);
+    expect(unprotectedResult.skippedRecent).toBe(0);
+    expect(unprotectedResult.skippedNotDeletable).toBe(1);
+  });
 });

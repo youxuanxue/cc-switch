@@ -1672,4 +1672,31 @@ describe("SessionManagerPage", () => {
       await screen.findByRole("button", { name: "Agy Worktree Session" }),
     ).toBeInTheDocument();
   });
+
+  it("passes active app and search filter summary into the cleanup dialog", async () => {
+    const classifyWorktrees = vi
+      .spyOn(sessionsApi, "classifyStaleRegisteredWtsWorktrees")
+      .mockResolvedValue({ removable: [], skipped: [] });
+    const classifyLive = vi
+      .spyOn(sessionsApi, "classifyLiveStates")
+      .mockResolvedValue([]);
+    try {
+      renderPage("codex");
+      await screen.findByText("Alpha Session");
+
+      await userEvent.type(
+        screen.getByRole("textbox", { name: "搜索会话" }),
+        "Alpha",
+      );
+      await userEvent.click(screen.getByRole("button", { name: "清理" }));
+
+      const dialog = await screen.findByRole("dialog", { name: "清理" });
+      expect(dialog).toHaveTextContent(
+        "当前列表筛选（Codex · “Alpha”）仅作用于闲置会话",
+      );
+    } finally {
+      classifyWorktrees.mockRestore();
+      classifyLive.mockRestore();
+    }
+  });
 });
