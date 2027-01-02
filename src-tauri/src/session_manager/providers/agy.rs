@@ -535,12 +535,14 @@ fn has_nonempty_wal(path: &Path) -> bool {
         .is_some_and(|canonical| wal_nonempty(&canonical))
 }
 
+const DB_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+
 pub(crate) fn open_db(path: &Path) -> Option<rusqlite::Connection> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     match rusqlite::Connection::open_with_flags(path, flags) {
         Ok(conn) => {
-            let _ = conn.busy_timeout(Duration::ZERO);
+            let _ = conn.busy_timeout(DB_BUSY_TIMEOUT);
             let probe = conn.prepare("SELECT 1 FROM sqlite_master LIMIT 1").err();
             match probe {
                 None => return Some(conn),
@@ -1880,18 +1882,180 @@ pub(crate) struct AgyDeleteContext {
     pub(crate) daemons: DesktopDaemonCache,
 }
 
+const OUTSIDE_OF_PROJECT_ID: &str = "outside-of-project";
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgyProjectConfig {
+    #[serde(default)]
+    project_resources: Option<AgyResourceList>,
+    #[serde(default)]
+    environments: Option<AgyEnvironmentList>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgyResourceList {
+    #[serde(default)]
+    resources: Vec<AgyResourceEntry>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgyResourceEntry {
+    #[serde(default)]
+    folder_uri: Option<String>,
+    #[serde(default)]
+    git_folder: Option<AgyGitFolder>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgyGitFolder {
+    #[serde(default)]
+    folder_uri: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgyEnvironmentList {
+    #[serde(default)]
+    environments: Vec<AgyProjectEnvironment>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgyProjectEnvironment {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    resources: Option<AgyResourceList>,
+}
+
+fn valid_project_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn table_has_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("Failed to inspect Antigravity {table} schema: {e}"))?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("Failed to read Antigravity {table} schema: {e}"))?;
+    for name in names {
+        let name =
+            name.map_err(|e| format!("Failed to decode Antigravity {table} schema row: {e}"))?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn parse_file_uri_dir(uri: &str, context: &str) -> Result<Option<PathBuf>, String> {
+    let parsed = url::Url::parse(uri).map_err(|e| format!("Invalid URI for {context}: {e}"))?;
+    if parsed.scheme() != "file" {
+        return Ok(None);
+    }
+    let path = parsed
+        .to_file_path()
+        .map_err(|()| format!("Unparseable file URI for {context}"))?;
+    Ok(Some(super::utils::canonicalize_existing_ancestor(&path)))
+}
+
+fn extract_resource_file_dirs(
+    resources: &[AgyResourceEntry],
+    context: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut dirs = Vec::new();
+    for entry in resources {
+        if let Some(uri) = entry.folder_uri.as_deref() {
+            if let Some(dir) = parse_file_uri_dir(uri, context)? {
+                dirs.push(dir);
+            }
+        }
+        if let Some(uri) = entry
+            .git_folder
+            .as_ref()
+            .and_then(|git| git.folder_uri.as_deref())
+        {
+            if let Some(dir) = parse_file_uri_dir(uri, context)? {
+                dirs.push(dir);
+            }
+        }
+    }
+    Ok(dirs)
+}
+
+fn load_project_config<'a>(
+    projects_dir: Option<&Path>,
+    project_id: &str,
+    cache: &'a mut HashMap<String, AgyProjectConfig>,
+    conversation_id: &str,
+) -> Result<&'a AgyProjectConfig, String> {
+    if !valid_project_id(project_id) {
+        return Err(format!(
+            "Invalid project_id '{project_id}' for protected Antigravity conversation {conversation_id}"
+        ));
+    }
+    if !cache.contains_key(project_id) {
+        let projects_dir = projects_dir.ok_or_else(|| {
+            format!(
+                "Cannot locate Antigravity projects directory for protected conversation {conversation_id}"
+            )
+        })?;
+        let path = projects_dir.join(format!("{project_id}.json"));
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            format!(
+                "Failed to read Antigravity project config {} for protected conversation {conversation_id}: {e}",
+                path.display()
+            )
+        })?;
+        let parsed: AgyProjectConfig = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "Invalid Antigravity project config {} for protected conversation {conversation_id}: {e}",
+                path.display()
+            )
+        })?;
+        cache.insert(project_id.to_string(), parsed);
+    }
+    Ok(cache
+        .get(project_id)
+        .expect("project config inserted into cache"))
+}
+
 /// Collect canonical workspace directories referenced by any unarchived, open, or running
-/// Antigravity Desktop conversation directly from `conversation_summaries.db` (without skipping
-/// zero-step, binary-only, or multi-URI conversations). Fails closed (`Err`) when the database
-/// cannot be read, is missing while desktop session data exists, contains unparseable URIs on a
-/// protected conversation, or lags behind live daemon / presence locks.
+/// Antigravity Desktop conversation from both `conversation_summaries.db` (without skipping
+/// zero-step, binary-only, or multi-URI conversations) and `~/.gemini/config/projects/<projectId>.json`
+/// (`metadata.environmentId` environments and project-level fallback). Fails closed (`Err`) when
+/// the database or referenced project config cannot be read, is missing while desktop session data
+/// exists, contains unparseable URIs or empty workspaces (outside `outside-of-project`), or lags
+/// behind live daemon / presence locks.
 pub(crate) fn collect_protected_desktop_worktree_dirs(
     app_dir: &Path,
     daemons: &mut DesktopDaemonCache,
 ) -> Result<HashSet<PathBuf>, String> {
-    let daemon_protected = match daemons.get_or_discover(app_dir)? {
-        Some(daemon) => daemon.list_protected_conversation_ids()?,
-        None => HashSet::new(),
+    let (daemon_online, daemon_protected): (
+        bool,
+        HashMap<String, agy_daemon::ProtectedConversation>,
+    ) = match daemons.get_or_discover(app_dir)? {
+        Some(daemon) => (
+            true,
+            daemon
+                .list_protected_conversations()?
+                .into_iter()
+                .map(|conv| (conv.id.clone(), conv))
+                .collect(),
+        ),
+        None => (false, HashMap::new()),
     };
 
     let db_path = app_dir.join("conversation_summaries.db");
@@ -1916,56 +2080,193 @@ pub(crate) fn collect_protected_desktop_worktree_dirs(
             db_path.display()
         ));
     };
+    let has_project_id = table_has_column(&conn, "conversation_summaries", "project_id")?;
+    let sql = if has_project_id {
+        "SELECT conversation_id, workspace_uris, project_id FROM conversation_summaries"
+    } else {
+        "SELECT conversation_id, workspace_uris, NULL FROM conversation_summaries"
+    };
     let mut stmt = conn
-        .prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")
+        .prepare(sql)
         .map_err(|e| format!("Failed to query Antigravity conversation summaries: {e}"))?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?,
             ))
         })
         .map_err(|e| format!("Failed to read Antigravity conversation summaries: {e}"))?;
 
+    let projects_dir = app_dir
+        .parent()
+        .map(|root| root.join("config").join("projects"));
+    let mut project_configs: HashMap<String, AgyProjectConfig> = HashMap::new();
     let mut seen_ids = HashSet::new();
     let mut protected_dirs = HashSet::new();
     for row in rows {
-        let (id, uris) =
+        let (id, uris, db_project_id) =
             row.map_err(|e| format!("Failed to decode Antigravity summary row: {e}"))?;
         if !valid_session_id(&id) {
             continue;
         }
         seen_ids.insert(id.clone());
+        let daemon_conv = daemon_protected.get(&id);
         let is_protected = !is_desktop_session_archived(app_dir, &id)
             || is_presence_locked(app_dir, &id)?
-            || daemon_protected.contains(&id);
+            || daemon_conv.is_some();
         if !is_protected {
             continue;
         }
+
+        // Source A: workspace_uris from conversation_summaries.db
+        let mut source_a_count = 0usize;
         let trimmed_uris = uris.trim();
-        if trimmed_uris.is_empty() {
-            continue;
-        }
-        let list = serde_json::from_str::<Vec<String>>(trimmed_uris).map_err(|e| {
-            format!("Invalid workspace_uris JSON for protected Antigravity conversation {id}: {e}")
-        })?;
-        for uri in list {
-            let parsed = url::Url::parse(&uri).map_err(|e| {
-                format!("Invalid workspace URI for protected Antigravity conversation {id}: {e}")
+        if !trimmed_uris.is_empty() {
+            let list = serde_json::from_str::<Vec<String>>(trimmed_uris).map_err(|e| {
+                format!(
+                    "Invalid workspace_uris JSON for protected Antigravity conversation {id}: {e}"
+                )
             })?;
-            if parsed.scheme() == "file" {
-                let path = parsed.to_file_path().map_err(|()| {
+            let ctx = format!("protected Antigravity conversation {id}");
+            for uri in list {
+                if let Some(dir) = parse_file_uri_dir(&uri, &ctx)? {
+                    protected_dirs.insert(dir);
+                    source_a_count += 1;
+                }
+            }
+        }
+
+        let db_project_id = db_project_id.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        let environment_id = daemon_conv.and_then(|conv| conv.environment_id.as_deref());
+        let effective_project_id = daemon_conv
+            .and_then(|conv| conv.project_id.as_deref())
+            .or(db_project_id.as_deref());
+
+        // Source B: ~/.gemini/config/projects/<projectId>.json
+        let mut source_b_count = 0usize;
+        if let Some(env_id) = environment_id {
+            // Rule B1 (environment-bound)
+            let project_id = effective_project_id
+                .filter(|&pid| pid != OUTSIDE_OF_PROJECT_ID)
+                .ok_or_else(|| {
                     format!(
-                        "Unparseable file workspace URI for protected Antigravity conversation {id}"
+                        "Protected Antigravity conversation {id} references environment {env_id} without a valid project_id"
                     )
                 })?;
-                protected_dirs.insert(super::utils::canonicalize_existing_ancestor(&path));
+            let config = load_project_config(
+                projects_dir.as_deref(),
+                project_id,
+                &mut project_configs,
+                &id,
+            )?;
+            let env = config
+                .environments
+                .as_ref()
+                .and_then(|list| list.environments.iter().find(|env| env.id.trim() == env_id))
+                .ok_or_else(|| {
+                    format!(
+                        "Environment {env_id} not found in Antigravity project {project_id} for protected conversation {id}"
+                    )
+                })?;
+            let resources = env
+                .resources
+                .as_ref()
+                .map(|r| r.resources.as_slice())
+                .unwrap_or(&[]);
+            let ctx = format!(
+                "Antigravity environment {env_id} in project {project_id} (conversation {id})"
+            );
+            let env_dirs = extract_resource_file_dirs(resources, &ctx)?;
+            if env_dirs.is_empty() {
+                return Err(format!(
+                    "Antigravity environment {env_id} in project {project_id} resolved zero file:// directories for protected conversation {id}"
+                ));
+            }
+            source_b_count += env_dirs.len();
+            protected_dirs.extend(env_dirs);
+        } else if !daemon_online {
+            // When Antigravity Desktop daemon is offline, we cannot read per-conversation
+            // `metadata.environmentId`. Conservatively protect all worktree environments declared
+            // on the conversation's project (and fall back to `projectResources` if DB URIs are
+            // empty), failing closed if the project config is missing or unreadable.
+            if let Some(project_id) =
+                effective_project_id.filter(|&pid| pid != OUTSIDE_OF_PROJECT_ID)
+            {
+                let config = load_project_config(
+                    projects_dir.as_deref(),
+                    project_id,
+                    &mut project_configs,
+                    &id,
+                )?;
+                if let Some(env_list) = config.environments.as_ref() {
+                    for env in &env_list.environments {
+                        let resources = env
+                            .resources
+                            .as_ref()
+                            .map(|r| r.resources.as_slice())
+                            .unwrap_or(&[]);
+                        let ctx = format!(
+                            "Antigravity environment {} in project {project_id} (offline daemon, conversation {id})",
+                            env.id
+                        );
+                        let env_dirs = extract_resource_file_dirs(resources, &ctx)?;
+                        source_b_count += env_dirs.len();
+                        protected_dirs.extend(env_dirs);
+                    }
+                }
+                if source_a_count == 0 {
+                    let resources = config
+                        .project_resources
+                        .as_ref()
+                        .map(|r| r.resources.as_slice())
+                        .unwrap_or(&[]);
+                    let ctx = format!("Antigravity project {project_id} (conversation {id})");
+                    let proj_dirs = extract_resource_file_dirs(resources, &ctx)?;
+                    source_b_count += proj_dirs.len();
+                    protected_dirs.extend(proj_dirs);
+                }
+            }
+        } else if source_a_count == 0 {
+            // Rule B2 (project-level fallback)
+            if let Some(project_id) =
+                effective_project_id.filter(|&pid| pid != OUTSIDE_OF_PROJECT_ID)
+            {
+                let config = load_project_config(
+                    projects_dir.as_deref(),
+                    project_id,
+                    &mut project_configs,
+                    &id,
+                )?;
+                let resources = config
+                    .project_resources
+                    .as_ref()
+                    .map(|r| r.resources.as_slice())
+                    .unwrap_or(&[]);
+                let ctx = format!("Antigravity project {project_id} (conversation {id})");
+                let proj_dirs = extract_resource_file_dirs(resources, &ctx)?;
+                source_b_count += proj_dirs.len();
+                protected_dirs.extend(proj_dirs);
+            }
+        }
+
+        // Rule B3 (fail-closed on empty workspace)
+        if source_a_count == 0 && source_b_count == 0 {
+            let allow_empty =
+                environment_id.is_none() && effective_project_id == Some(OUTSIDE_OF_PROJECT_ID);
+            if !allow_empty {
+                return Err(format!(
+                    "Protected Antigravity conversation {id} has no resolvable workspace directories"
+                ));
             }
         }
     }
 
-    if daemon_protected.iter().any(|id| !seen_ids.contains(id)) {
+    if daemon_protected.keys().any(|id| !seen_ids.contains(id)) {
         return Err(
             "Live Antigravity daemon has protected conversations not yet indexed in conversation_summaries.db"
                 .into(),
@@ -4867,5 +5168,553 @@ mod tests {
             orca_slot_roots_for(home, app_data, Some(non_home_wsl)).len(),
             2
         );
+    }
+
+    #[test]
+    fn collect_protected_worktree_dirs_resolves_environment_id_when_db_empty_or_main_repo_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join(".gemini");
+        let app_dir = gemini_root.join("antigravity");
+        let projects_dir = gemini_root.join("config").join("projects");
+        let main_repo = dir.path().join("repo-main");
+        let wt_from_folder = dir.path().join("wt-folder-uri");
+        let wt_from_git = dir.path().join("wt-git-folder-uri");
+        let proj_fallback_dir = dir.path().join("proj-fallback-dir");
+        for d in [
+            &app_dir,
+            &projects_dir,
+            &main_repo,
+            &wt_from_folder,
+            &wt_from_git,
+            &proj_fallback_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let main_uri = url::Url::from_file_path(&main_repo).unwrap().to_string();
+        let wt_folder_uri = url::Url::from_file_path(&wt_from_folder)
+            .unwrap()
+            .to_string();
+        let wt_git_uri = url::Url::from_file_path(&wt_from_git).unwrap().to_string();
+        let proj_fallback_uri = url::Url::from_file_path(&proj_fallback_dir)
+            .unwrap()
+            .to_string();
+
+        fs::write(
+            projects_dir.join("proj-1.json"),
+            json!({
+                "projectResources": {
+                    "resources": [
+                        { "gitFolder": { "folderUri": proj_fallback_uri } }
+                    ]
+                },
+                "environments": {
+                    "environments": [
+                        {
+                            "id": "env-empty-db",
+                            "resources": {
+                                "resources": [
+                                    { "folderUri": wt_folder_uri }
+                                ]
+                            }
+                        },
+                        {
+                            "id": "env-main-db",
+                            "resources": {
+                                "resources": [
+                                    { "gitFolder": { "folderUri": wt_git_uri } }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries(
+                conversation_id TEXT PRIMARY KEY,
+                workspace_uris TEXT,
+                project_id TEXT
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3)",
+            ["conv-empty-db", "[]", "proj-1"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3)",
+            [
+                "conv-main-db",
+                &serde_json::to_string(&vec![&main_uri]).unwrap(),
+                "proj-1",
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3)",
+            ["conv-proj-fallback", "", "proj-1"],
+        )
+        .unwrap();
+        drop(db);
+
+        let server = agy_daemon::test_support::MockDaemonServer::start("tok-env", |req| {
+            if req.body.get("pageSize").and_then(Value::as_u64) == Some(1) {
+                return (200, json!({ "conversations": [] }).to_string());
+            }
+            (
+                200,
+                json!({
+                    "conversations": [
+                        {
+                            "id": "conv-empty-db",
+                            "annotations": { "archived": false },
+                            "metadata": {
+                                "projectId": "proj-1",
+                                "environmentId": "env-empty-db"
+                            }
+                        },
+                        {
+                            "id": "conv-main-db",
+                            "annotations": { "archived": false },
+                            "metadata": {
+                                "projectId": "proj-1",
+                                "environmentId": "env-main-db"
+                            }
+                        },
+                        {
+                            "id": "conv-proj-fallback",
+                            "annotations": { "archived": false },
+                            "metadata": {
+                                "projectId": "proj-1"
+                            }
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        });
+        server.write_hub_file(&app_dir);
+
+        let mut cache = DesktopDaemonCache::default();
+        let protected = collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).unwrap();
+        assert!(
+            protected.contains(&super::super::utils::canonicalize_existing_ancestor(
+                &main_repo
+            ))
+        );
+        assert!(
+            protected.contains(&super::super::utils::canonicalize_existing_ancestor(
+                &wt_from_folder
+            ))
+        );
+        assert!(
+            protected.contains(&super::super::utils::canonicalize_existing_ancestor(
+                &wt_from_git
+            ))
+        );
+        assert!(
+            protected.contains(&super::super::utils::canonicalize_existing_ancestor(
+                &proj_fallback_dir
+            ))
+        );
+    }
+
+    #[test]
+    fn collect_protected_worktree_dirs_fails_closed_when_env_or_project_json_missing() {
+        // Case 1: project JSON missing
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let app_dir = dir.path().join(".gemini").join("antigravity");
+            fs::create_dir_all(&app_dir).unwrap();
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);
+                 INSERT INTO conversation_summaries VALUES ('conv-1', '[]');",
+            )
+            .unwrap();
+            drop(db);
+
+            let server =
+                agy_daemon::test_support::MockDaemonServer::start("tok-missing-proj", |req| {
+                    if req.body.get("pageSize").and_then(Value::as_u64) == Some(1) {
+                        return (200, json!({ "conversations": [] }).to_string());
+                    }
+                    (
+                        200,
+                        json!({
+                            "conversations": [{
+                                "id": "conv-1",
+                                "annotations": { "archived": false },
+                                "metadata": {
+                                    "projectId": "proj-missing",
+                                    "environmentId": "env-1"
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                });
+            server.write_hub_file(&app_dir);
+
+            let mut cache = DesktopDaemonCache::default();
+            assert!(collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).is_err());
+        }
+
+        // Case 2: project JSON exists, but environmentId is missing
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let gemini_root = dir.path().join(".gemini");
+            let app_dir = gemini_root.join("antigravity");
+            let projects_dir = gemini_root.join("config").join("projects");
+            fs::create_dir_all(&app_dir).unwrap();
+            fs::create_dir_all(&projects_dir).unwrap();
+            fs::write(
+                projects_dir.join("proj-exists.json"),
+                json!({ "environments": { "environments": [] } }).to_string(),
+            )
+            .unwrap();
+
+            let main_repo = dir.path().join("repo-main");
+            fs::create_dir_all(&main_repo).unwrap();
+            let main_uri = url::Url::from_file_path(&main_repo).unwrap().to_string();
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES ('conv-2', ?1)",
+                [serde_json::to_string(&vec![&main_uri]).unwrap()],
+            )
+            .unwrap();
+            drop(db);
+
+            let server =
+                agy_daemon::test_support::MockDaemonServer::start("tok-missing-env", |req| {
+                    if req.body.get("pageSize").and_then(Value::as_u64) == Some(1) {
+                        return (200, json!({ "conversations": [] }).to_string());
+                    }
+                    (
+                        200,
+                        json!({
+                            "conversations": [{
+                                "id": "conv-2",
+                                "annotations": { "archived": false },
+                                "metadata": {
+                                    "projectId": "proj-exists",
+                                    "environmentId": "env-missing"
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                });
+            server.write_hub_file(&app_dir);
+
+            let mut cache = DesktopDaemonCache::default();
+            assert!(collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).is_err());
+        }
+    }
+
+    #[test]
+    fn collect_protected_worktree_dirs_empty_workspace_fail_closed_and_outside_of_project() {
+        // Non-outside-of-project (no project_id column) with empty workspace_uris -> fail closed
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let app_dir = dir.path().join(".gemini").join("antigravity");
+            fs::create_dir_all(&app_dir).unwrap();
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT);
+                 INSERT INTO conversation_summaries VALUES ('conv-empty', '[]');",
+            )
+            .unwrap();
+            drop(db);
+
+            let mut cache = DesktopDaemonCache::default();
+            assert!(collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).is_err());
+        }
+
+        // outside-of-project without environmentId -> allowed to skip (does not fail closed)
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let app_dir = dir.path().join(".gemini").join("antigravity");
+            fs::create_dir_all(&app_dir).unwrap();
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(
+                    conversation_id TEXT,
+                    workspace_uris TEXT,
+                    project_id TEXT
+                );
+                INSERT INTO conversation_summaries VALUES ('conv-outside', '[]', 'outside-of-project');",
+            )
+            .unwrap();
+            drop(db);
+
+            let mut cache = DesktopDaemonCache::default();
+            let protected = collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).unwrap();
+            assert!(protected.is_empty());
+        }
+
+        // outside-of-project WITH environmentId -> still fails closed
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let app_dir = dir.path().join(".gemini").join("antigravity");
+            fs::create_dir_all(&app_dir).unwrap();
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(
+                    conversation_id TEXT,
+                    workspace_uris TEXT,
+                    project_id TEXT
+                );
+                INSERT INTO conversation_summaries VALUES ('conv-outside-env', '[]', 'outside-of-project');",
+            )
+            .unwrap();
+            drop(db);
+
+            let server =
+                agy_daemon::test_support::MockDaemonServer::start("tok-outside-env", |req| {
+                    if req.body.get("pageSize").and_then(Value::as_u64) == Some(1) {
+                        return (200, json!({ "conversations": [] }).to_string());
+                    }
+                    (
+                        200,
+                        json!({
+                            "conversations": [{
+                                "id": "conv-outside-env",
+                                "annotations": { "archived": false },
+                                "metadata": {
+                                    "projectId": "outside-of-project",
+                                    "environmentId": "env-unexpected"
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                });
+            server.write_hub_file(&app_dir);
+
+            let mut cache = DesktopDaemonCache::default();
+            assert!(collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).is_err());
+        }
+    }
+
+    #[test]
+    fn collect_protected_worktree_dirs_rejects_path_traversal_project_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join(".gemini");
+        let app_dir = gemini_root.join("antigravity");
+        let projects_dir = gemini_root.join("config").join("projects");
+        let target_dir = dir.path().join("escaped-target");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&projects_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+
+        // Write a decoy JSON one level above projects/ that traversal would hit if unvalidated.
+        let target_uri = url::Url::from_file_path(&target_dir).unwrap().to_string();
+        fs::write(
+            gemini_root.join("config").join("escape.json"),
+            json!({
+                "projectResources": {
+                    "resources": [{ "folderUri": target_uri }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries(
+                conversation_id TEXT,
+                workspace_uris TEXT,
+                project_id TEXT
+            );
+            INSERT INTO conversation_summaries VALUES ('conv-trav', '[]', '../escape');",
+        )
+        .unwrap();
+        drop(db);
+
+        let mut cache = DesktopDaemonCache::default();
+        let err = collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).unwrap_err();
+        assert!(err.contains("Invalid project_id"));
+    }
+
+    #[test]
+    fn collect_protected_worktree_dirs_protects_project_environments_when_daemon_offline() {
+        // Case 1: main-repo workspace_uris in DB + offline daemon still protects all worktree
+        // environments declared in projects/<projectId>.json.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let gemini_root = dir.path().join(".gemini");
+            let app_dir = gemini_root.join("antigravity");
+            let projects_dir = gemini_root.join("config").join("projects");
+            let main_repo = dir.path().join("Codes").join("cc-switch");
+            let wt_dir = app_dir
+                .join("worktrees")
+                .join("cc-switch")
+                .join("offline-wt");
+            fs::create_dir_all(&projects_dir).unwrap();
+            fs::create_dir_all(&main_repo).unwrap();
+            fs::create_dir_all(&wt_dir).unwrap();
+
+            let main_uri = url::Url::from_file_path(&main_repo).unwrap().to_string();
+            let wt_uri = url::Url::from_file_path(&wt_dir).unwrap().to_string();
+            fs::write(
+                projects_dir.join("proj-offline.json"),
+                json!({
+                    "id": "proj-offline",
+                    "projectResources": {
+                        "resources": [{ "gitFolder": { "folderUri": main_uri } }]
+                    },
+                    "environments": {
+                        "environments": [{
+                            "id": "env-offline",
+                            "resources": { "resources": [{ "folderUri": wt_uri }] }
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(
+                    conversation_id TEXT,
+                    workspace_uris TEXT,
+                    project_id TEXT
+                );",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    "conv-offline-main",
+                    json!([main_uri]).to_string(),
+                    "proj-offline"
+                ],
+            )
+            .unwrap();
+            drop(db);
+
+            let mut cache = DesktopDaemonCache::default();
+            let dirs = collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).unwrap();
+            assert!(
+                dirs.contains(&super::super::utils::canonicalize_existing_ancestor(
+                    &main_repo
+                ))
+            );
+            assert!(
+                dirs.contains(&super::super::utils::canonicalize_existing_ancestor(
+                    &wt_dir
+                ))
+            );
+        }
+
+        // Case 2: empty workspace_uris in DB + offline daemon protects both environments and
+        // projectResources.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let gemini_root = dir.path().join(".gemini");
+            let app_dir = gemini_root.join("antigravity");
+            let projects_dir = gemini_root.join("config").join("projects");
+            let main_repo = dir.path().join("Codes").join("cc-switch");
+            let wt_dir = app_dir
+                .join("worktrees")
+                .join("cc-switch")
+                .join("offline-empty");
+            fs::create_dir_all(&projects_dir).unwrap();
+            fs::create_dir_all(&main_repo).unwrap();
+            fs::create_dir_all(&wt_dir).unwrap();
+
+            let main_uri = url::Url::from_file_path(&main_repo).unwrap().to_string();
+            let wt_uri = url::Url::from_file_path(&wt_dir).unwrap().to_string();
+            fs::write(
+                projects_dir.join("proj-offline-empty.json"),
+                json!({
+                    "id": "proj-offline-empty",
+                    "projectResources": {
+                        "resources": [{ "gitFolder": { "folderUri": main_uri } }]
+                    },
+                    "environments": {
+                        "environments": [{
+                            "id": "env-offline-empty",
+                            "resources": { "resources": [{ "folderUri": wt_uri }] }
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(
+                    conversation_id TEXT,
+                    workspace_uris TEXT,
+                    project_id TEXT
+                );
+                INSERT INTO conversation_summaries VALUES ('conv-offline-empty', '', 'proj-offline-empty');",
+            )
+            .unwrap();
+            drop(db);
+
+            let mut cache = DesktopDaemonCache::default();
+            let dirs = collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).unwrap();
+            assert!(
+                dirs.contains(&super::super::utils::canonicalize_existing_ancestor(
+                    &main_repo
+                ))
+            );
+            assert!(
+                dirs.contains(&super::super::utils::canonicalize_existing_ancestor(
+                    &wt_dir
+                ))
+            );
+        }
+
+        // Case 3: missing or corrupt project JSON + offline daemon fails closed even when
+        // workspace_uris has the main repo.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let gemini_root = dir.path().join(".gemini");
+            let app_dir = gemini_root.join("antigravity");
+            let main_repo = dir.path().join("Codes").join("cc-switch");
+            fs::create_dir_all(&app_dir).unwrap();
+            fs::create_dir_all(&main_repo).unwrap();
+
+            let main_uri = url::Url::from_file_path(&main_repo).unwrap().to_string();
+            let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries(
+                    conversation_id TEXT,
+                    workspace_uris TEXT,
+                    project_id TEXT
+                );",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    "conv-offline-missing",
+                    json!([main_uri]).to_string(),
+                    "proj-missing"
+                ],
+            )
+            .unwrap();
+            drop(db);
+
+            let mut cache = DesktopDaemonCache::default();
+            assert!(collect_protected_desktop_worktree_dirs(&app_dir, &mut cache).is_err());
+        }
     }
 }

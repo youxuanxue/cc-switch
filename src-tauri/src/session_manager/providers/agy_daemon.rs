@@ -56,6 +56,13 @@ impl DesktopDaemonCache {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProtectedConversation {
+    pub(crate) id: String,
+    pub(crate) project_id: Option<String>,
+    pub(crate) environment_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConversationLookup {
     Found { is_idle: bool, archived: bool },
@@ -93,6 +100,24 @@ struct ConversationRecord {
     annotations: ConversationAnnotations,
     #[serde(default)]
     state: ConversationState,
+    #[serde(default)]
+    metadata: ConversationMetadata,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationMetadata {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    environment_id: Option<String>,
+}
+
+fn normalize_optional_string(value: Option<String>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -288,11 +313,13 @@ impl DesktopDaemon {
         })?
     }
 
-    /// Return IDs of all conversations that must be protected from deletion/cleanup:
+    /// Return all conversations that must be protected from deletion/cleanup:
     /// - unarchived conversations (`annotations.archived == false`, still active on the sidebar)
     /// - running/cancelling conversations (`state.runState` present and not `"RUN_STATE_IDLE"`)
-    pub(crate) fn list_protected_conversation_ids(&self) -> Result<HashSet<String>, String> {
-        let mut protected = HashSet::new();
+    pub(crate) fn list_protected_conversations(
+        &self,
+    ) -> Result<Vec<ProtectedConversation>, String> {
+        let mut protected = Vec::new();
         let mut page_token = String::new();
 
         for _ in 0..MAX_LIST_PAGES {
@@ -321,7 +348,11 @@ impl DesktopDaemon {
                     .as_deref()
                     .is_some_and(|state| state != "RUN_STATE_IDLE");
                 if !conv.id.is_empty() && (!conv.annotations.archived || is_running) {
-                    protected.insert(conv.id);
+                    protected.push(ProtectedConversation {
+                        id: conv.id,
+                        project_id: normalize_optional_string(conv.metadata.project_id),
+                        environment_id: normalize_optional_string(conv.metadata.environment_id),
+                    });
                 }
             }
 
@@ -332,6 +363,15 @@ impl DesktopDaemon {
         }
 
         Err("Antigravity ListConversations exceeded pagination limit".into())
+    }
+
+    /// Return IDs of all conversations that must be protected from deletion/cleanup.
+    pub(crate) fn list_protected_conversation_ids(&self) -> Result<HashSet<String>, String> {
+        Ok(self
+            .list_protected_conversations()?
+            .into_iter()
+            .map(|conv| conv.id)
+            .collect())
     }
 
     pub(crate) fn get_conversation_state(
@@ -822,5 +862,79 @@ mod tests {
         let err = daemon.delete_conversation("err-1").unwrap_err();
         assert!(err.contains("500"));
         assert!(!err.contains("tok-2"));
+    }
+
+    #[test]
+    fn list_protected_conversations_deserializes_and_normalizes_metadata() {
+        let dir = tempdir().unwrap();
+        let app_dir = dir.path().join("antigravity");
+        let server = MockDaemonServer::start("tok-meta", |req| {
+            if req.body.get("pageSize").and_then(Value::as_u64) == Some(1) {
+                return (200, json!({ "conversations": [] }).to_string());
+            }
+            (
+                200,
+                json!({
+                    "conversations": [
+                        {
+                            "id": "with-meta",
+                            "annotations": { "archived": false },
+                            "state": { "runState": "RUN_STATE_IDLE" },
+                            "metadata": {
+                                "projectId": "  proj-123  ",
+                                "environmentId": " env-456 "
+                            }
+                        },
+                        {
+                            "id": "without-meta",
+                            "annotations": { "archived": false }
+                        },
+                        {
+                            "id": "empty-meta",
+                            "annotations": { "archived": true },
+                            "state": { "runState": "RUN_STATE_RUNNING" },
+                            "metadata": {
+                                "projectId": "   ",
+                                "environmentId": ""
+                            }
+                        },
+                        {
+                            "id": "archived-idle-ignored",
+                            "annotations": { "archived": true },
+                            "state": { "runState": "RUN_STATE_IDLE" },
+                            "metadata": {
+                                "projectId": "proj-ignored",
+                                "environmentId": "env-ignored"
+                            }
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        });
+        server.write_hub_file(&app_dir);
+
+        let daemon = discover_daemon(&app_dir).unwrap().unwrap();
+        let protected = daemon.list_protected_conversations().unwrap();
+        assert_eq!(
+            protected,
+            vec![
+                ProtectedConversation {
+                    id: "with-meta".to_string(),
+                    project_id: Some("proj-123".to_string()),
+                    environment_id: Some("env-456".to_string()),
+                },
+                ProtectedConversation {
+                    id: "without-meta".to_string(),
+                    project_id: None,
+                    environment_id: None,
+                },
+                ProtectedConversation {
+                    id: "empty-meta".to_string(),
+                    project_id: None,
+                    environment_id: None,
+                },
+            ]
+        );
     }
 }

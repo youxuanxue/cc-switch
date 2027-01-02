@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildCdResumeCommand,
+  buildKnownRepoDirs,
   extractCodexPromptPreview,
   extractCursorDisplayContent,
   formatMessageTime,
@@ -1039,5 +1040,128 @@ describe("session utils", () => {
     expect(getSessionResumeI18nKeys(undefined).labelKey).toBe(
       "sessionManager.resume",
     );
+  });
+
+  it("maps centralized Antigravity, WorkBuddy, and global CodeBuddy worktrees back to unambiguous main repos", () => {
+    const sessions: SessionMeta[] = [
+      {
+        providerId: "claude",
+        sessionId: "main-app",
+        projectDir: "/Users/me/Codes/cc-switch",
+      },
+      {
+        providerId: "agy",
+        sessionId: "agy-wt",
+        projectDir:
+          "/Users/me/.gemini/antigravity/worktrees/cc-switch/swarm-ui-ssot",
+      },
+      {
+        providerId: "workbuddy",
+        sessionId: "wb-wt",
+        projectDir: "/Users/me/WorkBuddy/Worktrees/cc-switch/wb-task",
+      },
+      {
+        providerId: "workbuddy",
+        sessionId: "wb-ai-wt",
+        projectDir: "/Users/me/WorkBuddy AI/Worktrees/cc-switch/wb-ai-task",
+      },
+      {
+        providerId: "codebuddy",
+        sessionId: "cb-global-wt",
+        projectDir: "/Users/me/.codebuddy/worktrees/cc-switch/cb-global",
+      },
+      {
+        providerId: "codebuddy",
+        sessionId: "cb-local-wt",
+        projectDir: "/Users/me/Codes/cc-switch/.codebuddy/worktrees/cb-local",
+      },
+    ];
+
+    const known = buildKnownRepoDirs(sessions);
+    expect(known.get("cc-switch")).toBe("/Users/me/Codes/cc-switch");
+
+    expect(
+      resolveWtsProjectIdentity(
+        "/Users/me/.gemini/antigravity/worktrees/cc-switch/swarm-ui-ssot",
+        { knownRepoDirs: known },
+      ),
+    ).toEqual({
+      key: "/Users/me/Codes/cc-switch",
+      canonicalDir: "/Users/me/Codes/cc-switch",
+      label: "cc-switch",
+      worktreeSlug: "swarm-ui-ssot",
+    });
+
+    const groups = groupSessionsByProject(sessions, "未知目录");
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({
+      key: "/Users/me/Codes/cc-switch",
+      projectDir: "/Users/me/Codes/cc-switch",
+      label: "cc-switch",
+    });
+    expect(groups[0].sessions.map((s) => s.sessionId)).toEqual([
+      "main-app",
+      "agy-wt",
+      "wb-wt",
+      "wb-ai-wt",
+      "cb-global-wt",
+      "cb-local-wt",
+    ]);
+  });
+
+  it("drops ambiguous repo basenames in buildKnownRepoDirs and groups orphan centralized worktrees by root/repo", () => {
+    const sessions: SessionMeta[] = [
+      {
+        providerId: "claude",
+        sessionId: "dup-a",
+        projectDir: "/Users/me/work/demo",
+      },
+      {
+        providerId: "codex",
+        sessionId: "dup-b",
+        projectDir: "/tmp/demo",
+      },
+      {
+        providerId: "agy",
+        sessionId: "agy-1",
+        projectDir: "/Users/me/.gemini/antigravity/worktrees/demo/wt-1",
+      },
+      {
+        providerId: "agy",
+        sessionId: "agy-2",
+        projectDir: "/Users/me/.gemini/antigravity/worktrees/demo/wt-2",
+      },
+    ];
+
+    const known = buildKnownRepoDirs(sessions);
+    expect(known.has("demo")).toBe(false);
+
+    expect(
+      resolveWtsProjectIdentity(
+        "/Users/me/.gemini/antigravity/worktrees/demo/wt-1",
+        { knownRepoDirs: known },
+      ),
+    ).toEqual({
+      key: "/Users/me/.gemini/antigravity/worktrees/demo",
+      canonicalDir: "/Users/me/.gemini/antigravity/worktrees/demo/wt-1",
+      label: "demo",
+      worktreeSlug: "wt-1",
+    });
+
+    const groups = groupSessionsByProject(sessions, "未知目录");
+    expect(groups).toHaveLength(3);
+    expect(groups[2]).toMatchObject({
+      key: "/Users/me/.gemini/antigravity/worktrees/demo",
+      projectDir: "/Users/me/.gemini/antigravity/worktrees/demo/wt-1",
+      label: "demo",
+      workspaceDirs: [
+        "/Users/me/.gemini/antigravity/worktrees/demo/wt-1",
+        "/Users/me/.gemini/antigravity/worktrees/demo/wt-2",
+      ],
+    });
+    expect(groups[2].sessions.map((s) => s.sessionId)).toEqual([
+      "agy-1",
+      "agy-2",
+    ]);
   });
 });

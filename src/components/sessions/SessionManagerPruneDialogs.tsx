@@ -70,7 +70,7 @@ export function SessionManagerPruneDialogs({
   const [scope, setScope] = useState<string>();
   const [initialProject] = useState(currentDir);
   const [includeSessions, setIncludeSessions] = useState(true);
-  const [directories, setDirectories] = useState(true);
+  const [directories, setDirectories] = useState(false);
   const [branches, setBranches] = useState(true);
   const [storage, setStorage] = useState(true);
   const [includeBuildCaches, setIncludeBuildCaches] = useState(false);
@@ -270,6 +270,9 @@ export function SessionManagerPruneDialogs({
     includeBuildCaches &&
     (buildCacheScan?.reclaimableBytes ?? 0) > 0;
   const count = directories ? removable.length : 0;
+  const branchRemovableCount = removable.filter((i) =>
+    Boolean(i.branch),
+  ).length;
   const canConfirm =
     plan &&
     selected !== "?" &&
@@ -293,7 +296,7 @@ export function SessionManagerPruneDialogs({
     const result = await prune.execute(
       includeSessions ? targets : [],
       directories ? removable : [],
-      branches,
+      branches && branchRemovableCount > 0,
       cleanStorage,
       setProgress,
       onDeleted,
@@ -493,21 +496,27 @@ export function SessionManagerPruneDialogs({
                   <label className="flex gap-2">
                     <input
                       type="checkbox"
-                      checked={branches}
+                      checked={branches && branchRemovableCount > 0}
+                      disabled={branchRemovableCount === 0}
                       onChange={(e) => setBranches(e.target.checked)}
                     />
                     {t("sessionManager.cleanup.branches", {
                       defaultValue: "对应的本地分支 {{count}}",
-                      count,
+                      count: branchRemovableCount,
                     })}
                   </label>
-                  <details>
+                  <details open>
                     <summary className="cursor-pointer">
                       {t("sessionManager.cleanup.details", "查看删除清单")}
                     </summary>
                     {removable.map((i) => (
                       <p className="break-all" key={i.path}>
-                        {shortenHomePath(i.path)} {branches && `· ${i.branch}`}
+                        {shortenHomePath(i.path)}
+                        {branches && i.branch
+                          ? ` · ${i.branch}`
+                          : !i.branch
+                            ? ` · ${t("sessionManager.cleanup.detachedHead", "游离 HEAD（不删分支）")}`
+                            : ""}
                       </p>
                     ))}
                   </details>

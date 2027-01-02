@@ -767,10 +767,16 @@ export async function installTauriIpcHarness(
         case "classify_stale_registered_wts_worktrees":
           return fixture.worktrees;
         case "remove_stale_registered_wts_worktrees": {
-          const removed = (rawPayload.targets as unknown[]).length;
+          const targets = rawPayload.targets as Array<{
+            branch?: string | null;
+          }>;
+          const removed = targets.length;
+          const branchesRemoved = rawPayload.deleteBranches
+            ? targets.filter((t) => Boolean(t.branch)).length
+            : 0;
           return {
             removed,
-            branchesRemoved: rawPayload.deleteBranches ? removed : 0,
+            branchesRemoved,
             failed: [],
           };
         }

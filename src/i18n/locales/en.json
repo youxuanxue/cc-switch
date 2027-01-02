@@ -1647,6 +1647,8 @@
       "git_busy": "Git operation or protected branch",
       "unknown": "Could not verify activity",
       "unmerged": "Merge unconfirmed",
+      "recent": "Recently created or active (within 24h)",
+      "detachedHead": "detached HEAD (no branch)",
       "confirm": "Confirm cleanup",
       "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
       "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."

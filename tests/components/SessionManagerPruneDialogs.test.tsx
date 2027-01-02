@@ -81,7 +81,7 @@ describe("SessionManagerPruneDialogs build cache option", () => {
       expect(execute).toHaveBeenCalledWith(
         [],
         [],
-        true,
+        false,
         false,
         expect.any(Function),
         expect.any(Function),
@@ -124,5 +124,194 @@ describe("SessionManagerPruneDialogs build cache option", () => {
     });
     expect(buildCacheCheckbox).not.toBeChecked();
     expect(buildCacheCheckbox).toBeDisabled();
+  });
+
+  it("keeps worktree deletion opt-in by default, expands deletion list on check, and handles detached HEAD and recent skipReason", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sessionsApi.scanStaleBuildCaches).mockResolvedValue({
+      cacheRoot: "/Volumes/DevCache",
+      days: 14,
+      staleEntries: 0,
+      reclaimableBytes: 0,
+    });
+    vi.mocked(
+      sessionsApi.classifyStaleRegisteredWtsWorktrees,
+    ).mockResolvedValue({
+      removable: [
+        {
+          head: "aaa",
+          path: "/Users/me/.gemini/antigravity/worktrees/app/detached-wt",
+          repoPath: "/work/app",
+          branch: null,
+        },
+        {
+          head: "bbb",
+          path: "/Users/me/WorkBuddy/Worktrees/app/feat-wt",
+          repoPath: "/work/app",
+          branch: "feat/wb",
+        },
+      ],
+      skipped: [
+        {
+          head: "ccc",
+          path: "/Users/me/.gemini/antigravity/worktrees/app/fresh-wt",
+          repoPath: "/work/app",
+          branch: "feat/fresh",
+          skipReason: "recent",
+        },
+      ],
+    });
+
+    const execute = vi.fn().mockResolvedValue({
+      sessions: 0,
+      removed: 2,
+      branchesRemoved: 1,
+      storage: 0,
+      buildCacheReclaimedBytes: 0,
+      errors: [],
+    });
+
+    const prune = {
+      staleCleanupOpen: true,
+      setStaleCleanupOpen: vi.fn(),
+      staleCleanupDays: 14,
+      setStaleCleanupDays: vi.fn(),
+      openStaleCleanup: vi.fn(),
+      execute,
+    };
+
+    render(
+      <SessionManagerPruneDialogs
+        sessions={[]}
+        currentDir="/work/app"
+        prune={prune}
+        onDeleted={vi.fn()}
+      />,
+    );
+
+    const dirCheckbox = await screen.findByRole("checkbox", {
+      name: /已合并的工作目录/,
+    });
+    expect(dirCheckbox).not.toBeChecked();
+    expect(
+      screen.getByText(/sessionManager\.cleanup\.recent/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确认清理" })).toBeDisabled();
+
+    await user.click(dirCheckbox);
+    expect(dirCheckbox).toBeChecked();
+
+    // Details list is open immediately and renders detached HEAD cleanly without null/undefined.
+    expect(
+      screen.getByText(
+        "~/.gemini/antigravity/worktrees/app/detached-wt · 游离 HEAD（不删分支）",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText("~/WorkBuddy/Worktrees/app/feat-wt · feat/wb"),
+    ).toBeVisible();
+
+    const branchCheckbox = screen.getByRole("checkbox", {
+      name: /对应的本地分支/,
+    });
+    expect(branchCheckbox).toBeChecked();
+    expect(branchCheckbox).not.toBeDisabled();
+    expect(branchCheckbox.parentElement).toHaveTextContent("对应的本地分支 1");
+
+    await user.click(screen.getByRole("button", { name: "确认清理" }));
+    await waitFor(() => {
+      expect(execute).toHaveBeenCalledWith(
+        [],
+        expect.arrayContaining([
+          expect.objectContaining({ branch: null }),
+          expect.objectContaining({ branch: "feat/wb" }),
+        ]),
+        true,
+        false,
+        expect.any(Function),
+        expect.any(Function),
+        null,
+      );
+    });
+  });
+
+  it("disables branch deletion when all removable worktrees are detached HEAD", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sessionsApi.scanStaleBuildCaches).mockResolvedValue({
+      cacheRoot: "/Volumes/DevCache",
+      days: 14,
+      staleEntries: 0,
+      reclaimableBytes: 0,
+    });
+    vi.mocked(
+      sessionsApi.classifyStaleRegisteredWtsWorktrees,
+    ).mockResolvedValue({
+      removable: [
+        {
+          head: "aaa",
+          path: "/Users/me/.gemini/antigravity/worktrees/app/detached-only",
+          repoPath: "/work/app",
+          branch: null,
+        },
+      ],
+      skipped: [],
+    });
+
+    const execute = vi.fn().mockResolvedValue({
+      sessions: 0,
+      removed: 1,
+      branchesRemoved: 0,
+      storage: 0,
+      buildCacheReclaimedBytes: 0,
+      errors: [],
+    });
+
+    const prune = {
+      staleCleanupOpen: true,
+      setStaleCleanupOpen: vi.fn(),
+      staleCleanupDays: 14,
+      setStaleCleanupDays: vi.fn(),
+      openStaleCleanup: vi.fn(),
+      execute,
+    };
+
+    render(
+      <SessionManagerPruneDialogs
+        sessions={[]}
+        currentDir="/work/app"
+        prune={prune}
+        onDeleted={vi.fn()}
+      />,
+    );
+
+    const dirCheckbox = await screen.findByRole("checkbox", {
+      name: /已合并的工作目录/,
+    });
+    await user.click(dirCheckbox);
+
+    const branchCheckbox = screen.getByRole("checkbox", {
+      name: /对应的本地分支/,
+    });
+    expect(branchCheckbox).toBeDisabled();
+    expect(branchCheckbox).not.toBeChecked();
+    expect(branchCheckbox.parentElement).toHaveTextContent("对应的本地分支 0");
+
+    await user.click(screen.getByRole("button", { name: "确认清理" }));
+    await waitFor(() => {
+      expect(execute).toHaveBeenCalledWith(
+        [],
+        [
+          expect.objectContaining({
+            path: "/Users/me/.gemini/antigravity/worktrees/app/detached-only",
+            branch: null,
+          }),
+        ],
+        false,
+        false,
+        expect.any(Function),
+        expect.any(Function),
+        null,
+      );
+    });
   });
 });

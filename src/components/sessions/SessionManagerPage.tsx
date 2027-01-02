@@ -87,6 +87,7 @@ import { useSessionCursor } from "./useSessionCursor";
 import { useSessionLiveTerminal } from "./useSessionLiveTerminal";
 import { useSessionPrune } from "./useSessionPrune";
 import {
+  buildKnownRepoDirs,
   formatRelativeTime,
   getSessionKey,
   getSessionResumeI18nKeys,
@@ -413,12 +414,16 @@ export function SessionManagerPage({
   const codexChatsLabel = t("sessionManager.codexChats", {
     defaultValue: "Codex 聊天",
   });
+  const knownRepoDirs = useMemo(() => buildKnownRepoDirs(sessions), [sessions]);
   const projectGroups = useMemo(
     () =>
       groupMode === "project"
-        ? groupSessionsByProject(matches, unknownLabel, { codexChatsLabel })
+        ? groupSessionsByProject(matches, unknownLabel, {
+            codexChatsLabel,
+            knownRepoDirs,
+          })
         : [],
-    [groupMode, matches, unknownLabel, codexChatsLabel],
+    [groupMode, matches, unknownLabel, codexChatsLabel, knownRepoDirs],
   );
   const timeGroups = useMemo(
     () => (groupMode === "time" ? groupSessionsByTime(matches) : []),
@@ -1985,7 +1990,7 @@ export function SessionManagerPage({
       <SessionDeleteDialog
         targets={deleteTargets}
         archiveSelection={
-          appFilter === "codex" && deleteSourceRef.current === "bar"
+          supportsArchiveFilter && deleteSourceRef.current === "bar"
             ? {
                 status: archiveLabels[activeArchiveFilter],
                 query: trimmedQuery,

@@ -1067,6 +1067,14 @@ describe("SessionManagerPage", () => {
       expect(
         screen.queryByText("WorkBuddy unarchived"),
       ).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "选择多个" }));
+      fireEvent.click(screen.getByRole("button", { name: "全选匹配结果" }));
+      fireEvent.click(screen.getByRole("button", { name: "删除 1 个会话…" }));
+      const dialog = within(await screen.findByRole("alertdialog"));
+      expect(dialog.getByText(/已归档/)).toHaveTextContent(
+        "已归档 · 已选 1 个会话",
+      );
     } finally {
       Element.prototype.scrollIntoView = scrollIntoView;
     }
@@ -1622,5 +1630,46 @@ describe("SessionManagerPage", () => {
     expect(
       screen.getByRole("checkbox", { name: "选择 Cursor Locked" }),
     ).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("keeps centralized worktree sessions grouped under the main repo when app filter hides main-repo sessions", async () => {
+    const mainRepo = "/Users/me/Codes/cc-switch";
+    const agyWorktree =
+      "/Users/me/.gemini/antigravity/worktrees/cc-switch/feat-safe-cleanup";
+    setSessionFixtures(
+      [
+        {
+          providerId: "codex",
+          sessionId: "codex-main",
+          title: "Codex Main Session",
+          projectDir: mainRepo,
+          lastActiveAt: 10,
+          sourcePath: "/mock/codex-main.jsonl",
+        },
+        {
+          providerId: "agy",
+          sessionId: "agy-wt",
+          title: "Agy Worktree Session",
+          projectDir: agyWorktree,
+          lastActiveAt: 20,
+          sourcePath:
+            "/Users/me/.gemini/antigravity/brain/agy-wt/.system_generated/logs/transcript_full.jsonl",
+          archived: false,
+        },
+      ],
+      {},
+    );
+    window.localStorage.setItem(
+      EXPANDED_KEY,
+      JSON.stringify([getSessionProjectGroupKey(mainRepo)]),
+    );
+
+    renderPage("agy");
+
+    // Because knownRepoDirs is built from unfiltered sessions, the expanded main-repo
+    // group key stays stable and reveals the Antigravity worktree session immediately.
+    expect(
+      await screen.findByRole("button", { name: "Agy Worktree Session" }),
+    ).toBeInTheDocument();
   });
 });

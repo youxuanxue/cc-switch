@@ -1647,6 +1647,8 @@
       "git_busy": "Git 작업 중 또는 보호된 브랜치",
       "unknown": "사용 여부 확인 불가",
       "unmerged": "병합 미확인",
+      "recent": "최근 생성 또는 사용 (24시간 이내)",
+      "detachedHead": "detached HEAD (브랜치 삭제 안 함)",
       "confirm": "정리 확인",
       "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
       "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."

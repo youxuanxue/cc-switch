@@ -6,6 +6,9 @@ use crate::session_manager::{
 };
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::time::{Duration, SystemTime};
+
+pub(super) const WORKTREE_COOLDOWN: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Default)]
 pub(super) struct NativeWorktreeProtectionCache {
@@ -63,6 +66,8 @@ pub(super) struct WorktreeAssessContext<'a> {
     pub roots: &'a ManagedWorktreeRoots,
     pub protection: &'a mut session_manager::SessionProtectionContext<'a>,
     pub native_guard: &'a mut NativeWorktreeProtectionCache,
+    pub now: SystemTime,
+    pub min_age: Duration,
 }
 
 #[derive(Deserialize, Debug)]
@@ -71,7 +76,8 @@ pub struct CleanupTarget {
     pub path: String,
     pub repo_path: String,
     pub head: String,
-    pub branch: String,
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 pub(super) struct ActivePaths(Option<(Vec<PathBuf>, String)>);
@@ -220,6 +226,31 @@ fn busy_git(path: &Path, repo: &Path) -> bool {
         .any(|name| dir.join(name).exists())
 }
 
+fn worktree_is_recent(canon_path: &Path, now: SystemTime, min_age: Duration) -> bool {
+    let Some(git_dir) = output(canon_path, &["rev-parse", "--absolute-git-dir"]) else {
+        return true;
+    };
+    let git_dir = PathBuf::from(git_dir);
+    let candidates = [
+        canon_path.to_path_buf(),
+        git_dir.clone(),
+        git_dir.join("HEAD"),
+        git_dir.join("index"),
+        git_dir.join("logs").join("HEAD"),
+    ];
+    let Some(latest) = candidates
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().and_then(|m| m.modified().ok()))
+        .max()
+    else {
+        return true;
+    };
+    match now.duration_since(latest) {
+        Ok(age) => age < min_age,
+        Err(_) => true,
+    }
+}
+
 pub(super) fn assess_registered_wts_worktree(
     repo: &Path,
     path: &Path,
@@ -266,7 +297,7 @@ pub(super) fn assess_registered_wts_worktree(
     } else if !git_working_tree_clean(&canon_path)? {
         Some("dirty")
     } else if head.is_empty()
-        || matches!(branch.as_deref(), None | Some("main" | "master"))
+        || matches!(branch.as_deref(), Some("main" | "master"))
         || busy_git(&canon_path, repo)
     {
         Some("git_busy")
@@ -274,6 +305,8 @@ pub(super) fn assess_registered_wts_worktree(
         Some(reason)
     } else if live() {
         Some("active")
+    } else if worktree_is_recent(&canon_path, ctx.now, ctx.min_age) {
+        Some("recent")
     } else if !merged(repo, &head) {
         Some("unmerged")
     } else {
@@ -294,6 +327,8 @@ fn remove_one(
     sessions: &[SessionMeta],
     sidebar: &CodegSidebarSnapshot,
     roots: &ManagedWorktreeRoots,
+    now: SystemTime,
+    min_age: Duration,
 ) -> Result<(), String> {
     let repo = canonical_path(Path::new(&target.repo_path));
     let path = Path::new(&target.path);
@@ -317,17 +352,19 @@ fn remove_one(
         roots,
         protection: &mut protection,
         native_guard: &mut native_guard,
+        now,
+        min_age,
     };
     let current =
         assess_registered_wts_worktree(&repo, path, &mut ctx)?.ok_or("Invalid checkout")?;
     if let Some(reason) = current.skip_reason {
         return Err(reason);
     }
-    if current.branch.as_ref() != Some(&target.branch) || current.head != target.head {
+    if current.branch != target.branch || current.head != target.head {
         return Err("Checkout changed since preview".into());
     }
     let verify = || {
-        if git_current_branch(path).as_ref() != Some(&target.branch)
+        if git_current_branch(path) != target.branch
             || output(path, &["rev-parse", "HEAD"]).as_ref() != Some(&target.head)
             || busy_git(path, &repo)
             || ActivePaths::scan().reason(path).is_some()
@@ -476,6 +513,26 @@ pub(super) fn remove_stale_registered_wts_worktrees_with_roots(
     roots: &ManagedWorktreeRoots,
     progress: impl Fn(usize),
 ) -> RemoveStaleRegisteredWtsResult {
+    remove_stale_registered_wts_worktrees_with_roots_at(
+        codes,
+        targets,
+        sessions,
+        delete_branches,
+        roots,
+        SystemTime::now(),
+        progress,
+    )
+}
+
+pub(super) fn remove_stale_registered_wts_worktrees_with_roots_at(
+    codes: &Path,
+    targets: &[CleanupTarget],
+    sessions: &[SessionMeta],
+    delete_branches: bool,
+    roots: &ManagedWorktreeRoots,
+    now: SystemTime,
+    progress: impl Fn(usize),
+) -> RemoveStaleRegisteredWtsResult {
     let mut result = RemoveStaleRegisteredWtsResult {
         removed: 0,
         branches_removed: 0,
@@ -484,28 +541,40 @@ pub(super) fn remove_stale_registered_wts_worktrees_with_roots(
     for (index, target) in targets.iter().enumerate() {
         let sidebar = codeg::load_default_codeg_sidebar_snapshot();
         let removal = sidebar
-            .and_then(|sidebar| remove_one(codes, target, sessions, &sidebar, roots))
+            .and_then(|sidebar| {
+                remove_one(
+                    codes,
+                    target,
+                    sessions,
+                    &sidebar,
+                    roots,
+                    now,
+                    WORKTREE_COOLDOWN,
+                )
+            })
             .and_then(|()| {
                 result.removed += 1;
                 if delete_branches {
-                    let repo = Path::new(&target.repo_path);
-                    let reference = format!("refs/heads/{}", target.branch);
-                    if output(repo, &["worktree", "list", "--porcelain"])
-                        .ok_or("Branch check failed")?
-                        .lines()
-                        .any(|l| l.strip_prefix("branch ") == Some(&reference))
-                    {
-                        return Err("Branch checked out elsewhere".to_string());
+                    if let Some(branch) = target.branch.as_deref().filter(|b| !b.is_empty()) {
+                        let repo = Path::new(&target.repo_path);
+                        let reference = format!("refs/heads/{branch}");
+                        if output(repo, &["worktree", "list", "--porcelain"])
+                            .ok_or("Branch check failed")?
+                            .lines()
+                            .any(|l| l.strip_prefix("branch ") == Some(&reference))
+                        {
+                            return Err("Branch checked out elsewhere".to_string());
+                        }
+                        // Compare and delete atomically, including after a squash merge.
+                        let deleted = run_git(
+                            repo,
+                            &["update-ref", "--no-deref", "-d", &reference, &target.head],
+                        )?;
+                        if !deleted.status.success() {
+                            return Err(format!("Branch retained: {branch}"));
+                        }
+                        result.branches_removed += 1;
                     }
-                    // Compare and delete atomically, including after a squash merge.
-                    let deleted = run_git(
-                        repo,
-                        &["update-ref", "--no-deref", "-d", &reference, &target.head],
-                    )?;
-                    if !deleted.status.success() {
-                        return Err(format!("Branch retained: {}", target.branch));
-                    }
-                    result.branches_removed += 1;
                 }
                 Ok(())
             });
@@ -521,12 +590,33 @@ pub(super) fn remove_stale_registered_wts_worktrees_with_roots(
 }
 
 #[cfg(test)]
-pub(super) fn remove_stale_registered_wts_worktrees_in(
+pub(super) fn remove_stale_registered_wts_worktrees_at(
+    codes: &Path,
+    targets: &[CleanupTarget],
+    sessions: &[SessionMeta],
+    delete_branches: bool,
+    now: SystemTime,
+    progress: impl Fn(usize),
+) -> RemoveStaleRegisteredWtsResult {
+    remove_stale_registered_wts_worktrees_with_roots_at(
+        codes,
+        targets,
+        sessions,
+        delete_branches,
+        &ManagedWorktreeRoots::default_from_env(),
+        now,
+        progress,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn remove_stale_registered_wts_worktrees_in_at(
     codes: &Path,
     paths: &[String],
     sessions: &[SessionMeta],
+    now: SystemTime,
 ) -> Result<RemoveStaleRegisteredWtsResult, String> {
-    let plan = classify_stale_registered_wts_worktrees_in(codes, sessions)?;
+    let plan = classify_stale_registered_wts_worktrees_in_at(codes, sessions, now)?;
     let targets = plan
         .removable
         .into_iter()
@@ -536,14 +626,15 @@ pub(super) fn remove_stale_registered_wts_worktrees_in(
             path: i.path,
             repo_path: i.repo_path,
             head: i.head,
-            branch: i.branch.unwrap(),
+            branch: i.branch,
         })
         .collect::<Vec<_>>();
-    Ok(remove_stale_registered_wts_worktrees(
+    Ok(remove_stale_registered_wts_worktrees_at(
         codes,
         &targets,
         sessions,
         true,
+        now,
         |_| {},
     ))
 }

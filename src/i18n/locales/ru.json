@@ -1647,6 +1647,8 @@
       "git_busy": "Операция Git или защищённая ветка",
       "unknown": "Не удалось проверить активность",
       "unmerged": "Слияние не подтверждено",
+      "recent": "Недавно создано или использовалось (в течение 24 ч)",
+      "detachedHead": "detached HEAD (без удаления ветки)",
       "confirm": "Подтвердить очистку",
       "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
       "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."

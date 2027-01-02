@@ -40,6 +40,14 @@ test("cleanup scopes the whole batch to the selected Git repository", async ({
   await expect(dialog.getByRole("combobox")).toHaveValue(repoPath);
   await expect(dialog).toContainText("已合并的工作目录 3");
   await expect(dialog).not.toContainText("有本地改动");
+  const dirCheckbox = dialog.getByRole("checkbox", {
+    name: /已合并的工作目录/,
+  });
+  await expect(dirCheckbox).not.toBeChecked();
+  await dirCheckbox.check();
+  await expect(
+    dialog.getByText("/work/sub2api-wt-a · chore/-wt-a"),
+  ).toBeVisible();
   await dialog.getByRole("button", { name: "确认清理" }).click();
   await expect(dialog).toContainText("3 个工作目录、3 个本地分支");
   const calls = await getRecordedInvokes(page);
@@ -72,6 +80,13 @@ test("cleanup requires an explicit scope when multiple repositories are visible"
   await expect(dialog.getByRole("combobox")).toHaveValue("?");
   await expect(dialog.getByRole("button", { name: "确认清理" })).toBeDisabled();
   await dialog.getByRole("combobox").selectOption("/work/two");
+  const dirCheckbox = dialog.getByRole("checkbox", {
+    name: /已合并的工作目录/,
+  });
+  await expect(dirCheckbox).not.toBeChecked();
+  await expect(dialog.getByRole("button", { name: "确认清理" })).toBeDisabled();
+  await dirCheckbox.check();
+  await expect(dialog.getByText("/work/two-wt-a · chore/a")).toBeVisible();
   await dialog.getByRole("checkbox", { name: /对应的本地分支/ }).uncheck();
   await dialog.getByRole("button", { name: "确认清理" }).click();
   await expect(dialog).toContainText("1 个工作目录、0 个本地分支");
@@ -111,6 +126,72 @@ test("cleanup explains all retained worktrees when none can be removed", async (
   await expect(dialog.getByText(skipped[0].path)).toBeVisible();
   await expect(dialog.getByText(skipped[1].path)).toBeVisible();
   await expect(dialog.getByRole("button", { name: "确认清理" })).toBeDisabled();
+});
+
+test("cleanup supports detached HEAD worktrees and explains recently active ones", async ({
+  page,
+}) => {
+  const repoPath = "/work/sub2api";
+  await installTauriIpcHarness(page, {
+    sessions: [],
+    worktrees: {
+      removable: [
+        {
+          path: "/Users/me/.gemini/antigravity/worktrees/sub2api/detached-wt",
+          repoPath,
+          head: "deadbeef",
+          branch: null,
+        },
+      ],
+      skipped: [
+        {
+          path: "/Users/me/.gemini/antigravity/worktrees/sub2api/fresh-wt",
+          repoPath,
+          head: "cafebabe",
+          branch: "feat/fresh",
+          skipReason: "recent",
+        },
+      ],
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "清理", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("combobox").selectOption(repoPath);
+  await expect(dialog).toContainText("近期新建或活动（24 小时内） · 1");
+
+  const dirCheckbox = dialog.getByRole("checkbox", {
+    name: /已合并的工作目录/,
+  });
+  await expect(dirCheckbox).not.toBeChecked();
+  await dirCheckbox.check();
+
+  const branchCheckbox = dialog.getByRole("checkbox", {
+    name: /对应的本地分支/,
+  });
+  await expect(branchCheckbox).toBeDisabled();
+  await expect(branchCheckbox).not.toBeChecked();
+  await expect(dialog).toContainText("对应的本地分支 0");
+  await expect(
+    dialog.getByText(
+      "~/.gemini/antigravity/worktrees/sub2api/detached-wt · 游离 HEAD（不删分支）",
+    ),
+  ).toBeVisible();
+
+  await dialog.getByRole("button", { name: "确认清理" }).click();
+  await expect(dialog).toContainText("1 个工作目录、0 个本地分支");
+  const batch = (await getRecordedInvokes(page)).find(
+    (c) => c.command === "remove_stale_registered_wts_worktrees",
+  );
+  expect(batch?.payload.deleteBranches).toBe(false);
+  expect(batch?.payload.targets).toEqual([
+    {
+      path: "/Users/me/.gemini/antigravity/worktrees/sub2api/detached-wt",
+      repoPath,
+      head: "deadbeef",
+      branch: null,
+    },
+  ]);
 });
 
 test(
@@ -546,6 +627,16 @@ test(
     await cleanup.getByRole("tab", { name: "全部未活跃" }).click();
     await expect(cleanup).toContainText("保留 1 个活跃会话、1 个不可删会话");
     await expect(cleanup).toContainText("已合并的工作目录 3");
+    const dirCheckbox = cleanup.getByRole("checkbox", {
+      name: /已合并的工作目录/,
+    });
+    await expect(dirCheckbox).not.toBeChecked();
+    await dirCheckbox.check();
+    await expect(
+      cleanup.getByText(
+        "~/.gemini/antigravity/worktrees/app/agy-done · feat/agy-done",
+      ),
+    ).toBeVisible();
     await cleanup.getByRole("button", { name: "确认清理" }).click();
     await expect(cleanup).toContainText("已删除 2 个会话、3 个工作目录");
     const invokes = await getRecordedInvokes(page);
