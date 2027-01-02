@@ -88,3 +88,13 @@ python3 -I scripts/rehearse-platform.py --skills /path/to/agent-skills --rules /
 迁入内容必须由固定 Git 对象和 allowlist 构建，保留 provenance、执行位、NOTICE/许可证结论和多版本来源。未跟踪业务目录、`secrets-bundle`、`gemini0-launcher`、旧同步器、LaunchAgent、token launcher、auto-merge、skill-reflect、设备登记和持久调度不得进入运行时首包。首片测试不得读取或修改真实 HOME、真实项目或真实 LaunchAgent。
 
 `platform/` 随公开仓库发布，不得包含私密数据：个人网络配置（`clash-overlay/custom/overlay.yaml`）按 `private-network-config` 排除；所有来源中的真实主机地址改写为 RFC 5737 文档地址、个人 HOME 路径改写为 `/Users/example`、非示例邮箱改写为 `owner@example.com` 并把其域名派生的组织名改写为 `example`。provenance 保留原始 Git blob，只允许声明 `redact-private-identifiers` 这一种脱敏变换。`check-platform-content.py` 与 Rust 校验机械拒绝非文档 IPv4、个人 HOME 路径和非示例邮箱。
+
+## 契约增量：规则/技能本机软链化与离线门禁解耦（2027-01-02 已裁决）
+
+为避免每次更新全局规则或内置技能（如 `xj-review`）都迫使所有受管项目开 PR，项目投影拆分为两层：
+
+- **提交进受管项目 Git（低频）**：仅保留离线 CI 门禁 `.cc-switch/governance.lock.json` 与 `.cc-switch/governance/{governance.json,scripts/*,templates/preflight.sh}`。`governance.json` 版本号仅在离线门禁脚本或项目投影契约变化时递增，改动全局规则或内置技能不递增版本号。
+- **本机全局配置与软链镜像（高频，零 Git diff）**：
+  - `cc-switch platform sync-global` 原子更新固定镜像 `~/.cc-switch/platform/current/{catalog,cursor-rules}`，并同步各 Agent 原生全局配置（Antigravity 插件 `~/.gemini/config/plugins/cc-switch-platform/`、Claude Code `~/.claude/CLAUDE.md` 与 `~/.claude/rules/cc-switch/*.md`、Codex `~/.codex/AGENTS.md`）。
+  - 项目内不再写入 `AGENTS.md` 受管块，也不再提交 `.cursor/rules/{product-dev,test-philosophy}.mdc` 或 `.agents/rules/{product-dev,test-philosophy}.md`（旧受管项目在一次升级 `apply` 时自动清理旧托管副本，保留用户正文与项目自有规则）。
+  - 为兼容 Cursor IDE / Cursor CLI 与项目内 Skill 发现，`apply` 仅在本地创建 `.cursor/rules/cc-switch-*.mdc` 与 `.agents/skills/<name>` 软链指向 `~/.cc-switch/platform/current/`，并统一写入 `.git/info/exclude`。后续更新规则或技能只需本机同步，受管项目保持 0 diff、0 PR。

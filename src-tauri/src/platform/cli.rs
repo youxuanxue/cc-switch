@@ -930,7 +930,12 @@ mod tests {
         assert!(projects.iter().all(|p| p["status"] == "up_to_date"));
 
         // Introduce drift in repo-a: apply without --force must fail, with --force must recover
-        fs::write(repo_a.join(".cursor/rules/product-dev.mdc"), b"drifted\n").unwrap();
+        fs::remove_file(repo_a.join(".cursor/rules/cc-switch-product-dev.mdc")).unwrap();
+        fs::write(
+            repo_a.join(".cursor/rules/cc-switch-product-dev.mdc"),
+            b"drifted\n",
+        )
+        .unwrap();
         let (code, out, _) = run_platform(&[
             "platform",
             "apply",
@@ -1019,13 +1024,18 @@ mod tests {
         assert!(repo.join(".cc-switch/governance.lock.json").is_file());
 
         // Drift in repo: non-JSON sync-all must print per-project failure reason
-        fs::write(repo.join(".cursor/rules/product-dev.mdc"), b"drifted\n").unwrap();
+        fs::remove_file(repo.join(".cursor/rules/cc-switch-product-dev.mdc")).unwrap();
+        fs::write(
+            repo.join(".cursor/rules/cc-switch-product-dev.mdc"),
+            b"drifted\n",
+        )
+        .unwrap();
         let (code, out, _) =
             run_platform(&["platform", "sync-all", "--platform-root", &platform_str]);
         assert_eq!(code, 1);
         assert!(
             out.contains("FAIL ")
-                && out.contains("managed_rule_modified:.cursor/rules/product-dev.mdc"),
+                && out.contains("managed_rule_modified:.cursor/rules/cc-switch-product-dev.mdc"),
             "expected failure details in human-readable sync-all output, got:\n{out}"
         );
 
@@ -1186,5 +1196,76 @@ mod tests {
                 .to_string_lossy()
                 .into_owned()])
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sync_global_updates_rule_content_via_mirror_while_project_stays_up_to_date() {
+        fn copy_dir_all(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let ty = entry.file_type().unwrap();
+                if ty.is_dir() {
+                    copy_dir_all(&entry.path(), &dst.join(entry.file_name()));
+                } else {
+                    fs::copy(entry.path(), dst.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let _env = EnvVars::new()
+            .set("HOME", &home)
+            .set("USERPROFILE", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+
+        let copied_platform = temp.path().join("platform");
+        copy_dir_all(&bundled_platform_root(), &copied_platform);
+        let platform_str = copied_platform.to_string_lossy().into_owned();
+
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let (code, _, err) = run_platform(&["platform", "projects", "add", &repo_str]);
+        assert_eq!(code, 0, "stderr={err}");
+        let (code, _, err) = run_platform(&[
+            "platform",
+            "apply",
+            "--all",
+            "--platform-root",
+            &platform_str,
+        ]);
+        assert_eq!(code, 0, "stderr={err}");
+
+        // Edit product-dev.mdc in platform without changing governance.json version.
+        let rule_path = copied_platform.join("governance/rules/product-dev.mdc");
+        let updated = format!(
+            "{}\n# zero-pr-rule-update\n",
+            fs::read_to_string(&rule_path).unwrap()
+        );
+        fs::write(&rule_path, &updated).unwrap();
+
+        let (code, _, err) =
+            run_platform(&["platform", "sync-global", "--platform-root", &platform_str]);
+        assert_eq!(code, 0, "stderr={err}");
+
+        // Governed repo sees the updated rule immediately via symlink and stays up_to_date.
+        assert_eq!(
+            fs::read_to_string(repo.join(".cursor/rules/cc-switch-product-dev.mdc")).unwrap(),
+            updated
+        );
+        let (code, out, err) = run_platform(&[
+            "platform",
+            "status",
+            "--json",
+            "--platform-root",
+            &platform_str,
+        ]);
+        assert_eq!(code, 0, "stderr={err}");
+        let status: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(status["projects"][0]["status"], "up_to_date");
     }
 }

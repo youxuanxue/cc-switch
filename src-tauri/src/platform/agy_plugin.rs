@@ -290,7 +290,7 @@ pub(crate) fn convert_mdc_to_agy_rule(raw: &str) -> String {
     out
 }
 
-fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
     let rest = raw
         .strip_prefix("---\n")
         .or_else(|| raw.strip_prefix("---\r\n"))?;
@@ -314,7 +314,7 @@ fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
         .map(|fm| (fm, ""))
 }
 
-fn unquote_yaml_scalar(s: &str) -> String {
+pub(crate) fn unquote_yaml_scalar(s: &str) -> String {
     if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
         let inner = &s[1..s.len() - 1];
         let mut out = String::with_capacity(inner.len());
@@ -342,7 +342,7 @@ fn unquote_yaml_scalar(s: &str) -> String {
     }
 }
 
-fn quote_yaml_scalar(s: &str) -> String {
+pub(crate) fn quote_yaml_scalar(s: &str) -> String {
     let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
 }
