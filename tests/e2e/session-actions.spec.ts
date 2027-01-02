@@ -399,69 +399,71 @@ test(
   },
 );
 
-test("cleanup deletes archived idle Antigravity Desktop sessions while protecting unarchived, live, and IDE ones", async ({
-  page,
-}) => {
-  const log = ".system_generated/logs/transcript_full.jsonl";
-  await installTauriIpcHarness(page, {
-    lastApp: "agy",
-    expandedProjects: ["/work/acme/app"],
-    liveSessionIds: ["desk-live"],
-    sessions: [
-      {
-        providerId: "agy",
-        sessionId: "desk-idle",
-        title: "Desktop Archived Idle",
-        projectDir: "/work/acme/app",
-        sourcePath: `/Users/me/.gemini/antigravity/brain/desk-idle/${log}`,
-        lastActiveAt: Date.now(),
-        archived: true,
-      },
-      {
-        providerId: "agy",
-        sessionId: "desk-unarchived",
-        title: "Desktop Sidebar Active",
-        projectDir: "/work/acme/app",
-        sourcePath: `/Users/me/.gemini/antigravity/brain/desk-unarchived/${log}`,
-        lastActiveAt: Date.now(),
-        archived: false,
-      },
-      {
-        providerId: "agy",
-        sessionId: "desk-live",
-        title: "Desktop Archived Live",
-        projectDir: "/work/acme/app",
-        sourcePath: `/Users/me/.gemini/antigravity/brain/desk-live/${log}`,
-        lastActiveAt: Date.now(),
-        archived: true,
-      },
-      {
-        providerId: "agy",
-        sessionId: "ide-only",
-        title: "IDE Native",
-        projectDir: "/work/acme/app",
-        sourcePath: `/Users/me/.gemini/antigravity-ide/brain/ide-only/${log}`,
-        lastActiveAt: Date.now(),
-        archived: true,
-      },
-    ],
-  });
-  await page.goto("/");
-  await page.getByRole("button", { name: "清理", exact: true }).click();
-  const cleanup = page.getByRole("dialog", { name: "清理" });
-  await cleanup.getByRole("tab", { name: "全部未活跃" }).click();
-  await expect(cleanup).toContainText("保留 1 个活跃会话、2 个不可删会话");
-  await cleanup.getByRole("button", { name: "确认清理" }).click();
-  await expect(cleanup).toContainText("已删除 1 个会话");
-  const deleted = (await getRecordedInvokes(page)).filter((call) =>
-    call.command.startsWith("delete_session"),
-  );
-  expect(
-    deleted.map((call) => ({
-      command: call.command,
-      sessionId: (call.payload.items as Array<{ sessionId: string }>).map(
-        (item) => item.sessionId,
-      ),
-    })),
-  ).toEqual([{ command: "delete_sessions", sessionId: ["desk-idle"] }]);
-});
+test(
+  "cleanup deletes archived idle Antigravity Desktop sessions while protecting unarchived, live, and IDE ones",
+  { tag: "@fork-session-agy-desktop-cleanup" },
+  async ({ page }) => {
+    const log = ".system_generated/logs/transcript_full.jsonl";
+    await installTauriIpcHarness(page, {
+      lastApp: "agy",
+      expandedProjects: ["/work/acme/app"],
+      liveSessionIds: ["desk-live"],
+      sessions: [
+        {
+          providerId: "agy",
+          sessionId: "desk-idle",
+          title: "Desktop Archived Idle",
+          projectDir: "/work/acme/app",
+          sourcePath: `/Users/me/.gemini/antigravity/brain/desk-idle/${log}`,
+          lastActiveAt: Date.now(),
+          archived: true,
+        },
+        {
+          providerId: "agy",
+          sessionId: "desk-unarchived",
+          title: "Desktop Sidebar Active",
+          projectDir: "/work/acme/app",
+          sourcePath: `/Users/me/.gemini/antigravity/brain/desk-unarchived/${log}`,
+          lastActiveAt: Date.now(),
+          archived: false,
+        },
+        {
+          providerId: "agy",
+          sessionId: "desk-live",
+          title: "Desktop Archived Live",
+          projectDir: "/work/acme/app",
+          sourcePath: `/Users/me/.gemini/antigravity/brain/desk-live/${log}`,
+          lastActiveAt: Date.now(),
+          archived: true,
+        },
+        {
+          providerId: "agy",
+          sessionId: "ide-only",
+          title: "IDE Native",
+          projectDir: "/work/acme/app",
+          sourcePath: `/Users/me/.gemini/antigravity-ide/brain/ide-only/${log}`,
+          lastActiveAt: Date.now(),
+          archived: true,
+        },
+      ],
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "清理", exact: true }).click();
+    const cleanup = page.getByRole("dialog", { name: "清理" });
+    await cleanup.getByRole("tab", { name: "全部未活跃" }).click();
+    await expect(cleanup).toContainText("保留 1 个活跃会话、2 个不可删会话");
+    await cleanup.getByRole("button", { name: "确认清理" }).click();
+    await expect(cleanup).toContainText("已删除 1 个会话");
+    const deleted = (await getRecordedInvokes(page)).filter((call) =>
+      call.command.startsWith("delete_session"),
+    );
+    expect(
+      deleted.map((call) => ({
+        command: call.command,
+        sessionId: (call.payload.items as Array<{ sessionId: string }>).map(
+          (item) => item.sessionId,
+        ),
+      })),
+    ).toEqual([{ command: "delete_sessions", sessionId: ["desk-idle"] }]);
+  },
+);

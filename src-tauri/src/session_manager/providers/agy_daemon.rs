@@ -111,6 +111,7 @@ struct ConversationState {
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .no_proxy()
+        .pool_max_idle_per_host(0)
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
@@ -149,7 +150,7 @@ where
 /// Discover a live Antigravity Desktop `language_server` daemon under `<app_dir>/daemon/hub_*.json`.
 pub(crate) fn discover_daemon(app_dir: &Path) -> Result<Option<DesktopDaemon>, String> {
     let daemon_dir = app_dir.join("daemon");
-    if !daemon_dir.is_dir() {
+    if !fs::symlink_metadata(&daemon_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
         return Ok(None);
     }
 
@@ -609,6 +610,31 @@ mod tests {
         let debug_str = format!("{daemon:?}");
         assert!(!debug_str.contains(secret));
         assert!(debug_str.contains("<redacted>"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_ignores_symlinked_daemon_directory() {
+        let dir = tempdir().unwrap();
+        let external_daemon = dir.path().join("external-daemon");
+        let app_dir = dir.path().join("antigravity");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let server = MockDaemonServer::start("tok-sym", |req| match req.path.as_str() {
+            "/product.v1.ConversationService/ListConversations" => {
+                (200, json!({ "conversations": [] }).to_string())
+            }
+            _ => (404, "{}".to_string()),
+        });
+        fs::create_dir_all(&external_daemon).unwrap();
+        fs::write(
+            external_daemon.join(format!("hub_{}.json", server.port)),
+            json!({ "httpPort": server.port, "csrfToken": "tok-sym" }).to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&external_daemon, app_dir.join("daemon")).unwrap();
+
+        assert!(discover_daemon(&app_dir).unwrap().is_none());
     }
 
     #[test]

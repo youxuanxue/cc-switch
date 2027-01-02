@@ -1687,51 +1687,91 @@ pub(crate) fn is_desktop_session_archived(app_dir: &Path, session_id: &str) -> b
 }
 
 fn pbtxt_has_archived_true(content: &str) -> bool {
-    // Strip double-quoted pbtxt string literals (respecting escapes) so a title containing
-    // `"archived:true"` can never be mistaken for the top-level boolean field.
-    let mut stripped = String::with_capacity(content.len());
-    let mut chars = content.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            stripped.push(' ');
-            while let Some(inner) = chars.next() {
-                if inner == '\\' {
-                    let _ = chars.next();
-                } else if inner == '"' {
-                    break;
+    // Extract only top-level (depth == 0) non-string, non-comment bytes so that:
+    // - multi-byte UTF-8 outside quotes never triggers a char-boundary slice panic
+    // - `"archived:true"`, `'archived:true'`, `# archived: true`, and nested blocks
+    //   (`sub { archived: true }` / `sub < archived: true >`) never false-positive.
+    let bytes = content.as_bytes();
+    let mut top_level = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut depth: usize = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth == 0 {
+                    top_level.push(b' ');
                 }
             }
-            stripped.push(' ');
-        } else {
-            stripped.push(ch);
+            b'#' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if depth == 0 {
+                    top_level.push(b' ');
+                }
+            }
+            b'{' | b'<' => {
+                depth += 1;
+                if depth == 1 {
+                    top_level.push(b' ');
+                }
+                i += 1;
+            }
+            b'}' | b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    top_level.push(b' ');
+                }
+                i += 1;
+            }
+            b => {
+                if depth == 0 {
+                    top_level.push(b);
+                }
+                i += 1;
+            }
         }
     }
 
-    let bytes = stripped.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if stripped[i..].starts_with("archived") {
-            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let mut j = i + "archived".len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+    let mut pos = 0;
+    while pos < top_level.len() {
+        if top_level[pos..].starts_with(b"archived") {
+            let prev_ok = pos == 0
+                || !(top_level[pos - 1].is_ascii_alphanumeric() || top_level[pos - 1] == b'_');
+            let mut j = pos + b"archived".len();
+            while j < top_level.len() && top_level[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if prev_ok && j < bytes.len() && bytes[j] == b':' {
+            if prev_ok && j < top_level.len() && top_level[j] == b':' {
                 j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                while j < top_level.len() && top_level[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if stripped[j..].starts_with("true") {
-                    let end = j + "true".len();
-                    let next_ok = end == bytes.len()
-                        || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                if top_level[j..].starts_with(b"true") {
+                    let end = j + b"true".len();
+                    let next_ok = end == top_level.len()
+                        || !(top_level[end].is_ascii_alphanumeric() || top_level[end] == b'_');
                     if next_ok {
                         return true;
                     }
                 }
             }
         }
-        i += 1;
+        pos += 1;
     }
     false
 }
@@ -3522,11 +3562,29 @@ mod tests {
         assert!(pbtxt_has_archived_true(
             "title:\"Normal\"\narchived: true\n"
         ));
+        assert!(pbtxt_has_archived_true(
+            "nested { x: 1 }  # 中文注释\narchived: true"
+        ));
         assert!(!pbtxt_has_archived_true(
             r#"title:"Fix archived:true bug"  plan_execute:true"#
         ));
         assert!(!pbtxt_has_archived_true(
             r#"title:"Escaped \" archived:true \" quote""#
+        ));
+        assert!(!pbtxt_has_archived_true(
+            "title:'Single archived:true quote'"
+        ));
+        assert!(!pbtxt_has_archived_true(
+            "title:\"Normal\"\n# archived: true\nplan_execute:true"
+        ));
+        assert!(!pbtxt_has_archived_true(
+            "title:\"Normal\"  nested { archived: true }"
+        ));
+        assert!(!pbtxt_has_archived_true(
+            "title:\"Normal\"  nested < archived: true >"
+        ));
+        assert!(!pbtxt_has_archived_true(
+            "# 中文注释 archived: true\n'中文'\n中文: 1"
         ));
         assert!(!pbtxt_has_archived_true(
             r#"title:"Normal"  archived:false"#
