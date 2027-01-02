@@ -1880,6 +1880,127 @@ pub(crate) struct AgyDeleteContext {
     pub(crate) daemons: DesktopDaemonCache,
 }
 
+/// Collect canonical workspace directories referenced by any unarchived, open, or running
+/// Antigravity Desktop conversation directly from `conversation_summaries.db` (without skipping
+/// zero-step, binary-only, or multi-URI conversations). Fails closed (`Err`) when the database
+/// cannot be read, is missing while desktop session data exists, contains unparseable URIs on a
+/// protected conversation, or lags behind live daemon / presence locks.
+pub(crate) fn collect_protected_desktop_worktree_dirs(
+    app_dir: &Path,
+    daemons: &mut DesktopDaemonCache,
+) -> Result<HashSet<PathBuf>, String> {
+    let daemon_protected = match daemons.get_or_discover(app_dir)? {
+        Some(daemon) => daemon.list_protected_conversation_ids()?,
+        None => HashSet::new(),
+    };
+
+    let db_path = app_dir.join("conversation_summaries.db");
+    if !db_path.exists() {
+        let has_desktop_state = !daemon_protected.is_empty()
+            || app_dir.join("brain").exists()
+            || app_dir.join("conversations").exists()
+            || app_dir.join("presence").exists()
+            || app_dir.join("agyhub_summaries_proto.pb").exists();
+        if has_desktop_state {
+            return Err(format!(
+                "Antigravity conversation_summaries.db missing while desktop state exists under {}",
+                app_dir.display()
+            ));
+        }
+        return Ok(HashSet::new());
+    }
+
+    let Some(conn) = open_db(&db_path) else {
+        return Err(format!(
+            "Failed to read Antigravity conversation summaries database: {}",
+            db_path.display()
+        ));
+    };
+    let mut stmt = conn
+        .prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")
+        .map_err(|e| format!("Failed to query Antigravity conversation summaries: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })
+        .map_err(|e| format!("Failed to read Antigravity conversation summaries: {e}"))?;
+
+    let mut seen_ids = HashSet::new();
+    let mut protected_dirs = HashSet::new();
+    for row in rows {
+        let (id, uris) =
+            row.map_err(|e| format!("Failed to decode Antigravity summary row: {e}"))?;
+        if !valid_session_id(&id) {
+            continue;
+        }
+        seen_ids.insert(id.clone());
+        let is_protected = !is_desktop_session_archived(app_dir, &id)
+            || is_presence_locked(app_dir, &id)?
+            || daemon_protected.contains(&id);
+        if !is_protected {
+            continue;
+        }
+        let trimmed_uris = uris.trim();
+        if trimmed_uris.is_empty() {
+            continue;
+        }
+        let list = serde_json::from_str::<Vec<String>>(trimmed_uris).map_err(|e| {
+            format!("Invalid workspace_uris JSON for protected Antigravity conversation {id}: {e}")
+        })?;
+        for uri in list {
+            let parsed = url::Url::parse(&uri).map_err(|e| {
+                format!("Invalid workspace URI for protected Antigravity conversation {id}: {e}")
+            })?;
+            if parsed.scheme() == "file" {
+                let path = parsed.to_file_path().map_err(|()| {
+                    format!(
+                        "Unparseable file workspace URI for protected Antigravity conversation {id}"
+                    )
+                })?;
+                protected_dirs.insert(super::utils::canonicalize_existing_ancestor(&path));
+            }
+        }
+    }
+
+    if daemon_protected.iter().any(|id| !seen_ids.contains(id)) {
+        return Err(
+            "Live Antigravity daemon has protected conversations not yet indexed in conversation_summaries.db"
+                .into(),
+        );
+    }
+
+    let presence_dir = app_dir.join("presence");
+    if presence_dir.is_dir() {
+        let entries = fs::read_dir(&presence_dir)
+            .map_err(|e| format!("Failed to read Antigravity presence directory: {e}"))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("Failed to inspect Antigravity presence entry: {e}"))?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("lock") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|id| valid_session_id(id))
+            else {
+                continue;
+            };
+            if !seen_ids.contains(id) && is_presence_locked(app_dir, id)? {
+                return Err(format!(
+                    "Open Antigravity conversation lock {id} is not yet indexed in conversation_summaries.db"
+                ));
+            }
+        }
+    }
+
+    Ok(protected_dirs)
+}
+
 /// Delete a CLI conversation the way agy's picker (`/resume`, F4) does, or delete an
 /// Antigravity Desktop conversation via its running local `ConversationService`.
 ///

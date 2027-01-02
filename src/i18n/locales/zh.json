@@ -1723,6 +1723,7 @@
     "selectSessionLabel": "选择 {{title}}",
     "agyDeleteHint": "请在 Antigravity 中删除会话，以同步清理运行状态",
     "agyUnarchivedDeleteHint": "请先在 Antigravity 中归档此会话，再在 CC Switch 中删除或清理",
+    "workbuddyUnarchivedDeleteHint": "请先在 WorkBuddy 中归档或删除此会话，再在 CC Switch 中清理",
     "mcodeDeleteHint": "请在 MiniMax Code 中删除",
     "codebuddyDeleteHint": "请在 CodeBuddy 中管理此会话：后台任务、团队成员和文件历史都引用它的记录",
     "zcodeDeleteHint": "请在 ZCode 中删除此会话，以保持会话历史和用量记录一致",

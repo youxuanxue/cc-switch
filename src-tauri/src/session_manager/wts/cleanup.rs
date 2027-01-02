@@ -1,6 +1,69 @@
 use super::*;
-use crate::session_manager::{self, resume::LiveProcessView};
+use crate::session_manager::{
+    self,
+    providers::{agy, agy_daemon::DesktopDaemonCache, workbuddy},
+    resume::LiveProcessView,
+};
 use serde::Deserialize;
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct NativeWorktreeProtectionCache {
+    daemons: DesktopDaemonCache,
+    agy_dirs: HashMap<PathBuf, Result<HashSet<PathBuf>, String>>,
+    workbuddy_dirs: Option<Result<HashSet<PathBuf>, String>>,
+}
+
+impl NativeWorktreeProtectionCache {
+    pub(super) fn is_worktree_protected(
+        &mut self,
+        worktree: &Path,
+        roots: &ManagedWorktreeRoots,
+    ) -> bool {
+        let worktree = canonical_path(worktree);
+        for agy_root in &roots.antigravity_roots {
+            let Some(app_dir) = agy_root.parent().map(canonical_path) else {
+                continue;
+            };
+            let entry = self.agy_dirs.entry(app_dir.clone()).or_insert_with(|| {
+                agy::collect_protected_desktop_worktree_dirs(&app_dir, &mut self.daemons)
+            });
+            match entry {
+                Ok(dirs) => {
+                    if dirs.iter().any(|dir| dir.starts_with(&worktree)) {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+        let wb_entry = self.workbuddy_dirs.get_or_insert_with(|| {
+            let mut all = HashSet::new();
+            for data_dir in &roots.workbuddy_data_dirs {
+                all.extend(workbuddy::collect_protected_worktree_dirs(data_dir)?);
+            }
+            Ok(all)
+        });
+        match wb_entry {
+            Ok(dirs) => {
+                if dirs.iter().any(|dir| dir.starts_with(&worktree)) {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+        false
+    }
+}
+
+pub(super) struct WorktreeAssessContext<'a> {
+    pub sessions: &'a [SessionMeta],
+    pub sidebar: &'a CodegSidebarSnapshot,
+    pub active: &'a ActivePaths,
+    pub roots: &'a ManagedWorktreeRoots,
+    pub protection: &'a mut session_manager::SessionProtectionContext<'a>,
+    pub native_guard: &'a mut NativeWorktreeProtectionCache,
+}
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -160,40 +223,54 @@ fn busy_git(path: &Path, repo: &Path) -> bool {
 pub(super) fn assess_registered_wts_worktree(
     repo: &Path,
     path: &Path,
-    sessions: &[SessionMeta],
-    sidebar: &CodegSidebarSnapshot,
-    active: &ActivePaths,
+    ctx: &mut WorktreeAssessContext<'_>,
 ) -> Result<Option<WtsRegisteredWorktreeAssessment>, String> {
-    if sibling_wts_slug(repo, path).is_none() {
+    let canon_path = canonical_path(path);
+    if !is_managed_worktree(repo, &canon_path, ctx.roots) {
         return Ok(None);
     }
-    let branch = git_current_branch(path);
-    let head = output(path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
-    let live = || {
-        sessions.iter().any(|s| {
-            s.project_dir
+    let branch = git_current_branch(&canon_path);
+    let head = output(&canon_path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
+    let mut live = || {
+        if ctx
+            .native_guard
+            .is_worktree_protected(&canon_path, ctx.roots)
+        {
+            return true;
+        }
+        ctx.sessions.iter().any(|s| {
+            let in_worktree = s
+                .project_dir
                 .as_deref()
-                .is_some_and(|dir| Path::new(dir).starts_with(path))
-                && session_manager::session_is_protected(
+                .is_some_and(|dir| canonical_path(Path::new(dir)).starts_with(&canon_path));
+            if !in_worktree {
+                return false;
+            }
+            if (s.provider_id == "agy" && s.archived == Some(false))
+                || (s.provider_id == "workbuddy" && s.archived != Some(true))
+            {
+                return true;
+            }
+            ctx.protection
+                .is_session_protected(
                     &s.provider_id,
                     &s.session_id,
                     s.source_path.as_deref(),
-                    &LiveProcessView,
-                    sidebar,
+                    ctx.sidebar,
                 )
                 .unwrap_or(true)
         })
     };
-    let reason = if sidebar_contains(sidebar, path) {
+    let reason = if sidebar_contains(ctx.sidebar, &canon_path) {
         Some("in_sidebar")
-    } else if !git_working_tree_clean(path)? {
+    } else if !git_working_tree_clean(&canon_path)? {
         Some("dirty")
     } else if head.is_empty()
         || matches!(branch.as_deref(), None | Some("main" | "master"))
-        || busy_git(path, repo)
+        || busy_git(&canon_path, repo)
     {
         Some("git_busy")
-    } else if let Some(reason) = active.reason(path) {
+    } else if let Some(reason) = ctx.active.reason(&canon_path) {
         Some(reason)
     } else if live() {
         Some("active")
@@ -203,7 +280,7 @@ pub(super) fn assess_registered_wts_worktree(
         None
     };
     Ok(Some(WtsRegisteredWorktreeAssessment {
-        path: path.to_string_lossy().replace('\\', "/"),
+        path: canon_path.to_string_lossy().replace('\\', "/"),
         repo_path: repo.to_string_lossy().replace('\\', "/"),
         head,
         branch,
@@ -216,6 +293,7 @@ fn remove_one(
     target: &CleanupTarget,
     sessions: &[SessionMeta],
     sidebar: &CodegSidebarSnapshot,
+    roots: &ManagedWorktreeRoots,
 ) -> Result<(), String> {
     let repo = canonical_path(Path::new(&target.repo_path));
     let path = Path::new(&target.path);
@@ -229,9 +307,19 @@ fn remove_one(
     {
         return Err("Worktree registration changed".into());
     }
+    let active = ActivePaths::scan();
+    let mut protection = session_manager::SessionProtectionContext::new(&LiveProcessView);
+    let mut native_guard = NativeWorktreeProtectionCache::default();
+    let mut ctx = WorktreeAssessContext {
+        sessions,
+        sidebar,
+        active: &active,
+        roots,
+        protection: &mut protection,
+        native_guard: &mut native_guard,
+    };
     let current =
-        assess_registered_wts_worktree(&repo, path, sessions, sidebar, &ActivePaths::scan())?
-            .ok_or("Invalid checkout")?;
+        assess_registered_wts_worktree(&repo, path, &mut ctx)?.ok_or("Invalid checkout")?;
     if let Some(reason) = current.skip_reason {
         return Err(reason);
     }
@@ -243,6 +331,7 @@ fn remove_one(
             || output(path, &["rev-parse", "HEAD"]).as_ref() != Some(&target.head)
             || busy_git(path, &repo)
             || ActivePaths::scan().reason(path).is_some()
+            || NativeWorktreeProtectionCache::default().is_worktree_protected(path, roots)
             || sidebar_contains(&codeg::load_default_codeg_sidebar_snapshot()?, path)
             || !git_working_tree_clean(path)?
         {
@@ -369,6 +458,24 @@ pub fn remove_stale_registered_wts_worktrees(
     delete_branches: bool,
     progress: impl Fn(usize),
 ) -> RemoveStaleRegisteredWtsResult {
+    remove_stale_registered_wts_worktrees_with_roots(
+        codes,
+        targets,
+        sessions,
+        delete_branches,
+        &ManagedWorktreeRoots::default_from_env(),
+        progress,
+    )
+}
+
+pub(super) fn remove_stale_registered_wts_worktrees_with_roots(
+    codes: &Path,
+    targets: &[CleanupTarget],
+    sessions: &[SessionMeta],
+    delete_branches: bool,
+    roots: &ManagedWorktreeRoots,
+    progress: impl Fn(usize),
+) -> RemoveStaleRegisteredWtsResult {
     let mut result = RemoveStaleRegisteredWtsResult {
         removed: 0,
         branches_removed: 0,
@@ -377,7 +484,7 @@ pub fn remove_stale_registered_wts_worktrees(
     for (index, target) in targets.iter().enumerate() {
         let sidebar = codeg::load_default_codeg_sidebar_snapshot();
         let removal = sidebar
-            .and_then(|sidebar| remove_one(codes, target, sessions, &sidebar))
+            .and_then(|sidebar| remove_one(codes, target, sessions, &sidebar, roots))
             .and_then(|()| {
                 result.removed += 1;
                 if delete_branches {

@@ -122,17 +122,19 @@ pub fn classify_session_live_states_with_codeg(
     codeg_sidebar: &codeg::CodegSidebarSnapshot,
 ) -> Result<Vec<SessionLiveState>, String> {
     let agy_live = agy::AgyLiveSnapshot::load_for_probes(probes)?;
+    let workbuddy_live = workbuddy::WorkBuddyLiveSnapshot::load_for_probes(probes);
     let cached_view = CachedProcessesView::new(view);
     probes
         .iter()
         .map(|probe| {
-            let is_live = session_is_protected_with_agy(
+            let is_live = session_is_protected_with_snapshots(
                 &probe.provider_id,
                 &probe.session_id,
                 probe.source_path.as_deref(),
                 &cached_view,
                 codeg_sidebar,
                 &agy_live,
+                &workbuddy_live,
             )?;
             Ok(SessionLiveState {
                 provider_id: probe.provider_id.clone(),
@@ -143,18 +145,22 @@ pub fn classify_session_live_states_with_codeg(
         .collect()
 }
 
-fn session_is_protected_with_agy(
+fn session_is_protected_with_snapshots(
     provider_id: &str,
     session_id: &str,
     source_path: Option<&str>,
     view: &dyn ProcessView,
     codeg_sidebar: &codeg::CodegSidebarSnapshot,
     agy_live: &agy::AgyLiveSnapshot,
+    workbuddy_live: &workbuddy::WorkBuddyLiveSnapshot,
 ) -> Result<bool, String> {
     if codeg_sidebar.is_session_protected(session_id) {
         return Ok(true);
     }
     if provider_id == "agy" && agy_live.is_session_live(session_id, source_path)? {
+        return Ok(true);
+    }
+    if provider_id == "workbuddy" && workbuddy_live.is_session_protected(session_id, source_path) {
         return Ok(true);
     }
     let lock_dir = (provider_id == "codex").then(get_codex_config_dir);
@@ -163,22 +169,53 @@ fn session_is_protected_with_agy(
     is_session_live(session_id, probe_path.as_deref(), lock_dir.as_deref(), view)
 }
 
-fn session_is_protected(
-    provider_id: &str,
-    session_id: &str,
-    source_path: Option<&str>,
-    view: &dyn ProcessView,
-    codeg_sidebar: &codeg::CodegSidebarSnapshot,
-) -> Result<bool, String> {
-    let mut agy_ctx = agy::AgyDeleteContext::default();
-    session_is_protected_single(
-        provider_id,
-        session_id,
-        source_path,
-        view,
-        codeg_sidebar,
-        &mut agy_ctx,
-    )
+pub(crate) struct SessionProtectionContext<'a> {
+    view: CachedProcessesView<'a>,
+    agy: agy::AgyDeleteContext,
+    workbuddy: workbuddy::WorkBuddyLiveSnapshot,
+}
+
+impl<'a> SessionProtectionContext<'a> {
+    pub(crate) fn new(view: &'a dyn ProcessView) -> Self {
+        Self {
+            view: CachedProcessesView::new(view),
+            agy: agy::AgyDeleteContext::default(),
+            workbuddy: workbuddy::WorkBuddyLiveSnapshot::default(),
+        }
+    }
+
+    pub(crate) fn is_session_protected(
+        &mut self,
+        provider_id: &str,
+        session_id: &str,
+        source_path: Option<&str>,
+        codeg_sidebar: &codeg::CodegSidebarSnapshot,
+    ) -> Result<bool, String> {
+        if codeg_sidebar.is_session_protected(session_id) {
+            return Ok(true);
+        }
+        if provider_id == "agy"
+            && agy::is_session_live_single(session_id, source_path, &mut self.agy.daemons)?
+        {
+            return Ok(true);
+        }
+        if provider_id == "workbuddy"
+            && self
+                .workbuddy
+                .is_session_protected_cached(session_id, source_path)
+        {
+            return Ok(true);
+        }
+        let lock_dir = (provider_id == "codex").then(get_codex_config_dir);
+        let probe_path =
+            source_path.and_then(|source| session_live_probe_source_path(provider_id, source));
+        is_session_live(
+            session_id,
+            probe_path.as_deref(),
+            lock_dir.as_deref(),
+            &self.view,
+        )
+    }
 }
 
 fn session_is_protected_single(
@@ -194,6 +231,10 @@ fn session_is_protected_single(
     }
     if provider_id == "agy"
         && agy::is_session_live_single(session_id, source_path, &mut agy_ctx.daemons)?
+    {
+        return Ok(true);
+    }
+    if provider_id == "workbuddy" && workbuddy::is_session_protected_single(session_id, source_path)
     {
         return Ok(true);
     }
@@ -517,19 +558,6 @@ fn delete_session_source_with_context(
                 .into(),
         );
     }
-    if provider_id == "workbuddy" {
-        // WorkBuddy 自己的会话列表在 workbuddy.db 和 sessions/ 里，只删 jsonl 会让它的索引失效。
-        return Err(
-            "Delete this session in WorkBuddy to keep its session list and history consistent"
-                .into(),
-        );
-    }
-    if provider_id == "codebuddy" {
-        return Err(
-            "Manage this session in CodeBuddy: background jobs, teammates and file history refer to its transcript"
-                .into(),
-        );
-    }
     if provider_id == "mcode" {
         return Err(
             "Delete this session in MCode so its runtime state and history are removed together"
@@ -627,6 +655,8 @@ fn delete_session_with_roots_and_context(
         "omp" => omp::delete_session(&validated_root, &validated_source, session_id),
         "stepcode" => stepcode::delete_session(&validated_root, &validated_source, session_id),
         "kimi" => kimi::delete_session(&validated_root, &validated_source, session_id),
+        "codebuddy" => codebuddy::delete_session(&validated_root, &validated_source, session_id),
+        "workbuddy" => workbuddy::delete_session(&validated_root, &validated_source, session_id),
         "agy" => agy::delete_session_with_context(
             &validated_root,
             &validated_source,
@@ -1209,5 +1239,139 @@ mod tests {
             outcomes[2].error.as_deref(),
             Some("Session was not deleted")
         );
+    }
+
+    #[test]
+    fn batch_delete_and_live_probe_support_codebuddy_and_archived_workbuddy_while_protecting_unarchived_workbuddy(
+    ) {
+        let root = tempdir().unwrap();
+        let wb_dir = root.path().join("workbuddy");
+        let wb_projects = wb_dir.join("projects");
+        let wb_proj = wb_projects.join("work-proj");
+        std::fs::create_dir_all(&wb_proj).unwrap();
+
+        let wb_archived = wb_proj.join("wb-arch.jsonl");
+        let wb_unarchived = wb_proj.join("wb-open.jsonl");
+        for (id, path) in [("wb-arch", &wb_archived), ("wb-open", &wb_unarchived)] {
+            std::fs::write(
+                path,
+                format!(
+                    "{{\"id\":\"u1\",\"timestamp\":1792764357000,\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"<user_query>hi</user_query>\"}}],\"sessionId\":\"{id}\",\"cwd\":\"/work/proj\"}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let conn = rusqlite::Connection::open(wb_dir.join("workbuddy.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, user_id TEXT NOT NULL, status TEXT NOT NULL, deleted_at INTEGER);
+             INSERT INTO sessions VALUES ('wb-arch', '/work/proj', 'u1', 'archived', NULL);
+             INSERT INTO sessions VALUES ('wb-open', '/work/proj', 'u1', 'active', NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let cb_dir = root.path().join("codebuddy");
+        let cb_projects = cb_dir.join("projects");
+        let cb_proj = cb_projects.join("work-proj");
+        std::fs::create_dir_all(&cb_proj).unwrap();
+        let cb_idle = cb_proj.join("cb-idle.jsonl");
+        std::fs::write(
+            &cb_idle,
+            "{\"id\":\"u1\",\"timestamp\":1791900000100,\"sessionId\":\"cb-idle\",\"cwd\":\"/work/proj\",\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}\n",
+        )
+        .unwrap();
+
+        let probes = vec![
+            SessionLiveProbe {
+                provider_id: "workbuddy".into(),
+                session_id: "wb-arch".into(),
+                source_path: Some(wb_archived.to_string_lossy().into_owned()),
+            },
+            SessionLiveProbe {
+                provider_id: "workbuddy".into(),
+                session_id: "wb-open".into(),
+                source_path: Some(wb_unarchived.to_string_lossy().into_owned()),
+            },
+            SessionLiveProbe {
+                provider_id: "codebuddy".into(),
+                session_id: "cb-idle".into(),
+                source_path: Some(cb_idle.to_string_lossy().into_owned()),
+            },
+        ];
+
+        let states = classify_session_live_states_with_codeg(
+            &probes,
+            &EmptyProcessView,
+            &codeg::CodegSidebarSnapshot::default(),
+        )
+        .expect("classify");
+        assert_eq!(
+            states,
+            vec![
+                SessionLiveState {
+                    provider_id: "workbuddy".into(),
+                    session_id: "wb-arch".into(),
+                    is_live: false,
+                },
+                SessionLiveState {
+                    provider_id: "workbuddy".into(),
+                    session_id: "wb-open".into(),
+                    is_live: true,
+                },
+                SessionLiveState {
+                    provider_id: "codebuddy".into(),
+                    session_id: "cb-idle".into(),
+                    is_live: false,
+                },
+            ]
+        );
+
+        let sidebar = codeg::CodegSidebarSnapshot::default();
+        let mut agy_ctx = agy::AgyDeleteContext::default();
+        let requests = vec![
+            DeleteSessionRequest {
+                provider_id: "workbuddy".into(),
+                session_id: "wb-arch".into(),
+                source_path: wb_archived.to_string_lossy().into_owned(),
+            },
+            DeleteSessionRequest {
+                provider_id: "workbuddy".into(),
+                session_id: "wb-open".into(),
+                source_path: wb_unarchived.to_string_lossy().into_owned(),
+            },
+            DeleteSessionRequest {
+                provider_id: "codebuddy".into(),
+                session_id: "cb-idle".into(),
+                source_path: cb_idle.to_string_lossy().into_owned(),
+            },
+        ];
+        let outcomes = collect_delete_session_outcomes(&requests, |request| {
+            reject_if_session_live_with_context(
+                &request.provider_id,
+                &request.session_id,
+                &request.source_path,
+                &EmptyProcessView,
+                &sidebar,
+                &mut agy_ctx,
+            )?;
+            let roots = if request.provider_id == "workbuddy" {
+                vec![wb_projects.clone()]
+            } else {
+                vec![cb_projects.clone()]
+            };
+            delete_session_with_roots_and_context(
+                &request.provider_id,
+                &request.session_id,
+                Path::new(&request.source_path),
+                &roots,
+                &mut agy_ctx,
+            )
+        });
+        assert!(outcomes[0].success, "{:?}", outcomes[0]);
+        assert!(!wb_archived.exists());
+        assert!(!outcomes[1].success);
+        assert!(wb_unarchived.exists());
+        assert!(outcomes[2].success, "{:?}", outcomes[2]);
+        assert!(!cb_idle.exists());
     }
 }

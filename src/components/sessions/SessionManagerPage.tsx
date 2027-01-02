@@ -203,7 +203,8 @@ export function SessionManagerPage({
   );
   const [query, setQuery] = useState("");
   const [archiveFilter, setArchiveFilter] = useState<ArchiveFilter>("all");
-  const supportsArchiveFilter = appFilter === "codex" || appFilter === "agy";
+  const supportsArchiveFilter =
+    appFilter === "codex" || appFilter === "agy" || appFilter === "workbuddy";
   const activeArchiveFilter = supportsArchiveFilter ? archiveFilter : "all";
   const archiveScopedSessions = useMemo(
     () =>

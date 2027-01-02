@@ -1723,6 +1723,7 @@
     "selectSessionLabel": "{{title}} auswählen",
     "agyDeleteHint": "Löschen Sie diese Sitzung in Antigravity, um auch ihren Laufzeitstatus zu entfernen",
     "agyUnarchivedDeleteHint": "Archivieren Sie diese Sitzung in Antigravity, bevor Sie sie hier löschen oder bereinigen",
+    "workbuddyUnarchivedDeleteHint": "Archivieren oder löschen Sie diese Sitzung in WorkBuddy, bevor Sie sie hier löschen oder bereinigen",
     "mcodeDeleteHint": "In MiniMax Code löschen",
     "codebuddyDeleteHint": "Verwalten Sie diese Sitzung in CodeBuddy: Hintergrundaufgaben, Teammitglieder und der Dateiverlauf verweisen auf ihr Transkript",
     "zcodeDeleteHint": "Löschen Sie diese Sitzung in ZCode, damit Verlauf und Nutzungsdaten konsistent bleiben",

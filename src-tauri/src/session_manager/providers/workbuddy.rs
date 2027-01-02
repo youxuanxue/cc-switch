@@ -14,9 +14,12 @@
 //! - `ai-title`：`aiTitle`；`session-meta` / `file-history-snapshot` 不是对话内容。
 //!
 //! WorkBuddy 没有可在终端里恢复会话的 CLI，所以不提供恢复命令。
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
 use crate::session_manager::model::{MessageMeta, SessionBlock, ToolStatus};
@@ -117,10 +120,413 @@ pub(crate) fn usage_files(projects: &Path) -> Vec<(PathBuf, Option<String>)> {
     files
 }
 
+fn wal_sibling_path(path: &Path) -> PathBuf {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+fn has_nonempty_wal(path: &Path) -> bool {
+    let wal_nonempty = |db: &Path| match fs::metadata(wal_sibling_path(db)) {
+        Ok(meta) => meta.len() > 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    };
+    if wal_nonempty(path) {
+        return true;
+    }
+    path.canonicalize()
+        .ok()
+        .filter(|canonical| canonical != path)
+        .is_some_and(|canonical| wal_nonempty(&canonical))
+}
+
+fn open_db_readonly(path: &Path) -> Option<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match Connection::open_with_flags(path, flags) {
+        Ok(conn) => {
+            let _ = conn.busy_timeout(Duration::from_millis(200));
+            let probe = conn.prepare("SELECT 1 FROM sqlite_master LIMIT 1").err();
+            match probe {
+                None => return Some(conn),
+                Some(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ErrorCode::CannotOpen => {}
+                Some(_) => return None,
+            }
+        }
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.code == rusqlite::ErrorCode::CannotOpen && path.is_file() => {}
+        Err(_) => return None,
+    }
+    open_db_immutable(path, flags)
+}
+
+fn open_db_immutable(path: &Path, flags: OpenFlags) -> Option<Connection> {
+    if has_nonempty_wal(path) {
+        return None;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut uri = url::Url::from_file_path(&abs).ok()?;
+    uri.set_query(Some("immutable=1"));
+    let conn =
+        Connection::open_with_flags(uri.as_str(), flags | OpenFlags::SQLITE_OPEN_URI).ok()?;
+    conn.busy_timeout(Duration::from_millis(200)).ok()?;
+    conn.prepare("SELECT 1 FROM sqlite_master LIMIT 1").ok()?;
+    Some(conn)
+}
+
+fn is_row_archived(status: Option<&str>, deleted_at: Option<i64>) -> bool {
+    status == Some("archived") || deleted_at.is_some_and(|ts| ts > 0)
+}
+
+fn read_archived_map(data_dir: &Path) -> HashMap<String, bool> {
+    let mut map = HashMap::new();
+    let Some(conn) = open_db_readonly(&data_dir.join("workbuddy.db")) else {
+        return map;
+    };
+    let Ok(mut stmt) = conn.prepare("SELECT id, status, deleted_at FROM sessions") else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+        ))
+    }) else {
+        return map;
+    };
+    for row in rows.flatten() {
+        let (id, status, deleted_at) = row;
+        map.insert(id, is_row_archived(status.as_deref(), deleted_at));
+    }
+    map
+}
+
+fn is_session_archived_in_db(data_dir: &Path, session_id: &str) -> bool {
+    let Some(conn) = open_db_readonly(&data_dir.join("workbuddy.db")) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT status, deleted_at FROM sessions WHERE id = ?1",
+        [session_id],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+            ))
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some_and(|(status, deleted_at)| is_row_archived(status.as_deref(), deleted_at))
+}
+
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn data_dir_from_source(source_path: &Path, session_id: &str) -> Option<PathBuf> {
+    if !valid_session_id(session_id) {
+        return None;
+    }
+    if source_path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        return None;
+    }
+    if source_path.file_stem().and_then(|stem| stem.to_str()) != Some(session_id) {
+        return None;
+    }
+    let project_dir = source_path.parent()?;
+    let projects_dir = project_dir.parent()?;
+    if projects_dir.file_name().and_then(|name| name.to_str()) != Some("projects") {
+        return None;
+    }
+    projects_dir.parent().map(Path::to_path_buf)
+}
+
+#[derive(Default)]
+pub(crate) struct WorkBuddyLiveSnapshot {
+    archived_by_dir: HashMap<PathBuf, HashMap<String, bool>>,
+}
+
+impl WorkBuddyLiveSnapshot {
+    pub(crate) fn load_for_probes(probes: &[crate::session_manager::SessionLiveProbe]) -> Self {
+        let mut archived_by_dir = HashMap::new();
+        for probe in probes {
+            if probe.provider_id != "workbuddy" {
+                continue;
+            }
+            let Some(source_path) = probe.source_path.as_deref() else {
+                continue;
+            };
+            let Some(data_dir) = data_dir_from_source(Path::new(source_path), &probe.session_id)
+            else {
+                continue;
+            };
+            let key = data_dir.canonicalize().unwrap_or(data_dir.clone());
+            archived_by_dir
+                .entry(key)
+                .or_insert_with(|| read_archived_map(&data_dir));
+        }
+        Self { archived_by_dir }
+    }
+
+    pub(crate) fn is_session_protected(&self, session_id: &str, source_path: Option<&str>) -> bool {
+        let Some(source_path) = source_path else {
+            return true;
+        };
+        let Some(data_dir) = data_dir_from_source(Path::new(source_path), session_id) else {
+            return true;
+        };
+        let key = data_dir.canonicalize().unwrap_or(data_dir.clone());
+        let archived = self
+            .archived_by_dir
+            .get(&key)
+            .map(|map| map.get(session_id).copied().unwrap_or(false))
+            .unwrap_or_else(|| is_session_archived_in_db(&data_dir, session_id));
+        !archived
+    }
+
+    pub(crate) fn is_session_protected_cached(
+        &mut self,
+        session_id: &str,
+        source_path: Option<&str>,
+    ) -> bool {
+        let Some(source_path) = source_path else {
+            return true;
+        };
+        let Some(data_dir) = data_dir_from_source(Path::new(source_path), session_id) else {
+            return true;
+        };
+        let key = data_dir.canonicalize().unwrap_or(data_dir.clone());
+        let map = self
+            .archived_by_dir
+            .entry(key)
+            .or_insert_with(|| read_archived_map(&data_dir));
+        !map.get(session_id).copied().unwrap_or(false)
+    }
+}
+
+pub(crate) fn is_session_protected_single(session_id: &str, source_path: Option<&str>) -> bool {
+    let Some(source_path) = source_path else {
+        return true;
+    };
+    let Some(data_dir) = data_dir_from_source(Path::new(source_path), session_id) else {
+        return true;
+    };
+    !is_session_archived_in_db(&data_dir, session_id)
+}
+
+/// Collect canonical `cwd` directories referenced by any unarchived and non-deleted WorkBuddy
+/// session directly from `workbuddy.db` (including promptless/new sessions that `scan_sessions`
+/// skips). Fails closed (`Err`) when `workbuddy.db` cannot be read or is missing while session
+/// directories exist.
+pub(crate) fn collect_protected_worktree_dirs(data_dir: &Path) -> Result<HashSet<PathBuf>, String> {
+    let db_path = data_dir.join("workbuddy.db");
+    if !db_path.exists() {
+        if data_dir.join("projects").is_dir() || data_dir.join("sessions").is_dir() {
+            return Err(format!(
+                "WorkBuddy session database missing while session data exists under {}",
+                data_dir.display()
+            ));
+        }
+        return Ok(HashSet::new());
+    }
+    let Some(conn) = open_db_readonly(&db_path) else {
+        return Err(format!(
+            "Failed to read WorkBuddy session database: {}",
+            db_path.display()
+        ));
+    };
+    let mut stmt = conn
+        .prepare("SELECT cwd, status, deleted_at FROM sessions")
+        .map_err(|e| format!("Failed to query WorkBuddy sessions: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })
+        .map_err(|e| format!("Failed to read WorkBuddy sessions: {e}"))?;
+
+    let mut protected_dirs = HashSet::new();
+    for row in rows {
+        let (cwd, status, deleted_at) =
+            row.map_err(|e| format!("Failed to decode WorkBuddy session row: {e}"))?;
+        if is_row_archived(status.as_deref(), deleted_at) {
+            continue;
+        }
+        let trimmed = cwd.trim();
+        if !trimmed.is_empty() {
+            protected_dirs.insert(super::utils::canonicalize_existing_ancestor(Path::new(
+                trimmed,
+            )));
+        }
+    }
+    Ok(protected_dirs)
+}
+
+fn is_no_such_table_err(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table")
+    )
+}
+
+fn delete_optional_table_row(
+    tx: &rusqlite::Transaction<'_>,
+    sql: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    match tx.execute(sql, [session_id]) {
+        Ok(_) => Ok(()),
+        Err(err) if is_no_such_table_err(&err) => Ok(()),
+        Err(err) => Err(format!("Failed to update WorkBuddy database: {err}")),
+    }
+}
+
+pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
+    if !valid_session_id(session_id) {
+        return Err("Invalid WorkBuddy session ID".into());
+    }
+    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+        || path.file_stem().and_then(|stem| stem.to_str()) != Some(session_id)
+    {
+        return Err(format!(
+            "Unexpected WorkBuddy session source: {}",
+            path.display()
+        ));
+    }
+    let project_dir = path
+        .parent()
+        .filter(|dir| dir.parent() == Some(root))
+        .ok_or_else(|| format!("Unexpected WorkBuddy session source: {}", path.display()))?;
+    let data_dir = root
+        .parent()
+        .filter(|_| root.file_name().and_then(|n| n.to_str()) == Some("projects"))
+        .ok_or_else(|| format!("Unexpected WorkBuddy projects root: {}", root.display()))?;
+
+    let db_path = data_dir.join("workbuddy.db");
+    if !db_path.is_file() {
+        return Err(
+            "WorkBuddy session database not found; delete this session in WorkBuddy".into(),
+        );
+    }
+
+    let mut conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Failed to open WorkBuddy database: {e}"))?;
+    conn.busy_timeout(Duration::from_secs(3))
+        .map_err(|e| format!("Failed to configure WorkBuddy database timeout: {e}"))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|e| format!("Failed to enable foreign keys on WorkBuddy database: {e}"))?;
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("Failed to begin WorkBuddy database transaction: {e}"))?;
+
+    let row = tx
+        .query_row(
+            "SELECT status, deleted_at FROM sessions WHERE id = ?1",
+            [session_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("Failed to query WorkBuddy session status: {e}"))?;
+
+    let Some((status, deleted_at)) = row else {
+        return Err("Archive or delete this session in WorkBuddy before deleting".into());
+    };
+    if !is_row_archived(status.as_deref(), deleted_at) {
+        return Err("Archive or delete this session in WorkBuddy before deleting".into());
+    }
+
+    delete_optional_table_row(
+        &tx,
+        "DELETE FROM session_usage WHERE session_id = ?1",
+        session_id,
+    )?;
+    delete_optional_table_row(
+        &tx,
+        "DELETE FROM session_turn_interruptions WHERE session_id = ?1",
+        session_id,
+    )?;
+    delete_optional_table_row(
+        &tx,
+        "DELETE FROM session_model_switch_events WHERE session_id = ?1",
+        session_id,
+    )?;
+    tx.execute("DELETE FROM sessions WHERE id = ?1", [session_id])
+        .map_err(|e| format!("Failed to delete WorkBuddy session row: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("Failed to commit WorkBuddy session deletion: {e}"))?;
+
+    let sidecars = [
+        path.to_path_buf(),
+        project_dir.join(format!("{session_id}.acp-session.json")),
+        project_dir.join(format!("{session_id}.file-rollback.ndjson")),
+        project_dir.join(session_id),
+        data_dir.join("tasks").join(session_id),
+        data_dir.join("file-history").join(session_id),
+        data_dir.join("changes-detail").join(session_id),
+        data_dir
+            .join("changes-index")
+            .join(format!("{session_id}.json")),
+        data_dir
+            .join("file-tree-manifests")
+            .join(format!("{session_id}.json")),
+        data_dir
+            .join("user-display")
+            .join(format!("{session_id}.json")),
+        data_dir
+            .join("artifact-index")
+            .join(format!("{session_id}.json")),
+    ];
+    for target in &sidecars {
+        super::utils::remove_path_no_follow(target).map_err(|e| {
+            format!(
+                "Failed to delete WorkBuddy session artifact {}: {e}",
+                target.display()
+            )
+        })?;
+    }
+
+    let _ = fs::remove_dir(project_dir);
+    Ok(true)
+}
+
+pub fn prune_empty_partitions() -> Result<u32, String> {
+    let mut removed = 0u32;
+    for root in session_roots() {
+        removed += super::utils::remove_empty_dirs_under(&root, "WorkBuddy session partition")?;
+    }
+    Ok(removed)
+}
+
 fn scan(projects: &Path) -> Vec<SessionMeta> {
+    let archived_map = projects.parent().map(read_archived_map).unwrap_or_default();
     session_files(projects)
         .iter()
-        .filter_map(|path| parse_session(path))
+        .filter_map(|path| parse_session(path, &archived_map))
         .collect()
 }
 
@@ -170,7 +576,7 @@ fn user_prompt(record: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn parse_session(path: &Path) -> Option<SessionMeta> {
+fn parse_session(path: &Path, archived_map: &HashMap<String, bool>) -> Option<SessionMeta> {
     let mut session_id = None;
     let mut project_dir = None;
     let mut prompt = None;
@@ -220,6 +626,7 @@ fn parse_session(path: &Path) -> Option<SessionMeta> {
             .map(str::to_string)
     })?;
     let title = title.unwrap_or_else(|| prompt.lines().next().unwrap_or_default().to_string());
+    let archived = archived_map.get(&session_id).copied().unwrap_or(false);
     Some(SessionMeta {
         provider_id: "workbuddy".into(),
         session_id,
@@ -230,7 +637,7 @@ fn parse_session(path: &Path) -> Option<SessionMeta> {
         last_active_at,
         source_path: Some(path.to_string_lossy().into_owned()),
         resume_command: None,
-        archived: None,
+        archived: Some(archived),
     })
 }
 
@@ -659,5 +1066,274 @@ mod tests {
             Some("deepseek-flash")
         );
         assert_eq!(strip_custom_prefix("glm-5"), "glm-5");
+    }
+
+    fn init_workbuddy_db(data_dir: &Path) -> Connection {
+        let conn = Connection::open(data_dir.join("workbuddy.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                cwd TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                deleted_at INTEGER
+            );
+            CREATE TABLE session_usage (
+                session_id TEXT PRIMARY KEY,
+                used INTEGER NOT NULL
+            );
+            CREATE TABLE session_turn_interruptions (
+                session_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                PRIMARY KEY (session_id, request_id)
+            );
+            CREATE TABLE session_model_switch_events (
+                id TEXT PRIMARY KEY NOT NULL,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn write_named_session(root: &Path, project_name: &str, session_id: &str) -> PathBuf {
+        let project = root.join("projects").join(project_name);
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{session_id}.jsonl"));
+        fs::write(&path, SESSION.replace("wb-1", session_id)).unwrap();
+        path
+    }
+
+    #[test]
+    fn workbuddy_scan_populates_archived_from_db_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_named_session(dir.path(), "work-proj", "wb-archived");
+        write_named_session(dir.path(), "work-proj", "wb-soft-del");
+        write_named_session(dir.path(), "work-proj", "wb-active");
+        write_named_session(dir.path(), "work-proj", "wb-neg-one");
+        write_named_session(dir.path(), "work-proj", "wb-missing-row");
+
+        // Without DB, every session fails closed as unarchived.
+        let without_db = scan(&dir.path().join("projects"));
+        assert_eq!(without_db.len(), 5);
+        assert!(without_db.iter().all(|s| s.archived == Some(false)));
+
+        let conn = init_workbuddy_db(dir.path());
+        conn.execute(
+            "INSERT INTO sessions (id, cwd, user_id, status, deleted_at) VALUES
+             ('wb-archived', '/work/proj', 'u1', 'archived', NULL),
+             ('wb-soft-del', '/work/proj', 'u1', 'active', 1796610213414),
+             ('wb-active', '/work/proj', 'u1', 'active', NULL),
+             ('wb-neg-one', '/work/proj', 'u1', 'completed', -1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let sessions = scan(&dir.path().join("projects"));
+        let by_id: HashMap<_, _> = sessions
+            .into_iter()
+            .map(|s| (s.session_id, s.archived))
+            .collect();
+        assert_eq!(by_id.get("wb-archived"), Some(&Some(true)));
+        assert_eq!(by_id.get("wb-soft-del"), Some(&Some(true)));
+        assert_eq!(by_id.get("wb-active"), Some(&Some(false)));
+        assert_eq!(by_id.get("wb-neg-one"), Some(&Some(false)));
+        assert_eq!(by_id.get("wb-missing-row"), Some(&Some(false)));
+    }
+
+    #[test]
+    fn workbuddy_delete_session_removes_db_rows_and_sidecars_for_archived_and_soft_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_workbuddy_db(dir.path());
+        conn.execute(
+            "INSERT INTO sessions (id, cwd, user_id, status, deleted_at) VALUES
+             ('wb-arch', '/work/proj', 'u1', 'archived', NULL),
+             ('wb-del', '/work/proj', 'u1', 'completed', 1797467876458)",
+            [],
+        )
+        .unwrap();
+        for id in ["wb-arch", "wb-del"] {
+            conn.execute(
+                "INSERT INTO session_usage (session_id, used) VALUES (?1, 100)",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_turn_interruptions (session_id, request_id) VALUES (?1, 'r1')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_model_switch_events (id, session_id) VALUES (?1, ?2)",
+                [format!("ev-{id}"), id.to_string()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let projects = dir.path().join("projects");
+        for id in ["wb-arch", "wb-del"] {
+            let path = write_named_session(dir.path(), "work-proj", id);
+            let project = path.parent().unwrap();
+            fs::write(project.join(format!("{id}.acp-session.json")), "{}").unwrap();
+            fs::write(project.join(format!("{id}.file-rollback.ndjson")), "{}\n").unwrap();
+            fs::create_dir_all(project.join(id).join("subagents")).unwrap();
+            fs::write(project.join(id).join("subagents/a.jsonl"), "{}\n").unwrap();
+            fs::create_dir_all(dir.path().join("tasks").join(id)).unwrap();
+            fs::write(dir.path().join("tasks").join(id).join("1.json"), "{}").unwrap();
+            fs::create_dir_all(dir.path().join("file-history").join(id)).unwrap();
+            fs::create_dir_all(dir.path().join("changes-detail").join(id)).unwrap();
+            fs::create_dir_all(dir.path().join("changes-index")).unwrap();
+            fs::write(
+                dir.path().join("changes-index").join(format!("{id}.json")),
+                "{}",
+            )
+            .unwrap();
+            fs::create_dir_all(dir.path().join("file-tree-manifests")).unwrap();
+            fs::write(
+                dir.path()
+                    .join("file-tree-manifests")
+                    .join(format!("{id}.json")),
+                "{}",
+            )
+            .unwrap();
+            fs::create_dir_all(dir.path().join("user-display")).unwrap();
+            fs::write(
+                dir.path().join("user-display").join(format!("{id}.json")),
+                "{}",
+            )
+            .unwrap();
+            fs::create_dir_all(dir.path().join("artifact-index")).unwrap();
+            fs::write(
+                dir.path().join("artifact-index").join(format!("{id}.json")),
+                "{}",
+            )
+            .unwrap();
+
+            assert!(delete_session(&projects, &path, id).unwrap());
+            assert!(!path.exists());
+            assert!(!project.join(format!("{id}.acp-session.json")).exists());
+            assert!(!project.join(format!("{id}.file-rollback.ndjson")).exists());
+            assert!(!project.join(id).exists());
+            assert!(!dir.path().join("tasks").join(id).exists());
+            assert!(!dir.path().join("file-history").join(id).exists());
+            assert!(!dir.path().join("changes-detail").join(id).exists());
+            assert!(!dir
+                .path()
+                .join("changes-index")
+                .join(format!("{id}.json"))
+                .exists());
+            assert!(!dir
+                .path()
+                .join("file-tree-manifests")
+                .join(format!("{id}.json"))
+                .exists());
+            assert!(!dir
+                .path()
+                .join("user-display")
+                .join(format!("{id}.json"))
+                .exists());
+            assert!(!dir
+                .path()
+                .join("artifact-index")
+                .join(format!("{id}.json"))
+                .exists());
+        }
+
+        // Empty project directory was cleaned up after the last session was removed.
+        assert!(!projects.join("work-proj").exists());
+
+        let conn = Connection::open(dir.path().join("workbuddy.db")).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn workbuddy_delete_session_refuses_unarchived_sentinel_missing_db_and_missing_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let missing_db_path = write_named_session(dir.path(), "work-proj", "wb-no-db");
+        let err = delete_session(&projects, &missing_db_path, "wb-no-db").unwrap_err();
+        assert!(err.contains("database not found"), "{err}");
+        assert!(missing_db_path.is_file());
+
+        let conn = init_workbuddy_db(dir.path());
+        conn.execute(
+            "INSERT INTO sessions (id, cwd, user_id, status, deleted_at) VALUES
+             ('wb-active', '/work/proj', 'u1', 'active', NULL),
+             ('wb-neg-one', '/work/proj', 'u1', 'completed', -1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        for id in ["wb-active", "wb-neg-one", "wb-missing-row"] {
+            let path = write_named_session(dir.path(), "work-proj", id);
+            let err = delete_session(&projects, &path, id).unwrap_err();
+            assert!(err.contains("Archive or delete"), "{id}: {err}");
+            assert!(path.is_file(), "{id} file must be preserved");
+        }
+    }
+
+    #[test]
+    fn workbuddy_delete_rejects_dot_ids_and_unlinks_symlink_sidecars_and_respects_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let project = projects.join("work-proj");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(dir.path().join("tasks")).unwrap();
+        let keep_task = dir.path().join("tasks/other-task.json");
+        fs::write(&keep_task, "{}").unwrap();
+
+        let dot_file = project.join("..jsonl");
+        fs::write(&dot_file, SESSION).unwrap();
+        let err = delete_session(&projects, &dot_file, ".").unwrap_err();
+        assert!(err.contains("Invalid WorkBuddy session ID"), "{err}");
+        assert!(keep_task.is_file());
+
+        // WAL mode with uncheckpointed write still protects unarchived session & worktree.
+        let writer = init_workbuddy_db(dir.path());
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer
+            .execute(
+                "INSERT INTO sessions (id, cwd, user_id, status, deleted_at) VALUES
+                 ('wb-wal-live', '/work/wal-wt', 'u1', 'active', NULL),
+                 ('wb-arch-sym', '/work/proj', 'u1', 'archived', NULL)",
+                [],
+            )
+            .unwrap();
+        write_named_session(dir.path(), "work-proj", "wb-wal-live");
+        let scanned = scan(&projects);
+        let wal_meta = scanned
+            .iter()
+            .find(|s| s.session_id == "wb-wal-live")
+            .unwrap();
+        assert_eq!(wal_meta.archived, Some(false));
+        let protected_dirs = collect_protected_worktree_dirs(dir.path()).unwrap();
+        assert!(
+            protected_dirs.contains(&super::super::utils::canonicalize_existing_ancestor(
+                Path::new("/work/wal-wt")
+            ))
+        );
+        drop(writer);
+
+        #[cfg(unix)]
+        {
+            let target_dir = dir.path().join("outside-target");
+            fs::create_dir_all(&target_dir).unwrap();
+            let secret = target_dir.join("keep.txt");
+            fs::write(&secret, "precious").unwrap();
+
+            let path = write_named_session(dir.path(), "work-proj", "wb-arch-sym");
+            std::os::unix::fs::symlink(&target_dir, project.join("wb-arch-sym")).unwrap();
+
+            assert!(delete_session(&projects, &path, "wb-arch-sym").unwrap());
+            assert!(!path.exists());
+            assert!(fs::symlink_metadata(project.join("wb-arch-sym")).is_err());
+            assert_eq!(fs::read_to_string(&secret).unwrap(), "precious");
+        }
     }
 }

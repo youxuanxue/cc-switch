@@ -55,7 +55,7 @@ export const SESSION_SOURCE_PATHS: Record<SessionAppId, string[]> = {
   kimi: ["~/.kimi-code/sessions"],
   codebuddy: ["~/.codebuddy/projects"],
   dsh: ["~/.dsh/sessions/<project>/<session>/session.v*.jsonl[.zstd]"],
-  workbuddy: ["~/.workbuddy/projects"],
+  workbuddy: ["~/.workbuddy/projects", "~/.workbuddy-ai/projects"],
   zcode: ["~/.zcode/cli/db/db.sqlite"],
   // 国际版和国内版的会话都列出来
   qoder: ["~/.qoder/projects", "~/.qoder-cn/projects"],
@@ -158,7 +158,7 @@ export const getSessionTime = (session: SessionMeta) =>
 export const sortSessionsByTime = (sessions: SessionMeta[]) =>
   [...sessions].sort((a, b) => getSessionTime(b) - getSessionTime(a));
 
-/** Codex / Grok Build 把归档的会话放在 archived_sessions 目录下；Antigravity 桌面端由后端读取 annotations 标记。 */
+/** Codex / Grok Build 把归档的会话放在 archived_sessions 目录下；Antigravity 与 WorkBuddy 桌面端由后端读取原生归档状态。 */
 export const isArchivedSession = (session: SessionMeta) =>
   session.archived === true ||
   ((session.providerId === "codex" || session.providerId === "grokbuild") &&
@@ -211,6 +211,23 @@ export const resolveWtsProjectIdentity = (
       label: "",
       worktreeSlug: null,
     };
+  }
+
+  const codebuddyMatch = normalized.match(
+    /^(.+)[\\/]\.codebuddy[\\/]worktrees[\\/]([^\\/]+)$/,
+  );
+  if (codebuddyMatch) {
+    const repo = codebuddyMatch[1];
+    const slug = codebuddyMatch[2];
+    const identity = {
+      key: repo,
+      canonicalDir: repo,
+      label: getBaseName(repo) || repo,
+      worktreeSlug: slug,
+    };
+    return options?.caseInsensitive
+      ? { ...identity, key: foldProjectGroupKey(identity.key) }
+      : identity;
   }
 
   const sepIndex = Math.max(

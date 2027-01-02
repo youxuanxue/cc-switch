@@ -77,7 +77,7 @@ JSONL 按 `step_index` 排序，同步骤重复写入取最后一条，容忍尾
 
 恢复命令为 `agy --conversation=<id>`（仅 CLI / 私有目录会话支持）。删除与清理策略按来源区分：
 - **CLI 会话**（`antigravity-cli/brain`）：检查 `presence/<id>.lock` 未占用后，同步清理 `conversation_summaries.db`、`jetbox_summaries_proto.pb`、`conversations/<id>.db`、`brain/<id>/` 与 `annotations/<id>.pbtxt`。
-- **桌面端会话**（`antigravity/brain`）：仅**已归档（`archived: true`）且空闲未打开**的会话允许在 CCS 中删除或清理；后端通过本地运行的 Antigravity `ConversationService/DeleteConversation` 原生删除，桌面端未运行时拒绝离线改写；**未归档**的桌面端会话（仍在 Antigravity 左侧栏）受前端、活跃态探测与后端删除三重保护，必须先在 Antigravity 中归档。
+- **桌面端会话**（`antigravity/brain`）：仅**已归档（`archived: true`）且空闲未打开**的会话允许在 CCS 中删除或清理；后端通过本地运行的 Antigravity `ConversationService/DeleteConversation` 原生删除，桌面端未运行时拒绝离线改写；**未归档**的桌面端会话（仍在 Antigravity 左侧栏）受前端、活跃态探测与后端删除三重保护，必须先在 Antigravity 中归档。已注册在 `~/.gemini/antigravity/worktrees/` 下的 git worktree 同样纳入清理弹窗，并在存在任意未归档、打开或运行中会话引用（或索引数据库不可读）时自动保护跳过。
 - **IDE / ACP / T3 Code / Orca / 纯索引会话**：保持只读，界面和后端均要求在原应用中删除。
 
 Token 用量只导入完成的模型响应。实测使用本地模拟 Gemini SSE 响应：输入总量 100、缓存 20、回答 5、思考 7，agy 导出的结果为：

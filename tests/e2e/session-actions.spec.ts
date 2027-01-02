@@ -467,3 +467,113 @@ test(
     ).toEqual([{ command: "delete_sessions", sessionId: ["desk-idle"] }]);
   },
 );
+
+test(
+  "cleanup deletes archived WorkBuddy and idle CodeBuddy sessions plus managed tool worktrees while protecting unarchived and live ones",
+  { tag: "@fork-session-buddy-cleanup" },
+  async ({ page }) => {
+    await installTauriIpcHarness(page, {
+      lastApp: "all",
+      expandedProjects: ["/work/acme/app"],
+      liveSessionIds: ["cb-live"],
+      sessions: [
+        {
+          providerId: "workbuddy",
+          sessionId: "wb-arch",
+          title: "WorkBuddy Archived",
+          projectDir: "/work/acme/app",
+          sourcePath:
+            "/Users/me/.workbuddy/projects/work-acme-app/wb-arch.jsonl",
+          lastActiveAt: Date.now(),
+          archived: true,
+        },
+        {
+          providerId: "workbuddy",
+          sessionId: "wb-open",
+          title: "WorkBuddy Unarchived",
+          projectDir: "/work/acme/app",
+          sourcePath:
+            "/Users/me/.workbuddy/projects/work-acme-app/wb-open.jsonl",
+          lastActiveAt: Date.now(),
+          archived: false,
+        },
+        {
+          providerId: "codebuddy",
+          sessionId: "cb-idle",
+          title: "CodeBuddy Idle",
+          projectDir: "/work/acme/app/.codebuddy/worktrees/cb-task",
+          sourcePath:
+            "/Users/me/.codebuddy/projects/work-acme-app/cb-idle.jsonl",
+          lastActiveAt: Date.now(),
+        },
+        {
+          providerId: "codebuddy",
+          sessionId: "cb-live",
+          title: "CodeBuddy Live",
+          projectDir: "/work/acme/app",
+          sourcePath:
+            "/Users/me/.codebuddy/projects/work-acme-app/cb-live.jsonl",
+          lastActiveAt: Date.now(),
+        },
+      ],
+      worktrees: {
+        removable: [
+          {
+            head: "1111111",
+            path: "/Users/me/.gemini/antigravity/worktrees/app/agy-done",
+            repoPath: "/work/acme/app",
+            branch: "feat/agy-done",
+          },
+          {
+            head: "2222222",
+            path: "/Users/me/WorkBuddy/Worktrees/app/wb-done",
+            repoPath: "/work/acme/app",
+            branch: "feat/wb-done",
+          },
+          {
+            head: "3333333",
+            path: "/work/acme/app/.codebuddy/worktrees/cb-task",
+            repoPath: "/work/acme/app",
+            branch: "feat/cb-task",
+          },
+        ],
+        skipped: [],
+      },
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "清理", exact: true }).click();
+    const cleanup = page.getByRole("dialog", { name: "清理" });
+    await cleanup.getByRole("tab", { name: "全部未活跃" }).click();
+    await expect(cleanup).toContainText("保留 1 个活跃会话、1 个不可删会话");
+    await expect(cleanup).toContainText("已合并的工作目录 3");
+    await cleanup.getByRole("button", { name: "确认清理" }).click();
+    await expect(cleanup).toContainText("已删除 2 个会话、3 个工作目录");
+    const invokes = await getRecordedInvokes(page);
+    const deleted = invokes.filter((call) =>
+      call.command.startsWith("delete_session"),
+    );
+    expect(
+      deleted.map((call) => ({
+        command: call.command,
+        sessionIds: (call.payload.items as Array<{ sessionId: string }>).map(
+          (item) => item.sessionId,
+        ),
+      })),
+    ).toEqual([
+      { command: "delete_sessions", sessionIds: ["wb-arch", "cb-idle"] },
+    ]);
+    const removedWts = invokes.filter(
+      (call) => call.command === "remove_stale_registered_wts_worktrees",
+    );
+    expect(removedWts).toHaveLength(1);
+    expect(
+      (removedWts[0].payload.targets as Array<{ path: string }>).map(
+        (t) => t.path,
+      ),
+    ).toEqual([
+      "/Users/me/.gemini/antigravity/worktrees/app/agy-done",
+      "/Users/me/WorkBuddy/Worktrees/app/wb-done",
+      "/work/acme/app/.codebuddy/worktrees/cb-task",
+    ]);
+  },
+);
