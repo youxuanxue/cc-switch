@@ -133,8 +133,12 @@ def fetch_snapshot(pr: str, repo: str | None = None) -> dict[str, Any]:
         raise WaitError(f"gh pr view returned invalid JSON: {exc}") from exc
     if not isinstance(payload, dict) or not payload.get("headRefOid"):
         raise WaitError("gh pr view omitted headRefOid")
-    if not isinstance(payload.get("statusCheckRollup"), list):
+    if "statusCheckRollup" not in payload:
         raise WaitError("gh pr view omitted statusCheckRollup")
+    if payload["statusCheckRollup"] is None:
+        payload["statusCheckRollup"] = []
+    elif not isinstance(payload["statusCheckRollup"], list):
+        raise WaitError("gh pr view returned invalid statusCheckRollup")
     return payload
 
 
@@ -172,7 +176,7 @@ def wait_for_pr(
                 }
             bound_head = current_head
             head_bound = True
-        elif current_head != bound_head:
+        elif current_head.lower() != bound_head.lower():
             return EXIT_ERROR, {
                 "state": "head-changed",
                 "expected_head": bound_head,
@@ -223,13 +227,19 @@ def _emit(result: dict[str, Any], *, as_json: bool) -> None:
             if isinstance(value, list):
                 value = ",".join(value) or "none"
             print(f"{key}={value}")
+    for item in result.get("failed_details") or []:
+        suffix = f" ({item['url']})" if item.get("url") else ""
+        print(f"failed_detail={item['name']}:{item['detail']}{suffix}")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="wait for GitHub PR checks on an exact head SHA")
     parser.add_argument("pr", help="PR number or URL")
     parser.add_argument("--repo", help="OWNER/REPO when not running inside the target repository")
-    parser.add_argument("--expected-head", help="fail if the PR is not or stops being this SHA")
+    parser.add_argument(
+        "--expected-head",
+        help="fail if the PR is not or stops being this 7-40 char hex SHA (prefix or full)",
+    )
     parser.add_argument("--timeout", type=float, default=1800, help="overall timeout in seconds")
     parser.add_argument("--interval", type=float, default=5, help="internal poll interval in seconds")
     parser.add_argument("--allow-no-checks", action="store_true", help="treat an empty rollup as green")

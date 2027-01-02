@@ -87,6 +87,9 @@ function createGitFixture() {
   mkdirSync(resolve(root, "scripts"), { recursive: true });
   mkdirSync(resolve(root, "src"), { recursive: true });
   mkdirSync(resolve(root, "src-tauri/src"), { recursive: true });
+  mkdirSync(resolve(root, "platform/catalog/xj-review/scripts"), {
+    recursive: true,
+  });
   writeFileSync(
     resolve(root, "scripts/preflight.sh"),
     readFileSync(resolve(process.cwd(), "scripts/preflight.sh")),
@@ -94,6 +97,10 @@ function createGitFixture() {
   );
   writeFileSync(resolve(root, "src/app.ts"), "export const a = 1;\n");
   writeFileSync(resolve(root, "src-tauri/src/lib.rs"), "pub fn a() {}\n");
+  writeFileSync(
+    resolve(root, "platform/catalog/xj-review/scripts/ci_wait.py"),
+    "# placeholder\n",
+  );
 
   const git = (args: string[]) => {
     const res = spawnSync("git", args, { cwd: root, encoding: "utf8" });
@@ -263,6 +270,32 @@ describe("preflight exit gate", () => {
     expect(backendOnly.commands).toContain("cargo nextest run");
     expect(backendOnly.commands).not.toContain("pnpm ");
     expect(backendOnly.output).toContain("SKIP: frontend");
+  });
+
+  it("routes platform/ edits to both stacks in changed mode and invalidates both caches", () => {
+    const { root, run } = createGitFixture();
+
+    const warm = run("all");
+    expect(warm.status).toBe(0);
+    expect(warm.commands).toContain("pnpm test:unit");
+    expect(warm.commands).toContain("cargo nextest run");
+
+    writeFileSync(
+      resolve(root, "platform/catalog/xj-review/scripts/ci_wait.py"),
+      "# updated\n",
+    );
+
+    const changed = run("changed", { PREFLIGHT_NO_CACHE: "1" });
+    expect(changed.status).toBe(0);
+    expect(changed.commands).toContain("pnpm test:unit");
+    expect(changed.commands).toContain("cargo nextest run");
+    expect(changed.output).not.toContain("SKIP:");
+
+    const afterEdit = run("all");
+    expect(afterEdit.status).toBe(0);
+    expect(afterEdit.commands).toContain("pnpm test:unit");
+    expect(afterEdit.commands).toContain("cargo nextest run");
+    expect(afterEdit.output).not.toContain("PASS (cached):");
   });
 
   it("caches passing stacks by content fingerprint and invalidates on edits or CI", () => {

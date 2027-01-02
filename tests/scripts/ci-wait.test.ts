@@ -27,6 +27,7 @@ function runCiWait(responses: Record<string, unknown>[], args: string[]) {
   const counterFile = resolve(root, "counter");
   const argsFile = resolve(root, "gh-args.log");
   writeFileSync(counterFile, "0");
+  writeFileSync(argsFile, "");
   responses.forEach((payload, index) => {
     writeFileSync(
       resolve(root, `response-${index}.json`),
@@ -34,6 +35,7 @@ function runCiWait(responses: Record<string, unknown>[], args: string[]) {
     );
   });
 
+  const lastIdx = Math.max(responses.length - 1, 0);
   const ghStub = resolve(binDir, "gh");
   writeFileSync(
     ghStub,
@@ -44,7 +46,7 @@ next=$((idx + 1))
 printf '%s' "$next" > "${counterFile}"
 resp="${root}/response-\${idx}.json"
 if [ ! -f "$resp" ]; then
-  resp="${root}/response-$((next - 2)).json"
+  resp="${root}/response-${lastIdx}.json"
 fi
 cat "$resp"
 `,
@@ -68,7 +70,8 @@ cat "$resp"
 }
 
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true });
+  for (const root of roots.splice(0))
+    rmSync(root, { recursive: true, force: true });
 });
 
 describe("ci_wait.py CLI", () => {
@@ -210,27 +213,95 @@ describe("ci_wait.py CLI", () => {
     });
   });
 
-  it.each(["abc123", "not-a-hex-sha", "a".repeat(41), ""])(
-    "rejects invalid --expected-head %j with exit code 2",
+  it("resolves a 7-char minimum valid --expected-head to the full 40-char head and exits 0", () => {
+    const minHead = FULL_HEAD.slice(0, 7);
+    const { result } = runCiWait(
+      [
+        {
+          headRefOid: FULL_HEAD,
+          statusCheckRollup: [
+            {
+              __typename: "CheckRun",
+              name: "ci/test",
+              status: "COMPLETED",
+              conclusion: "SUCCESS",
+            },
+          ],
+        },
+      ],
+      ["42", "--expected-head", minHead, "--json"],
+    );
+
+    expect(result.status).toBe(0);
+    const payload = JSON.parse(result.stdout);
+    expect(payload.state).toBe("green");
+    expect(payload.head).toBe(FULL_HEAD);
+  });
+
+  it("polls through pending to green and handles mixed-case headRefOid across polls", () => {
+    const { result, ghArgs } = runCiWait(
+      [
+        {
+          headRefOid: FULL_HEAD.toLowerCase(),
+          statusCheckRollup: [
+            {
+              __typename: "CheckRun",
+              name: "ci/test",
+              status: "IN_PROGRESS",
+              conclusion: "",
+            },
+          ],
+        },
+        {
+          headRefOid: FULL_HEAD.toUpperCase(),
+          statusCheckRollup: [
+            {
+              __typename: "CheckRun",
+              name: "ci/test",
+              status: "COMPLETED",
+              conclusion: "SUCCESS",
+            },
+          ],
+        },
+      ],
+      [
+        "42",
+        "--expected-head",
+        FULL_HEAD.slice(0, 12),
+        "--interval",
+        "0.01",
+        "--timeout",
+        "5",
+        "--json",
+      ],
+    );
+
+    expect(result.status).toBe(0);
+    expect(ghArgs).toHaveLength(2);
+    const payload = JSON.parse(result.stdout);
+    expect(payload.state).toBe("green");
+    expect(payload.passed).toEqual(["ci/test"]);
+    expect(payload.head).toBe(FULL_HEAD.toLowerCase());
+  });
+
+  it.each([
+    "abc123",
+    "not-a-hex-sha",
+    "a".repeat(41),
+    "",
+    " a1b2c3d",
+    "a1b2c3d\n",
+  ])(
+    "rejects invalid --expected-head %j with exit code 2 without invoking gh",
     (invalidHead) => {
-      const root = mkdtempSync(resolve(tmpdir(), "ci-wait-invalid-"));
-      roots.push(root);
-      const result = spawnSync(
-        "python3",
-        [
-          "-I",
-          "-B",
-          scriptPath,
-          "42",
-          "--expected-head",
-          invalidHead,
-          "--json",
-        ],
-        { encoding: "utf8", timeout: 10000 },
+      const { result, ghArgs } = runCiWait(
+        [],
+        ["42", "--expected-head", invalidHead, "--json"],
       );
 
       expect(result.status).toBe(2);
       expect(result.stderr).toContain("expected_head");
+      expect(ghArgs).toEqual([]);
     },
   );
 
@@ -350,5 +421,71 @@ describe("ci_wait.py CLI", () => {
     expect(payload.state).toBe("timeout");
     expect(payload.pending).toEqual(["checks-not-registered"]);
     expect(payload.timeout_seconds).toBe(0);
+  });
+
+  it("treats null statusCheckRollup as empty with --allow-no-checks (exit 0) and without it (exit 3 timeout)", () => {
+    const allowed = runCiWait(
+      [
+        {
+          headRefOid: FULL_HEAD,
+          statusCheckRollup: null,
+        },
+      ],
+      ["42", "--expected-head", FULL_HEAD, "--allow-no-checks", "--json"],
+    );
+
+    expect(allowed.result.status).toBe(0);
+    const allowedPayload = JSON.parse(allowed.result.stdout);
+    expect(allowedPayload.state).toBe("green");
+    expect(allowedPayload.passed).toEqual([]);
+    expect(allowedPayload.failed_details).toEqual([]);
+
+    const timedOut = runCiWait(
+      [
+        {
+          headRefOid: FULL_HEAD,
+          statusCheckRollup: null,
+        },
+      ],
+      ["42", "--expected-head", FULL_HEAD, "--timeout", "0", "--json"],
+    );
+
+    expect(timedOut.result.status).toBe(3);
+    const timedOutPayload = JSON.parse(timedOut.result.stdout);
+    expect(timedOutPayload.state).toBe("timeout");
+    expect(timedOutPayload.pending).toEqual(["checks-not-registered"]);
+  });
+
+  it("emits failed_detail lines in plain-text mode on failure", () => {
+    const { result } = runCiWait(
+      [
+        {
+          headRefOid: FULL_HEAD,
+          statusCheckRollup: [
+            {
+              __typename: "CheckRun",
+              name: "ci/unit",
+              status: "COMPLETED",
+              conclusion: "FAILURE",
+              detailsUrl: "https://github.com/org/repo/actions/runs/99",
+            },
+            {
+              __typename: "CheckRun",
+              name: "ci/no-url",
+              status: "COMPLETED",
+              conclusion: "TIMED_OUT",
+            },
+          ],
+        },
+      ],
+      ["42", "--expected-head", FULL_HEAD],
+    );
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("failed=ci/unit,ci/no-url");
+    expect(result.stdout).toContain(
+      "failed_detail=ci/unit:FAILURE (https://github.com/org/repo/actions/runs/99)",
+    );
+    expect(result.stdout).toContain("failed_detail=ci/no-url:TIMED_OUT");
   });
 });

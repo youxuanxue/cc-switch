@@ -12,6 +12,7 @@ FRONTEND_PATHS=(
   src
   tests
   scripts
+  platform
   package.json
   pnpm-lock.yaml
   tsconfig.json
@@ -34,6 +35,7 @@ FRONTEND_PATHS=(
 BACKEND_PATHS=(
   src-tauri
   tests/fixtures
+  platform
   rust-toolchain.toml
   scripts/preflight.sh
 )
@@ -125,7 +127,7 @@ stack_fingerprint() {
 
 is_frontend_file() {
   case "$1" in
-    src/*|tests/*|scripts/*|package.json|pnpm-lock.yaml|tsconfig*.json|vite.config.*|vitest.config.*|playwright.config.*|knip.json|tailwind.config.*|postcss.config.*|index.html|.prettierrc*|eslint.config.*)
+    src/*|tests/*|scripts/*|platform/*|package.json|pnpm-lock.yaml|tsconfig*.json|vite.config.*|vitest.config.*|playwright.config.*|knip.json|tailwind.config.*|postcss.config.*|index.html|.prettierrc*|eslint.config.*)
       return 0
       ;;
     *)
@@ -136,7 +138,7 @@ is_frontend_file() {
 
 is_backend_file() {
   case "$1" in
-    src-tauri/*|tests/fixtures/*|rust-toolchain.toml|scripts/preflight.sh|.github/workflows/ci.yml)
+    src-tauri/*|tests/fixtures/*|platform/*|rust-toolchain.toml|scripts/preflight.sh|.github/workflows/ci.yml)
       return 0
       ;;
     *)
