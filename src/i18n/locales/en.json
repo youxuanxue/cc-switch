@@ -1651,7 +1651,11 @@
       "detachedHead": "detached HEAD (no branch)",
       "confirm": "Confirm cleanup",
       "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
-      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."
+      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches.",
+      "filterScopeNotice": "Current list filters ({{filter}}) apply only to idle sessions; worktrees and caches follow the selected project scope.",
+      "directoriesCooldownHint": "(idle >24h)",
+      "protectRecentInactive": "Keep sessions active within the last hour",
+      "protectedRecent": "Keeping {{count}} sessions active within the last hour"
     },
     "searchPlaceholder": "Search titles, folders, first/last messages or session IDs",
     "searchPlaceholderContent": "Search titles, folders, message text or session IDs",

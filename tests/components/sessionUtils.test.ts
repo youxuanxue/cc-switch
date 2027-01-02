@@ -436,6 +436,7 @@ describe("session utils", () => {
       ).toEqual({
         candidates: [cli, desktop, wbArchived, cbIdle, codex],
         skippedNotDeletable: native.length + 3,
+        skippedRecent: 0,
       });
     },
   );

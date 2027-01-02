@@ -21,6 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  INACTIVE_CLEANUP_COOLDOWN_MS,
   excludeLiveSessions,
   normalizeStaleCleanupDays,
   sessionLiveProbeSourcePath,
@@ -53,12 +54,14 @@ function parseDaysInput(value: string): number | null {
 export function SessionManagerPruneDialogs({
   sessions: allSessions,
   currentDir,
+  filterSummary,
   prune,
   now,
   onDeleted,
 }: {
   sessions: SessionMeta[];
   currentDir?: string | null;
+  filterSummary?: string;
   prune: ReturnType<typeof useSessionPrune>;
   now?: number;
   onDeleted: (keys: Set<string>) => void;
@@ -150,6 +153,7 @@ export function SessionManagerPruneDialogs({
   const skipped =
     plan?.skipped.filter((i) => !selected || i.repoPath === selected) ?? [];
   const [mode, setMode] = useState<SessionCleanupMode>("stale");
+  const [protectRecentInactive, setProtectRecentInactive] = useState(true);
   const [daysInput, setDaysInput] = useState(String(initialDays));
   const [liveKeys, setLiveKeys] = useState<Set<string>>(new Set());
   const [verified, setVerified] = useState<SessionMeta[]>();
@@ -158,15 +162,24 @@ export function SessionManagerPruneDialogs({
   const normalizedDays = parseDaysInput(daysInput);
   const candidateSummary = useMemo(() => {
     if (mode === "stale" && normalizedDays === null) {
-      return { candidates: [] as SessionMeta[], skippedNotDeletable: 0 };
+      return {
+        candidates: [] as SessionMeta[],
+        skippedNotDeletable: 0,
+        skippedRecent: 0,
+      };
     }
     return summarizeCleanupCandidates(
       sessions,
       mode,
       normalizedDays ?? initialDays,
       now,
+      {
+        inactiveCooldownMs: protectRecentInactive
+          ? INACTIVE_CLEANUP_COOLDOWN_MS
+          : 0,
+      },
     );
-  }, [initialDays, mode, normalizedDays, now, sessions]);
+  }, [initialDays, mode, normalizedDays, now, protectRecentInactive, sessions]);
 
   useEffect(() => {
     if (!plan || report || busy) {
@@ -413,6 +426,27 @@ export function SessionManagerPruneDialogs({
                   </>
                 )}
               </div>
+              {filterSummary && (
+                <p className="text-xs text-muted-foreground">
+                  {t("sessionManager.cleanup.filterScopeNotice", {
+                    defaultValue:
+                      "当前列表筛选（{{filter}}）仅作用于闲置会话；工作目录与缓存按所选项目范围扫描。",
+                    filter: filterSummary,
+                  })}
+                </p>
+              )}
+              {mode === "inactive" && (
+                <label className="flex gap-2">
+                  <input
+                    type="checkbox"
+                    checked={protectRecentInactive}
+                    onChange={(e) => setProtectRecentInactive(e.target.checked)}
+                  />
+                  {t("sessionManager.cleanup.protectRecentInactive", {
+                    defaultValue: "保留最近 1 小时内活跃的会话",
+                  })}
+                </label>
+              )}
               {mode === "stale" && normalizedDays === null && (
                 <p role="alert">
                   {t("sessionManager.staleCleanupInvalidDays")}
@@ -446,6 +480,16 @@ export function SessionManagerPruneDialogs({
                       })}
                     </p>
                   )}
+                  {mode === "inactive" &&
+                    candidateSummary.skippedRecent > 0 && (
+                      <p className="text-muted-foreground">
+                        {t("sessionManager.cleanup.protectedRecent", {
+                          defaultValue:
+                            "已保留 {{count}} 个最近 1 小时内活跃的会话",
+                          count: candidateSummary.skippedRecent,
+                        })}
+                      </p>
+                    )}
                 </>
               )}
               {!selected && (
@@ -479,17 +523,24 @@ export function SessionManagerPruneDialogs({
                   )}
                 </>
               )}
-              <label className="flex gap-2">
+              <label className="flex flex-wrap items-baseline gap-x-2">
                 <input
                   type="checkbox"
                   checked={count > 0}
                   disabled={!removable.length}
                   onChange={(e) => setDirectories(e.target.checked)}
                 />
-                {t("sessionManager.cleanup.directories", {
-                  defaultValue: "已合并的工作目录 {{count}}",
-                  count: removable.length,
-                })}
+                <span>
+                  {t("sessionManager.cleanup.directories", {
+                    defaultValue: "已合并的工作目录 {{count}}",
+                    count: removable.length,
+                  })}
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  {t("sessionManager.cleanup.directoriesCooldownHint", {
+                    defaultValue: "（静置超 24 小时）",
+                  })}
+                </span>
               </label>
               {count > 0 && (
                 <>

@@ -2043,6 +2043,17 @@ export function SessionManagerPage({
       {prune.staleCleanupOpen && (
         <SessionManagerPruneDialogs
           sessions={matches}
+          filterSummary={
+            [
+              appFilter !== "all" ? appName(appFilter) : "",
+              activeArchiveFilter !== "all"
+                ? archiveLabels[activeArchiveFilter]
+                : "",
+              trimmedQuery ? `“${trimmedQuery}”` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ") || undefined
+          }
           currentDir={
             selectedSessions[0]?.projectDir ??
             projectGroups.find((group) => expanded.has(group.key))?.sessions[0]

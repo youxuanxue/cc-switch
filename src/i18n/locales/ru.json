@@ -1651,7 +1651,11 @@
       "detachedHead": "detached HEAD (без удаления ветки)",
       "confirm": "Подтвердить очистку",
       "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
-      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."
+      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches.",
+      "filterScopeNotice": "Текущие фильтры списка ({{filter}}) применяются только к неактивным сессиям; рабочие каталоги и кэш сканируются по выбранной области проекта.",
+      "directoriesCooldownHint": "(неактивны >24 ч)",
+      "protectRecentInactive": "Сохранять сессии, активные за последний час",
+      "protectedRecent": "Сохранено {{count}} сессий, активных за последний час"
     },
     "searchPlaceholder": "Поиск по заголовкам, папкам, первому/последнему сообщению или ID сессии",
     "searchPlaceholderContent": "Поиск по заголовкам, папкам, тексту сообщений или ID сессии",

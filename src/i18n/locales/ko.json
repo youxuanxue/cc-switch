@@ -1651,7 +1651,11 @@
       "detachedHead": "detached HEAD (브랜치 삭제 안 함)",
       "confirm": "정리 확인",
       "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
-      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."
+      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches.",
+      "filterScopeNotice": "현재 목록 필터({{filter}})는 유휴 세션에만 적용됩니다. 워크트리와 캐시는 선택한 프로젝트 범위로 스캔됩니다.",
+      "directoriesCooldownHint": "(24시간 이상 유휴)",
+      "protectRecentInactive": "최근 1시간 이내 활성 세션 유지",
+      "protectedRecent": "최근 1시간 이내 활성 세션 {{count}}개 유지"
     },
     "searchPlaceholder": "제목, 폴더, 첫 번째/마지막 메시지 또는 세션 ID 검색",
     "searchPlaceholderContent": "제목, 폴더, 메시지 본문 또는 세션 ID 검색",

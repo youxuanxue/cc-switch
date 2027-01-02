@@ -1651,7 +1651,11 @@
       "detachedHead": "游離 HEAD（不刪分支）",
       "confirm": "確認清理",
       "buildCaches": "過期建置快取（Go / Cargo，超過 {{days}} 天，可回收 {{size}}）",
-      "buildCachesSummary": "已回收 Go / Cargo 建置快取 {{size}}。"
+      "buildCachesSummary": "已回收 Go / Cargo 建置快取 {{size}}。",
+      "filterScopeNotice": "目前列表篩選（{{filter}}）僅作用於閒置會話；工作目錄與快取按所選專案範圍掃描。",
+      "directoriesCooldownHint": "（靜置逾 24 小時）",
+      "protectRecentInactive": "保留最近 1 小時內活躍的會話",
+      "protectedRecent": "已保留 {{count}} 個最近 1 小時內活躍的會話"
     },
     "searchPlaceholder": "搜尋標題、目錄、首末訊息或工作階段 ID",
     "searchPlaceholderContent": "搜尋標題、目錄、訊息內文或工作階段 ID",

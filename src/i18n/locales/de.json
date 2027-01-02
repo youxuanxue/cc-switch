@@ -1651,7 +1651,11 @@
       "detachedHead": "detached HEAD (kein Branch)",
       "confirm": "Aufräumen bestätigen",
       "buildCaches": "Stale build caches (Go / Cargo, older than {{days}}d, {{size}} reclaimable)",
-      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches."
+      "buildCachesSummary": "Reclaimed {{size}} of Go / Cargo build caches.",
+      "filterScopeNotice": "Aktuelle Listenfilter ({{filter}}) gelten nur für inaktive Sitzungen; Worktrees und Caches folgen dem gewählten Projektbereich.",
+      "directoriesCooldownHint": "(>24 Std. inaktiv)",
+      "protectRecentInactive": "Sitzungen der letzten Stunde behalten",
+      "protectedRecent": "{{count}} Sitzungen aus der letzten Stunde werden behalten"
     },
     "searchPlaceholder": "Titel, Ordner, erste/letzte Nachrichten oder Sitzungs-IDs suchen",
     "searchPlaceholderContent": "Titel, Ordner, Nachrichtentext oder Sitzungs-IDs suchen",
