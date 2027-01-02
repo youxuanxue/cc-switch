@@ -507,26 +507,31 @@ fn is_global_codex_md_synced(platform_root: &Path) -> bool {
     actual.contains(expected.trim())
 }
 
-fn sync_global_codex_md_from(platform_root: &Path) -> Result<(), String> {
+fn upsert_managed_global_file(target: &Path, body: &str, label: &str) -> Result<(), String> {
     const START: &str = "<!-- cc-switch-platform:managed:start -->";
     const END: &str = "<!-- cc-switch-platform:managed:end -->";
+    let block = format!("{START}\n{}\n{END}", body.trim());
+    let next = match fs::read_to_string(target) {
+        Ok(existing) => match (existing.find(START), existing.find(END)) {
+            (Some(s), Some(e)) if s < e => {
+                let after = &existing[e + END.len()..];
+                format!("{}{}{}", &existing[..s], block, after)
+            }
+            (None, None) => format!("{block}\n\n{existing}"),
+            _ => return Err(format!("malformed managed markers in {label}")),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => format!("{block}\n"),
+        Err(err) => return Err(format!("read {label}: {err}")),
+    };
+    fs::write(target, next).map_err(|e| format!("write {label}: {e}"))
+}
+
+fn sync_global_codex_md_from(platform_root: &Path) -> Result<(), String> {
     let expected = render_codex_global_agents_body(platform_root)?;
-    let block = format!("{START}\n{}\n{END}", expected.trim());
     let codex_dir = crate::config::get_home_dir().join(".codex");
     fs::create_dir_all(&codex_dir).map_err(|e| format!("create ~/.codex: {e}"))?;
     let target = codex_dir.join("AGENTS.md");
-    let next = match fs::read_to_string(&target) {
-        Ok(existing) => {
-            if let (Some(s), Some(e)) = (existing.find(START), existing.find(END)) {
-                let after = &existing[e + END.len()..];
-                format!("{}{}{}", &existing[..s], block, after)
-            } else {
-                format!("{block}\n\n{existing}")
-            }
-        }
-        Err(_) => format!("{block}\n"),
-    };
-    fs::write(&target, next).map_err(|e| format!("write ~/.codex/AGENTS.md: {e}"))
+    upsert_managed_global_file(&target, &expected, "~/.codex/AGENTS.md")
 }
 
 fn is_global_claude_md_synced(platform_root: &Path) -> bool {
@@ -541,26 +546,12 @@ fn is_global_claude_md_synced(platform_root: &Path) -> bool {
 }
 
 fn sync_global_claude_md_from(platform_root: &Path) -> Result<(), String> {
-    const START: &str = "<!-- cc-switch-platform:managed:start -->";
-    const END: &str = "<!-- cc-switch-platform:managed:end -->";
     let expected = fs::read_to_string(platform_root.join("governance/global/CLAUDE.md"))
         .map_err(|e| format!("read bundled CLAUDE.md: {e}"))?;
-    let block = format!("{START}\n{}\n{END}", expected.trim());
     let claude_dir = crate::config::get_home_dir().join(".claude");
     fs::create_dir_all(&claude_dir).map_err(|e| format!("create ~/.claude: {e}"))?;
     let target = claude_dir.join("CLAUDE.md");
-    let next = match fs::read_to_string(&target) {
-        Ok(existing) => {
-            if let (Some(s), Some(e)) = (existing.find(START), existing.find(END)) {
-                let after = &existing[e + END.len()..];
-                format!("{}{}{}", &existing[..s], block, after)
-            } else {
-                format!("{block}\n\n{existing}")
-            }
-        }
-        Err(_) => format!("{block}\n"),
-    };
-    fs::write(&target, next).map_err(|e| format!("write ~/.claude/CLAUDE.md: {e}"))?;
+    upsert_managed_global_file(&target, &expected, "~/.claude/CLAUDE.md")?;
     sync_claude_global_rules_from(platform_root)
 }
 
@@ -1425,5 +1416,73 @@ mod tests {
         )
         .unwrap();
         assert!(!is_global_governance_synced(&platform, &agents));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn legacy_adoption_retargets_old_bundle_skill_symlinks_without_force() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let _env = EnvVars::new()
+            .set("HOME", &home)
+            .set("USERPROFILE", &home)
+            .set("CC_SWITCH_TEST_HOME", &home);
+        let project = temp.path().join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::create_dir_all(project.join(".cc-switch/governance")).unwrap();
+        fs::create_dir_all(project.join(".agents/skills")).unwrap();
+
+        fs::write(
+            project.join(PROJECT_LOCK_PATH),
+            b"{\"version\":\"2026-12-30-old\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join(".cc-switch/governance/governance.json"),
+            b"{\"version\":\"2026-12-30-old\"}\n",
+        )
+        .unwrap();
+
+        // Simulate legacy skill symlinks pointing to an old bundle catalog path.
+        let old_catalog_xj = temp.path().join("old-app/platform/catalog/xj-review");
+        fs::create_dir_all(&old_catalog_xj).unwrap();
+        std::os::unix::fs::symlink(&old_catalog_xj, project.join(".agents/skills/xj-review"))
+            .unwrap();
+
+        let platform = bundled_platform_root();
+        let upgraded =
+            apply_project_with_bundle(&platform, &project, false, LockRole::Desktop).unwrap();
+        assert_eq!(upgraded.status, "up_to_date");
+
+        let mirror_xj =
+            fs::canonicalize(home.join(".cc-switch/platform/current/catalog/xj-review")).unwrap();
+        assert_eq!(
+            fs::read_link(project.join(".agents/skills/xj-review")).unwrap(),
+            mirror_xj
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn upsert_managed_global_file_rejects_malformed_markers_and_non_utf8() {
+        let temp = tempfile::tempdir().unwrap();
+        let reversed = temp.path().join("reversed.md");
+        let reversed_content = format!(
+            "{}\nbody\n{}\n",
+            project::MANAGED_END,
+            project::MANAGED_START
+        );
+        fs::write(&reversed, &reversed_content).unwrap();
+        let err = upsert_managed_global_file(&reversed, "new", "reversed.md").unwrap_err();
+        assert!(err.contains("malformed managed markers"));
+        assert_eq!(fs::read_to_string(&reversed).unwrap(), reversed_content);
+
+        let invalid_utf8 = temp.path().join("invalid.md");
+        fs::write(&invalid_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        let err = upsert_managed_global_file(&invalid_utf8, "new", "invalid.md").unwrap_err();
+        assert!(err.contains("read invalid.md"));
+        assert_eq!(fs::read(&invalid_utf8).unwrap(), vec![0xff, 0xfe, 0xfd]);
     }
 }

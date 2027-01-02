@@ -483,6 +483,8 @@ pub(crate) fn adopt_existing_governance_if_untracked(
         }
     }
 
+    let (skills, skills_dir) = adopt_existing_managed_skills(&project_root, &package_root)?;
+
     let mut support_paths = Vec::new();
     collect_regular_files(&gov_dir, 0, &mut support_paths)?;
     support_paths.sort();
@@ -512,12 +514,84 @@ pub(crate) fn adopt_existing_governance_if_untracked(
         cursor_rule_links,
         support,
         agents_block_sha256,
-        skills: Vec::new(),
-        skills_dir: None,
+        skills,
+        skills_dir,
     };
     validate_state(&state)?;
     write_device_state(device_root, &project_root, &state)?;
     Ok(true)
+}
+
+fn target_ends_with_catalog_skill(target: &Path, skill_name: &str) -> bool {
+    let expected = Path::new("catalog").join(skill_name);
+    target.ends_with(&expected)
+}
+
+fn scan_adopted_skills_in_dir(
+    project_root: &Path,
+    rel_dir: &str,
+    skill_names: &[String],
+) -> Result<Vec<ManagedSkill>, ProjectError> {
+    let mut adopted = Vec::new();
+    for name in skill_names {
+        let path = project_root.join(rel_dir).join(name);
+        validate_output_parent(project_root, &path)?;
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(target) = fs::read_link(&path) else {
+            continue;
+        };
+        if target_ends_with_catalog_skill(&target, name) {
+            if let Some(target_str) = target.to_str() {
+                adopted.push(ManagedSkill {
+                    name: name.clone(),
+                    target: target_str.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(adopted)
+}
+
+fn adopt_existing_managed_skills(
+    project_root: &Path,
+    package_root: &Path,
+) -> Result<(Vec<ManagedSkill>, Option<String>), ProjectError> {
+    let Some(platform_root) = package_root.parent() else {
+        return Ok((Vec::new(), None));
+    };
+    let catalog_yaml = platform_root.join("catalog/skills.yaml");
+    let Ok(bytes) = read_regular(
+        &catalog_yaml,
+        MAX_CATALOG_BYTES,
+        "skills_catalog_unavailable",
+    ) else {
+        return Ok((Vec::new(), None));
+    };
+    let Ok(parsed) = serde_yaml::from_slice::<SkillsYaml>(&bytes) else {
+        return Ok((Vec::new(), None));
+    };
+    let mut names: Vec<String> = parsed
+        .skills
+        .into_iter()
+        .filter(|e| e.source.kind == "self" && valid_skill_name(&e.name))
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+
+    let current = scan_adopted_skills_in_dir(project_root, SKILLS_OUTPUT, &names)?;
+    if !current.is_empty() {
+        return Ok((current, Some(SKILLS_OUTPUT.to_owned())));
+    }
+    let legacy = scan_adopted_skills_in_dir(project_root, LEGACY_SKILLS_OUTPUT, &names)?;
+    if !legacy.is_empty() {
+        return Ok((legacy, Some(LEGACY_SKILLS_OUTPUT.to_owned())));
+    }
+    Ok((Vec::new(), None))
 }
 
 pub(crate) fn write_project_lock_safely(
