@@ -1,6 +1,7 @@
 import type { WtsWorkspace } from "@/lib/api/sessions";
 import type { SessionMeta } from "@/types";
 import {
+  buildKnownRepoDirs,
   resolveWtsProjectIdentity,
   type ProjectIdentityOptions,
 } from "./utils";
@@ -68,9 +69,15 @@ export function collectKnownProjects(
   options?: ProjectIdentityOptions,
 ): KnownProject[] {
   const projects = new Map<string, KnownProject & { slugSet: Set<string> }>();
+  const knownRepoDirs =
+    options?.knownRepoDirs ?? buildKnownRepoDirs(sessions, options);
+  const identityOptions = { ...options, knownRepoDirs };
 
   for (const session of sessions) {
-    const identity = resolveWtsProjectIdentity(session.projectDir, options);
+    const identity = resolveWtsProjectIdentity(
+      session.projectDir,
+      identityOptions,
+    );
     if (!identity.canonicalDir) {
       continue;
     }
@@ -101,14 +108,17 @@ export function defaultNewSessionProjectDir(
   sessions: SessionMeta[],
   options?: ProjectIdentityOptions,
 ): string {
+  const knownRepoDirs =
+    options?.knownRepoDirs ?? buildKnownRepoDirs(sessions, options);
+  const identityOptions = { ...options, knownRepoDirs };
   const selected = resolveWtsProjectIdentity(
     selectedSession?.projectDir,
-    options,
+    identityOptions,
   );
   if (selected.canonicalDir) {
     return selected.canonicalDir;
   }
-  return collectKnownProjects(sessions, options)[0]?.dir ?? "";
+  return collectKnownProjects(sessions, identityOptions)[0]?.dir ?? "";
 }
 
 export function defaultNewSessionProvider(

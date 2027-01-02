@@ -205,7 +205,7 @@ export const sessionsApi = {
     const targets = items.map(({ path, repoPath, branch, head }) => ({
       path,
       repoPath,
-      branch,
+      branch: branch ?? null,
       head,
     }));
     return await invoke("remove_stale_registered_wts_worktrees", {

@@ -1067,6 +1067,14 @@ describe("SessionManagerPage", () => {
       expect(
         screen.queryByText("WorkBuddy unarchived"),
       ).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "选择多个" }));
+      fireEvent.click(screen.getByRole("button", { name: "全选匹配结果" }));
+      fireEvent.click(screen.getByRole("button", { name: "删除 1 个会话…" }));
+      const dialog = within(await screen.findByRole("alertdialog"));
+      expect(dialog.getByText(/已归档/)).toHaveTextContent(
+        "已归档 · 已选 1 个会话",
+      );
     } finally {
       Element.prototype.scrollIntoView = scrollIntoView;
     }

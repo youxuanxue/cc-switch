@@ -1985,7 +1985,7 @@ export function SessionManagerPage({
       <SessionDeleteDialog
         targets={deleteTargets}
         archiveSelection={
-          appFilter === "codex" && deleteSourceRef.current === "bar"
+          supportsArchiveFilter && deleteSourceRef.current === "bar"
             ? {
                 status: archiveLabels[activeArchiveFilter],
                 query: trimmedQuery,

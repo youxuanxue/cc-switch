@@ -179,6 +179,12 @@ export const getSessionDirectoryGroupKey = (
 
 const WTS_WORKTREE_MARKERS = ["-wt-", "-main-", "-task-"] as const;
 
+const CENTRALIZED_WORKTREE_PATTERNS = [
+  /^(.+[\\/]\.gemini[\\/]antigravity[\\/]worktrees)[\\/]([^\\/]+)[\\/]([^\\/]+)$/,
+  /^(.+[\\/]WorkBuddy(?: AI)?[\\/]Worktrees)[\\/]([^\\/]+)[\\/]([^\\/]+)$/,
+  /^(.+[\\/]\.codebuddy[\\/]worktrees)[\\/]([^\\/]+)[\\/]([^\\/]+)$/,
+] as const;
+
 export interface WtsProjectIdentity {
   key: string;
   canonicalDir: string | null;
@@ -188,9 +194,13 @@ export interface WtsProjectIdentity {
 
 export interface ProjectIdentityOptions {
   caseInsensitive?: boolean;
+  knownRepoDirs?: ReadonlyMap<string, string>;
 }
 
 const foldProjectGroupKey = (key: string) => key.toLowerCase();
+
+const foldIfNeeded = (key: string, caseInsensitive?: boolean) =>
+  caseInsensitive ? foldProjectGroupKey(key) : key;
 
 const sameWorkspaceDir = (
   left: string,
@@ -198,6 +208,63 @@ const sameWorkspaceDir = (
   caseInsensitive?: boolean,
 ) =>
   caseInsensitive ? left.toLowerCase() === right.toLowerCase() : left === right;
+
+const matchCentralizedWorktree = (normalized: string) => {
+  for (const pattern of CENTRALIZED_WORKTREE_PATTERNS) {
+    const match = normalized.match(pattern);
+    if (match) {
+      return { root: match[1], repo: match[2], slug: match[3] };
+    }
+  }
+  return null;
+};
+
+export const buildKnownRepoDirs = (
+  sessions: SessionMeta[],
+  options?: ProjectIdentityOptions,
+): Map<string, string> => {
+  const candidates = new Map<string, string | null>();
+
+  for (const session of sessions) {
+    const normalized = normalizeProjectDir(session.projectDir);
+    if (!normalized || matchCentralizedWorktree(normalized)) {
+      continue;
+    }
+    const identity = resolveWtsProjectIdentity(normalized, {
+      caseInsensitive: options?.caseInsensitive,
+    });
+    const canonicalDir = identity.canonicalDir;
+    if (!canonicalDir) {
+      continue;
+    }
+    const base = getBaseName(canonicalDir);
+    if (!base) {
+      continue;
+    }
+    const lookupKey = foldIfNeeded(base, options?.caseInsensitive);
+    if (!candidates.has(lookupKey)) {
+      candidates.set(lookupKey, canonicalDir);
+    } else {
+      const existing = candidates.get(lookupKey);
+      if (
+        existing !== null &&
+        existing !== undefined &&
+        !sameWorkspaceDir(existing, canonicalDir, options?.caseInsensitive) &&
+        getProjectDirKey(existing) !== getProjectDirKey(canonicalDir)
+      ) {
+        candidates.set(lookupKey, null);
+      }
+    }
+  }
+
+  const result = new Map<string, string>();
+  for (const [key, dir] of candidates) {
+    if (dir !== null) {
+      result.set(key, dir);
+    }
+  }
+  return result;
+};
 
 export const resolveWtsProjectIdentity = (
   projectDir?: string | null,
@@ -210,6 +277,32 @@ export const resolveWtsProjectIdentity = (
       canonicalDir: null,
       label: "",
       worktreeSlug: null,
+    };
+  }
+
+  const centralizedMatch = matchCentralizedWorktree(normalized);
+  if (centralizedMatch) {
+    const { root, repo, slug } = centralizedMatch;
+    const lookupKey = foldIfNeeded(repo, options?.caseInsensitive);
+    const mainDir = options?.knownRepoDirs?.get(lookupKey);
+    if (mainDir) {
+      return {
+        key: foldIfNeeded(mainDir, options?.caseInsensitive),
+        canonicalDir: mainDir,
+        label: repo,
+        worktreeSlug: slug,
+      };
+    }
+    const sepIndex = Math.max(
+      normalized.lastIndexOf("/"),
+      normalized.lastIndexOf("\\"),
+    );
+    const sep = sepIndex >= 0 ? normalized[sepIndex] : "/";
+    return {
+      key: foldIfNeeded(`${root}${sep}${repo}`, options?.caseInsensitive),
+      canonicalDir: normalized,
+      label: repo,
+      worktreeSlug: slug,
     };
   }
 
@@ -459,19 +552,22 @@ export const groupSessionsByProject = (
 ): SessionProjectGroup[] => {
   const projectGroups: SessionProjectGroup[] = [];
   const projectGroupMap = new Map<string, SessionProjectGroup>();
+  const knownRepoDirs =
+    options?.knownRepoDirs ?? buildKnownRepoDirs(sessions, options);
+  const identityOptions = { ...options, knownRepoDirs };
 
   sessions.forEach((session) => {
     const rawDir = session.projectDir?.trim() || null;
     const codexChatsRoot = rawDir?.match(CODEX_CHAT_DIR_RE)?.[1] ?? null;
     const identity = resolveWtsProjectIdentity(
       codexChatsRoot ?? rawDir,
-      options,
+      identityOptions,
     );
     const projectDir = identity.canonicalDir;
     const rawKey = codexChatsRoot
       ? CODEX_CHATS_KEY_PREFIX + getProjectDirKey(codexChatsRoot)
       : projectDir
-        ? getProjectDirKey(projectDir)
+        ? getProjectDirKey(identity.key)
         : UNKNOWN_PROJECT_DIR_KEY;
     const key = options?.caseInsensitive ? rawKey.toLowerCase() : rawKey;
     const workspaceDir = normalizeProjectDir(session.projectDir);
